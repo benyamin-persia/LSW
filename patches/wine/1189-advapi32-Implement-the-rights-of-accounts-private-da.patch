@@ -1,0 +1,2550 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 23:23:09 +0000
+Subject: [PATCH] advapi32: Implement the rights of accounts, private data and
+ names for SIDs.
+
+The names of users and groups come from the database of accounts now, a wrong
+domain in front of the name of the current user isn't accepted any more, and
+programs can define names for the SIDs of their virtual accounts.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/advapi32/Makefile.in     |    3 +-
+ dlls/advapi32/advapi32.spec   |   26 +-
+ dlls/advapi32/advapi32_misc.h |   26 +-
+ dlls/advapi32/lsa.c           |  259 ++------
+ dlls/advapi32/policy.c        | 1160 +++++++++++++++++++++++++++++++++
+ dlls/advapi32/security.c      |  205 +++++-
+ dlls/advapi32/tests/lsa.c     |  378 +++++++++++
+ include/ntlsa.h               |   35 +
+ include/ntsecapi.h            |   68 ++
+ 9 files changed, 1889 insertions(+), 271 deletions(-)
+ create mode 100644 dlls/advapi32/policy.c
+
+diff --git a/dlls/advapi32/Makefile.in b/dlls/advapi32/Makefile.in
+index e7b0edf7..e6312535 100644
+--- a/dlls/advapi32/Makefile.in
++++ b/dlls/advapi32/Makefile.in
+@@ -2,7 +2,7 @@ EXTRADEFS = -D_ADVAPI32_
+ MODULE    = advapi32.dll
+ IMPORTLIB = advapi32
+ IMPORTS   = kernelbase sechost msvcrt
+-DELAYIMPORTS = cryptsp rpcrt4 user32 userenv
++DELAYIMPORTS = cryptsp rpcrt4 samlib user32 userenv
+ 
+ SOURCES = \
+ 	advapi.c \
+@@ -14,6 +14,7 @@ SOURCES = \
+ 	eventlog.c \
+ 	inherit.c \
+ 	lsa.c \
++	policy.c \
+ 	registry.c \
+ 	security.c \
+ 	service.c \
+diff --git a/dlls/advapi32/advapi32.spec b/dlls/advapi32/advapi32.spec
+index e31ad834..ef5750e0 100644
+--- a/dlls/advapi32/advapi32.spec
++++ b/dlls/advapi32/advapi32.spec
+@@ -442,45 +442,45 @@
+ @ stdcall LookupSecurityDescriptorPartsA(ptr ptr ptr ptr ptr ptr ptr)
+ @ stdcall LookupSecurityDescriptorPartsW(ptr ptr ptr ptr ptr ptr ptr)
+ @ stdcall LsaAddAccountRights(ptr ptr ptr long)
+-@ stub LsaAddPrivilegesToAccount
++@ stdcall LsaAddPrivilegesToAccount(ptr ptr)
+ # @ stub LsaClearAuditLog
+ @ stdcall LsaClose(ptr)
+-@ stub LsaCreateAccount
+-@ stub LsaCreateSecret
++@ stdcall LsaCreateAccount(ptr ptr long ptr)
++@ stdcall LsaCreateSecret(ptr ptr long ptr)
+ @ stub LsaCreateTrustedDomain
+ @ stdcall LsaCreateTrustedDomainEx(ptr ptr ptr long ptr)
+-@ stub LsaDelete
++@ stdcall LsaDelete(ptr)
+ @ stdcall LsaDeleteTrustedDomain(ptr ptr)
+ @ stdcall LsaEnumerateAccountRights(ptr ptr ptr ptr)
+ @ stdcall LsaEnumerateAccounts(ptr ptr ptr long ptr)
+ @ stdcall LsaEnumerateAccountsWithUserRight(ptr ptr ptr ptr)
+ @ stdcall LsaEnumeratePrivileges(ptr ptr ptr long ptr)
+-@ stub LsaEnumeratePrivilegesOfAccount
++@ stdcall LsaEnumeratePrivilegesOfAccount(ptr ptr)
+ @ stdcall LsaEnumerateTrustedDomains(ptr ptr ptr long ptr)
+ @ stdcall LsaEnumerateTrustedDomainsEx(ptr ptr ptr long ptr)
+ @ stdcall LsaFreeMemory(ptr)
+ @ stdcall LsaGetAppliedCAPIDs(ptr ptr ptr)
+ # @ stub LsaGetQuotasForAccount
+ # @ stub LsaGetRemoteUserName
+-@ stub LsaGetSystemAccessAccount
++@ stdcall LsaGetSystemAccessAccount(ptr ptr)
+ @ stdcall LsaGetUserName(ptr ptr)
+ @ stub LsaICLookupNames
+ # @ stub LsaICLookupNamesWithCreds
+ @ stub LsaICLookupSids
+ # @ stub LsaICLookupSidsWithCreds
+-@ stdcall LsaLookupNames(long long ptr ptr ptr)
++@ stdcall LsaLookupNames(ptr long ptr ptr ptr)
+ @ stdcall LsaLookupNames2(ptr long long ptr ptr ptr)
+ @ stdcall LsaLookupPrivilegeDisplayName(long ptr ptr ptr)
+ @ stdcall LsaLookupPrivilegeName(long ptr ptr)
+ @ stdcall LsaLookupPrivilegeValue(ptr ptr ptr)
+ @ stdcall LsaLookupSids(ptr long ptr ptr ptr)
+ @ stdcall LsaLookupSids2(ptr long long ptr ptr ptr)
+-# @ stub LsaManageSidNameMapping
++@ stdcall LsaManageSidNameMapping(long ptr ptr)
+ @ stdcall LsaNtStatusToWinError(long)
+-@ stub LsaOpenAccount
++@ stdcall LsaOpenAccount(ptr ptr long ptr)
+ @ stdcall LsaOpenPolicy(long ptr long long)
+ # @ stub LsaOpenPolicySce
+-@ stub LsaOpenSecret
++@ stdcall LsaOpenSecret(ptr ptr long ptr)
+ @ stub LsaOpenTrustedDomain
+ @ stdcall LsaOpenTrustedDomainByName(ptr ptr long ptr)
+ @ stdcall LsaQueryCAPs(ptr long ptr ptr)
+@@ -488,13 +488,13 @@
+ @ stdcall LsaQueryForestTrustInformation(ptr ptr ptr)
+ @ stub LsaQueryInfoTrustedDomain
+ @ stdcall LsaQueryInformationPolicy(ptr long ptr)
+-@ stub LsaQuerySecret
++@ stdcall LsaQuerySecret(ptr ptr ptr ptr ptr)
+ @ stdcall LsaQuerySecurityObject(ptr long ptr)
+ @ stdcall LsaQueryTrustedDomainInfo(ptr ptr long ptr)
+ @ stdcall LsaQueryTrustedDomainInfoByName(ptr ptr long ptr)
+ @ stdcall LsaRegisterPolicyChangeNotification(long long)
+ @ stdcall LsaRemoveAccountRights(ptr ptr long ptr long)
+-@ stub LsaRemovePrivilegesFromAccount
++@ stdcall LsaRemovePrivilegesFromAccount(ptr long ptr)
+ @ stdcall LsaRetrievePrivateData(ptr ptr ptr)
+ # @ stub LsaSetCAPs
+ @ stdcall LsaSetDomainInformationPolicy(ptr long ptr)
+@@ -504,7 +504,7 @@
+ # @ stub LsaSetQuotasForAccount
+ @ stdcall LsaSetSecret(ptr ptr ptr)
+ @ stdcall LsaSetSecurityObject(ptr long ptr)
+-@ stub LsaSetSystemAccessAccount
++@ stdcall LsaSetSystemAccessAccount(ptr long)
+ @ stdcall LsaSetTrustedDomainInfoByName(ptr ptr long ptr)
+ @ stdcall LsaSetTrustedDomainInformation(ptr ptr long ptr)
+ @ stdcall LsaStorePrivateData(ptr ptr ptr)
+diff --git a/dlls/advapi32/advapi32_misc.h b/dlls/advapi32/advapi32_misc.h
+index 1c3c34ee..699437b6 100644
+--- a/dlls/advapi32/advapi32_misc.h
++++ b/dlls/advapi32/advapi32_misc.h
+@@ -23,16 +23,36 @@
+ #include "ntsecapi.h"
+ #include "winsvc.h"
+ #include "winnls.h"
++#include "wine/debug.h"
+ 
+ const char * debugstr_sid(PSID sid);
+ BOOL ADVAPI_IsLocalComputer(LPCWSTR ServerName);
+ BOOL ADVAPI_GetComputerSid(PSID sid);
+ 
+-BOOL lookup_local_wellknown_name(const LSA_UNICODE_STRING*, PSID, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE, BOOL*);
+-BOOL lookup_local_service_name(const LSA_UNICODE_STRING*, PSID, DWORD*, WCHAR*, DWORD*, SID_NAME_USE*, BOOL*);
+-BOOL lookup_local_user_name(const LSA_UNICODE_STRING*, PSID, LPDWORD, LPWSTR, LPDWORD, PSID_NAME_USE, BOOL*);
++BOOL lookup_local_name(const LSA_UNICODE_STRING*, PSID, DWORD*, WCHAR*, DWORD*, SID_NAME_USE*, BOOL*);
+ const WCHAR *get_wellknown_privilege_name(const LUID *);
+ 
++#define POLICY_HANDLE ((LSA_HANDLE)0xcafe)  /* there's only one local policy */
++
++struct account_rights
++{
++    ULONGLONG privileges;  /* bits with the numbers of the LUIDs */
++    ULONG     access;      /* SECURITY_ACCESS_... */
++};
++
++NTSTATUS get_account_rights( PSID sid, struct account_rights *rights );
++
++#define MAX_MAPPED_NAME 256
++BOOL find_mapped_sid( PSID sid, WCHAR domain[MAX_MAPPED_NAME + 1], WCHAR account[MAX_MAPPED_NAME + 1] );
++BOOL find_mapped_name( const UNICODE_STRING *domain, const UNICODE_STRING *account, PSID *sid,
++                       WCHAR domain_name[MAX_MAPPED_NAME + 1], BOOL *is_domain );
++
++static inline const char *debugstr_us( const UNICODE_STRING *us )
++{
++    if (!us) return "(null)";
++    return debugstr_wn( us->Buffer, us->Length / sizeof(WCHAR) );
++}
++
+ /* memory allocation functions */
+ 
+ static inline WCHAR *strdupAW( const char *src )
+diff --git a/dlls/advapi32/lsa.c b/dlls/advapi32/lsa.c
+index 3a5c2300..0b79fc6b 100644
+--- a/dlls/advapi32/lsa.c
++++ b/dlls/advapi32/lsa.c
+@@ -44,12 +44,6 @@ WINE_DEFAULT_DEBUG_CHANNEL(advapi);
+         return FailureCode; \
+ }
+ 
+-static LPCSTR debugstr_us( const UNICODE_STRING *us )
+-{
+-    if (!us) return "(null)";
+-    return debugstr_wn(us->Buffer, us->Length / sizeof(WCHAR));
+-}
+-
+ static void dumpLsaAttributes(const LSA_OBJECT_ATTRIBUTES *oa)
+ {
+     if (oa)
+@@ -189,38 +183,6 @@ NTSTATUS WINAPI LsaGetUserName(PUNICODE_STRING *user_name, PUNICODE_STRING *doma
+     return STATUS_SUCCESS;
+ }
+ 
+-/******************************************************************************
+- * LsaAddAccountRights [ADVAPI32.@]
+- *
+- */
+-NTSTATUS WINAPI LsaAddAccountRights(
+-    LSA_HANDLE policy,
+-    PSID sid,
+-    PLSA_UNICODE_STRING rights,
+-    ULONG count)
+-{
+-    FIXME("(%p,%p,%p,0x%08lx) stub\n", policy, sid, rights, count);
+-    return STATUS_SUCCESS;
+-}
+-
+-/******************************************************************************
+- * LsaClose [ADVAPI32.@]
+- *
+- * Closes a handle to a Policy or TrustedDomain.
+- *
+- * PARAMS
+- *  ObjectHandle [I] Handle to a Policy or TrustedDomain.
+- *
+- * RETURNS
+- *  Success: STATUS_SUCCESS.
+- *  Failure: NTSTATUS code.
+- */
+-NTSTATUS WINAPI LsaClose(IN LSA_HANDLE ObjectHandle)
+-{
+-    WARN("(%p) stub\n", ObjectHandle);
+-    return STATUS_SUCCESS;
+-}
+-
+ /******************************************************************************
+  * LsaCreateTrustedDomainEx [ADVAPI32.@]
+  *
+@@ -247,52 +209,6 @@ NTSTATUS WINAPI LsaDeleteTrustedDomain(LSA_HANDLE policy, PSID sid)
+     return STATUS_SUCCESS;
+ }
+ 
+-/******************************************************************************
+- * LsaEnumerateAccountRights [ADVAPI32.@]
+- *
+- */
+-NTSTATUS WINAPI LsaEnumerateAccountRights(
+-    LSA_HANDLE policy,
+-    PSID sid,
+-    PLSA_UNICODE_STRING *rights,
+-    PULONG count)
+-{
+-    FIXME("(%p,%p,%p,%p) stub\n", policy, sid, rights, count);
+-    *rights = 0;
+-    *count = 0;
+-    return STATUS_OBJECT_NAME_NOT_FOUND;
+-}
+-
+-/******************************************************************************
+- * LsaEnumerateAccounts [ADVAPI32.@]
+- *
+- */
+-NTSTATUS WINAPI LsaEnumerateAccounts(
+-    LSA_HANDLE policy,
+-    PLSA_ENUMERATION_HANDLE context,
+-    PVOID *buffer,
+-    ULONG maxlen,
+-    PULONG count)
+-{
+-    FIXME("(%p,%p,%p,%ld,%p) stub\n", policy, context, buffer, maxlen, count);
+-    if (count) *count = 0;
+-    return STATUS_NO_MORE_ENTRIES;
+-}
+-
+-/******************************************************************************
+- * LsaEnumerateAccountsWithUserRight [ADVAPI32.@]
+- *
+- */
+-NTSTATUS WINAPI LsaEnumerateAccountsWithUserRight(
+-    LSA_HANDLE policy,
+-    PLSA_UNICODE_STRING rights,
+-    PVOID *buffer,
+-    PULONG count)
+-{
+-    FIXME("(%p,%p,%p,%p) stub\n", policy, rights, buffer, count);
+-    return STATUS_NO_MORE_ENTRIES;
+-}
+-
+ /******************************************************************************
+  * LsaEnumerateTrustedDomains [ADVAPI32.@]
+  *
+@@ -366,50 +282,6 @@ NTSTATUS WINAPI LsaFreeMemory(IN PVOID Buffer)
+     return STATUS_SUCCESS;
+ }
+ 
+-/******************************************************************************
+- * LsaLookupNames [ADVAPI32.@]
+- *
+- * Returns the SIDs of an array of user, group, or local group names.
+- *
+- * PARAMS
+- *  PolicyHandle      [I] Handle to a Policy object.
+- *  Count             [I] Number of names in Names.
+- *  Names             [I] Array of names to lookup.
+- *  ReferencedDomains [O] Array of domains where the names were found.
+- *  Sids              [O] Array of SIDs corresponding to Names.
+- *
+- * RETURNS
+- *  Success: STATUS_SUCCESS,
+- *           STATUS_SOME_NOT_MAPPED
+- *  Failure: STATUS_NONE_MAPPED or NTSTATUS code.
+- */
+-NTSTATUS WINAPI LsaLookupNames(
+-    IN LSA_HANDLE PolicyHandle,
+-    IN ULONG Count,
+-    IN PLSA_UNICODE_STRING Names,
+-    OUT PLSA_REFERENCED_DOMAIN_LIST* ReferencedDomains,
+-    OUT PLSA_TRANSLATED_SID* Sids)
+-{
+-    FIXME("(%p,0x%08lx,%p,%p,%p) stub\n", PolicyHandle, Count, Names,
+-          ReferencedDomains, Sids);
+-
+-    return STATUS_NONE_MAPPED;
+-}
+-
+-static BOOL lookup_name( LSA_UNICODE_STRING *name, SID *sid, DWORD *sid_size, WCHAR *domain,
+-                         DWORD *domain_size, SID_NAME_USE *use, BOOL *handled )
+-{
+-    BOOL ret;
+-
+-    ret = lookup_local_wellknown_name( name, sid, sid_size, domain, domain_size, use, handled );
+-    if (!*handled)
+-        ret = lookup_local_service_name( name, sid, sid_size, domain, domain_size, use, handled );
+-    if (!*handled)
+-        ret = lookup_local_user_name( name, sid, sid_size, domain, domain_size, use, handled );
+-
+-    return ret;
+-}
+-
+ /* Adds domain info to referenced domain list.
+    Domain list is stored as plain buffer, layout is:
+ 
+@@ -452,9 +324,9 @@ static LONG lsa_reflist_add_domain(LSA_REFERENCED_DOMAIN_LIST *list, LSA_UNICODE
+ 
+     /* get and store SID data */
+     list->Domains[list->Entries].Sid = *data;
+-    lookup_name(domain, NULL, &sid_size, NULL, &domain_size, &use, &handled);
++    lookup_local_name(domain, NULL, &sid_size, NULL, &domain_size, &use, &handled);
+     domain_size = 0;
+-    lookup_name(domain, list->Domains[list->Entries].Sid, &sid_size, NULL, &domain_size, &use, &handled);
++    lookup_local_name(domain, list->Domains[list->Entries].Sid, &sid_size, NULL, &domain_size, &use, &handled);
+     *data += sid_size;
+ 
+     return list->Entries++;
+@@ -483,7 +355,7 @@ NTSTATUS WINAPI LsaLookupNames2( LSA_HANDLE policy, ULONG flags, ULONG count,
+     {
+         handled = FALSE;
+         sid_size = domain_size = 0;
+-        lookup_name( &names[i], NULL, &sid_size, NULL, &domain_size, &use, &handled );
++        lookup_local_name( &names[i], NULL, &sid_size, NULL, &domain_size, &use, &handled );
+         if (handled)
+         {
+             sid_size_total += sid_size;
+@@ -527,7 +399,7 @@ NTSTATUS WINAPI LsaLookupNames2( LSA_HANDLE policy, ULONG flags, ULONG count,
+         handled = FALSE;
+         sid_size = sid_size_total;
+         domain_size = domain_size_max;
+-        lookup_name( &names[i], sid, &sid_size, domain.Buffer, &domain_size, &use, &handled );
++        lookup_local_name( &names[i], sid, &sid_size, domain.Buffer, &domain_size, &use, &handled );
+         if (handled)
+         {
+             (*sids)[i].Sid = sid;
+@@ -550,6 +422,40 @@ NTSTATUS WINAPI LsaLookupNames2( LSA_HANDLE policy, ULONG flags, ULONG count,
+     return STATUS_NONE_MAPPED;
+ }
+ 
++/******************************************************************************
++ * LsaLookupNames [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaLookupNames( LSA_HANDLE policy, ULONG count, LSA_UNICODE_STRING *names,
++                                LSA_REFERENCED_DOMAIN_LIST **domains, LSA_TRANSLATED_SID **sids )
++{
++    LSA_TRANSLATED_SID2 *sids2;
++    NTSTATUS status;
++    ULONG i;
++
++    TRACE( "(%p, %lu, %p, %p, %p)\n", policy, count, names, domains, sids );
++
++    status = LsaLookupNames2( policy, 0, count, names, domains, &sids2 );
++    if (status && status != STATUS_SOME_NOT_MAPPED && status != STATUS_NONE_MAPPED) return status;
++    if (!(*sids = malloc( max( count, 1 ) * sizeof(**sids) )))
++    {
++        LsaFreeMemory( sids2 );
++        LsaFreeMemory( *domains );
++        *domains = NULL;
++        return STATUS_NO_MEMORY;
++    }
++    for (i = 0; i < count; i++)
++    {
++        (*sids)[i].Use = sids2[i].Use;
++        (*sids)[i].DomainIndex = sids2[i].DomainIndex;
++        (*sids)[i].RelativeId = 0;
++        if (sids2[i].Use == SidTypeDomain) (*sids)[i].RelativeId = ~0u;
++        else if (sids2[i].Use != SidTypeUnknown)
++            (*sids)[i].RelativeId = *GetSidSubAuthority( sids2[i].Sid, *GetSidSubAuthorityCount( sids2[i].Sid ) - 1 );
++    }
++    LsaFreeMemory( sids2 );
++    return status;
++}
++
+ /******************************************************************************
+  * LsaLookupSids [ADVAPI32.@]
+  *
+@@ -643,7 +549,7 @@ NTSTATUS WINAPI LsaLookupSids(
+                 domain.Length = domain_size * sizeof(WCHAR);
+                 domain.MaximumLength = domain_size * sizeof(WCHAR);
+ 
+-                lookup_name(&domain, NULL, &sid_size, NULL, &domain_size, &use, &handled);
++                lookup_local_name(&domain, NULL, &sid_size, NULL, &domain_size, &use, &handled);
+                 domain_fullsize += sid_size;
+ 
+                 free(name);
+@@ -771,7 +677,7 @@ NTSTATUS WINAPI LsaOpenPolicy(
+                               STATUS_ACCESS_VIOLATION);
+     dumpLsaAttributes(ObjectAttributes);
+ 
+-    if(PolicyHandle) *PolicyHandle = (LSA_HANDLE)0xcafe;
++    if(PolicyHandle) *PolicyHandle = POLICY_HANDLE;
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -989,44 +895,6 @@ NTSTATUS WINAPI LsaRegisterPolicyChangeNotification(
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
+-/******************************************************************************
+- * LsaRemoveAccountRights [ADVAPI32.@]
+- *
+- */
+-NTSTATUS WINAPI LsaRemoveAccountRights(
+-    LSA_HANDLE policy,
+-    PSID sid,
+-    BOOLEAN all,
+-    PLSA_UNICODE_STRING rights,
+-    ULONG count)
+-{
+-    FIXME("(%p,%p,%d,%p,0x%08lx) stub\n", policy, sid, all, rights, count);
+-    return STATUS_SUCCESS;
+-}
+-
+-/******************************************************************************
+- * LsaRetrievePrivateData [ADVAPI32.@]
+- *
+- * Retrieves data stored by LsaStorePrivateData.
+- *
+- * PARAMS
+- *  PolicyHandle [I] Handle to a Policy object.
+- *  KeyName      [I] Name of the key where the data is stored.
+- *  PrivateData  [O] Pointer to the private data.
+- *
+- * RETURNS
+- *  Success: STATUS_SUCCESS.
+- *  Failure: STATUS_OBJECT_NAME_NOT_FOUND or NTSTATUS code.
+- */
+-NTSTATUS WINAPI LsaRetrievePrivateData(
+-    IN LSA_HANDLE PolicyHandle,
+-    IN PLSA_UNICODE_STRING KeyName,
+-    OUT PLSA_UNICODE_STRING* PrivateData)
+-{
+-    FIXME("(%p,%p,%p) stub\n", PolicyHandle, KeyName, PrivateData);
+-    return STATUS_OBJECT_NAME_NOT_FOUND;
+-}
+-
+ /******************************************************************************
+  * LsaSetInformationPolicy [ADVAPI32.@]
+  *
+@@ -1051,30 +919,6 @@ NTSTATUS WINAPI LsaSetInformationPolicy(
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
+-/******************************************************************************
+- * LsaSetSecret [ADVAPI32.@]
+- *
+- * Set old and new values on a secret handle
+- *
+- * PARAMS
+- *  SecretHandle          [I] Handle to a secret object.
+- *  EncryptedCurrentValue [I] Pointer to encrypted new value, can be NULL
+- *  EncryptedOldValue     [I] Pointer to encrypted old value, can be NULL
+- *
+- * RETURNS
+- *  Success: STATUS_SUCCESS
+- *  Failure: NTSTATUS code.
+- */
+-NTSTATUS WINAPI LsaSetSecret(
+-    IN LSA_HANDLE SecretHandle,
+-    IN PLSA_UNICODE_STRING EncryptedCurrentValue,
+-    IN PLSA_UNICODE_STRING EncryptedOldValue)
+-{
+-    FIXME("(%p,%p,%p) stub\n", SecretHandle, EncryptedCurrentValue,
+-            EncryptedOldValue);
+-    return STATUS_SUCCESS;
+-}
+-
+ /******************************************************************************
+  * LsaSetTrustedDomainInfoByName [ADVAPI32.@]
+  *
+@@ -1103,29 +947,6 @@ NTSTATUS WINAPI LsaSetTrustedDomainInformation(
+     return STATUS_SUCCESS;
+ }
+ 
+-/******************************************************************************
+- * LsaStorePrivateData [ADVAPI32.@]
+- *
+- * Stores or deletes a Policy object's data under the specified reg key.
+- *
+- * PARAMS
+- *  PolicyHandle [I] Handle to a Policy object.
+- *  KeyName      [I] Name of the key where the data will be stored.
+- *  PrivateData  [O] Pointer to the private data.
+- *
+- * RETURNS
+- *  Success: STATUS_SUCCESS.
+- *  Failure: STATUS_OBJECT_NAME_NOT_FOUND or NTSTATUS code.
+- */
+-NTSTATUS WINAPI LsaStorePrivateData(
+-    IN LSA_HANDLE PolicyHandle,
+-    IN PLSA_UNICODE_STRING KeyName,
+-    IN PLSA_UNICODE_STRING PrivateData)
+-{
+-    FIXME("(%p,%p,%p) stub\n", PolicyHandle, KeyName, PrivateData);
+-    return STATUS_OBJECT_NAME_NOT_FOUND;
+-}
+-
+ /******************************************************************************
+  * LsaUnregisterPolicyChangeNotification [ADVAPI32.@]
+  *
+diff --git a/dlls/advapi32/policy.c b/dlls/advapi32/policy.c
+new file mode 100644
+index 00000000..2e53edc8
+--- /dev/null
++++ b/dlls/advapi32/policy.c
+@@ -0,0 +1,1160 @@
++/*
++ * The local security policy: rights of accounts, secrets, names of virtual accounts
++ *
++ * Copyright (C) 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* HKLM\SECURITY\Policy, which only administrators can open:
++ *
++ *   Accounts\<SID>     Privileges (bits with the numbers of the LUIDs), LogonRights (SECURITY_ACCESS_...)
++ *   Secrets            a value for each secret, and <name>:old for the one before
++ *
++ * HKLM\System\CurrentControlSet\Control\Lsa\SidNameMapping\<SID> with Domain and Account is as volatile as the
++ * memory of lsass.exe. */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "winternl.h"
++#include "sddl.h"
++#include "advapi32_misc.h"
++#include "ntlsa.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(advapi);
++
++#define POLICY_VERSION 1
++
++#define MAX_SECRET_NAME 256
++#define OLD_SUFFIX      L":old"
++
++static const WCHAR policy_path[] = L"SECURITY\\Policy";
++static const WCHAR mapping_path[] = L"System\\CurrentControlSet\\Control\\Lsa\\SidNameMapping";
++
++#define PRIV( id ) ((ULONGLONG)1 << (id))
++
++#define SERVICE_PRIVILEGES (PRIV( SE_ASSIGNPRIMARYTOKEN_PRIVILEGE ) | PRIV( SE_INCREASE_QUOTA_PRIVILEGE ) | \
++                            PRIV( SE_AUDIT_PRIVILEGE ) | PRIV( SE_CHANGE_NOTIFY_PRIVILEGE ) | \
++                            PRIV( SE_IMPERSONATE_PRIVILEGE ) | PRIV( SE_CREATE_GLOBAL_PRIVILEGE ) | \
++                            PRIV( SE_INC_WORKING_SET_PRIVILEGE ))
++
++/* as documented for a computer that isn't a member of a domain */
++static const struct
++{
++    const WCHAR          *sid;
++    struct account_rights rights;
++}
++default_rights[] =
++{
++    /* Everyone */
++    { L"S-1-1-0", { PRIV( SE_CHANGE_NOTIFY_PRIVILEGE ), SECURITY_ACCESS_NETWORK_LOGON } },
++    /* SERVICE */
++    { L"S-1-5-6", { PRIV( SE_IMPERSONATE_PRIVILEGE ) | PRIV( SE_CREATE_GLOBAL_PRIVILEGE ) } },
++    /* LOCAL SERVICE and NETWORK SERVICE */
++    { L"S-1-5-19", { SERVICE_PRIVILEGES | PRIV( SE_SYSTEMTIME_PRIVILEGE ) | PRIV( SE_TIME_ZONE_PRIVILEGE ) } },
++    { L"S-1-5-20", { SERVICE_PRIVILEGES } },
++    /* Administrators */
++    { L"S-1-5-32-544", { PRIV( SE_INCREASE_QUOTA_PRIVILEGE ) | PRIV( SE_SECURITY_PRIVILEGE ) |
++                         PRIV( SE_TAKE_OWNERSHIP_PRIVILEGE ) | PRIV( SE_LOAD_DRIVER_PRIVILEGE ) |
++                         PRIV( SE_SYSTEM_PROFILE_PRIVILEGE ) | PRIV( SE_SYSTEMTIME_PRIVILEGE ) |
++                         PRIV( SE_PROF_SINGLE_PROCESS_PRIVILEGE ) | PRIV( SE_INC_BASE_PRIORITY_PRIVILEGE ) |
++                         PRIV( SE_CREATE_PAGEFILE_PRIVILEGE ) | PRIV( SE_BACKUP_PRIVILEGE ) |
++                         PRIV( SE_RESTORE_PRIVILEGE ) | PRIV( SE_SHUTDOWN_PRIVILEGE ) | PRIV( SE_DEBUG_PRIVILEGE ) |
++                         PRIV( SE_SYSTEM_ENVIRONMENT_PRIVILEGE ) | PRIV( SE_CHANGE_NOTIFY_PRIVILEGE ) |
++                         PRIV( SE_REMOTE_SHUTDOWN_PRIVILEGE ) | PRIV( SE_UNDOCK_PRIVILEGE ) |
++                         PRIV( SE_MANAGE_VOLUME_PRIVILEGE ) | PRIV( SE_IMPERSONATE_PRIVILEGE ) |
++                         PRIV( SE_CREATE_GLOBAL_PRIVILEGE ) | PRIV( SE_TIME_ZONE_PRIVILEGE ) |
++                         PRIV( SE_CREATE_SYMBOLIC_LINK_PRIVILEGE ) | PRIV( SE_DELEGATE_SESSION_USER_IMPERSONATE_PRIVILEGE ),
++                         SECURITY_ACCESS_INTERACTIVE_LOGON | SECURITY_ACCESS_NETWORK_LOGON | SECURITY_ACCESS_BATCH_LOGON |
++                         SECURITY_ACCESS_REMOTE_INTERACTIVE_LOGON } },
++    /* Users */
++    { L"S-1-5-32-545", { PRIV( SE_SHUTDOWN_PRIVILEGE ) | PRIV( SE_CHANGE_NOTIFY_PRIVILEGE ) | PRIV( SE_UNDOCK_PRIVILEGE ) |
++                         PRIV( SE_INC_WORKING_SET_PRIVILEGE ) | PRIV( SE_TIME_ZONE_PRIVILEGE ),
++                         SECURITY_ACCESS_INTERACTIVE_LOGON | SECURITY_ACCESS_NETWORK_LOGON } },
++    /* Backup Operators */
++    { L"S-1-5-32-551", { PRIV( SE_BACKUP_PRIVILEGE ) | PRIV( SE_RESTORE_PRIVILEGE ) | PRIV( SE_SHUTDOWN_PRIVILEGE ) |
++                         PRIV( SE_CHANGE_NOTIFY_PRIVILEGE ),
++                         SECURITY_ACCESS_INTERACTIVE_LOGON | SECURITY_ACCESS_NETWORK_LOGON | SECURITY_ACCESS_BATCH_LOGON } },
++    /* Remote Desktop Users */
++    { L"S-1-5-32-555", { 0, SECURITY_ACCESS_REMOTE_INTERACTIVE_LOGON } },
++    /* Performance Log Users */
++    { L"S-1-5-32-559", { 0, SECURITY_ACCESS_BATCH_LOGON } },
++    /* NT SERVICE\ALL SERVICES */
++    { L"S-1-5-80-0", { 0, SECURITY_ACCESS_SERVICE_LOGON } },
++    /* Window Manager\Window Manager Group */
++    { L"S-1-5-90-0", { PRIV( SE_INC_BASE_PRIORITY_PRIVILEGE ) | PRIV( SE_INC_WORKING_SET_PRIVILEGE ),
++                       SECURITY_ACCESS_INTERACTIVE_LOGON } },
++};
++
++static const struct
++{
++    const WCHAR *name;
++    ULONG        access;
++}
++logon_rights[] =
++{
++    { L"SeInteractiveLogonRight",             SECURITY_ACCESS_INTERACTIVE_LOGON },
++    { L"SeNetworkLogonRight",                 SECURITY_ACCESS_NETWORK_LOGON },
++    { L"SeBatchLogonRight",                   SECURITY_ACCESS_BATCH_LOGON },
++    { L"SeServiceLogonRight",                 SECURITY_ACCESS_SERVICE_LOGON },
++    { L"SeDenyInteractiveLogonRight",         SECURITY_ACCESS_DENY_INTERACTIVE_LOGON },
++    { L"SeDenyNetworkLogonRight",             SECURITY_ACCESS_DENY_NETWORK_LOGON },
++    { L"SeDenyBatchLogonRight",               SECURITY_ACCESS_DENY_BATCH_LOGON },
++    { L"SeDenyServiceLogonRight",             SECURITY_ACCESS_DENY_SERVICE_LOGON },
++    { L"SeRemoteInteractiveLogonRight",       SECURITY_ACCESS_REMOTE_INTERACTIVE_LOGON },
++    { L"SeDenyRemoteInteractiveLogonRight",   SECURITY_ACCESS_DENY_REMOTE_INTERACTIVE_LOGON },
++};
++
++static NTSTATUS error_to_status( LSTATUS err )
++{
++    switch (err)
++    {
++    case ERROR_SUCCESS:           return STATUS_SUCCESS;
++    case ERROR_FILE_NOT_FOUND:    return STATUS_OBJECT_NAME_NOT_FOUND;
++    case ERROR_ACCESS_DENIED:     return STATUS_ACCESS_DENIED;
++    case ERROR_NOT_ENOUGH_MEMORY:
++    case ERROR_OUTOFMEMORY:       return STATUS_NO_MEMORY;
++    case ERROR_NO_MORE_ITEMS:     return STATUS_NO_MORE_ENTRIES;
++    default:                      return STATUS_INTERNAL_DB_ERROR;
++    }
++}
++
++static BOOL is_equal( const WCHAR *str, const UNICODE_STRING *str2 )
++{
++    size_t len = str2->Length / sizeof(WCHAR);
++
++    return !wcsnicmp( str, str2->Buffer, len ) && !str[len];
++}
++
++/* Two programs that do this at the same time write the same. */
++static NTSTATUS create_policy( HKEY policy )
++{
++    HKEY accounts, secrets;
++    PSID sid;
++    ULONG i;
++    LSTATUS err;
++    NTSTATUS status = STATUS_SUCCESS;
++
++    if ((err = RegCreateKeyExW( policy, L"Accounts", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &accounts, NULL )))
++        return error_to_status( err );
++    if (!(err = RegCreateKeyExW( policy, L"Secrets", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &secrets, NULL )))
++        RegCloseKey( secrets );
++    for (i = 0; i < ARRAY_SIZE(default_rights) && !err; i++)
++    {
++        HKEY key;
++
++        if ((err = RegCreateKeyExW( accounts, default_rights[i].sid, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL ))) break;
++        RegSetValueExW( key, L"Privileges", 0, REG_QWORD, (const BYTE *)&default_rights[i].rights.privileges, sizeof(ULONGLONG) );
++        err = RegSetValueExW( key, L"LogonRights", 0, REG_DWORD, (const BYTE *)&default_rights[i].rights.access, sizeof(DWORD) );
++        RegCloseKey( key );
++    }
++    /* a guest can't do anything until somebody changes this */
++    if (!err && (sid = malloc( SECURITY_MAX_SID_SIZE )))
++    {
++        struct account_rights rights = { 0, SECURITY_ACCESS_INTERACTIVE_LOGON | SECURITY_ACCESS_DENY_INTERACTIVE_LOGON |
++                                              SECURITY_ACCESS_DENY_NETWORK_LOGON };
++        WCHAR *str;
++        HKEY key;
++
++        ADVAPI_GetComputerSid( sid );
++        *GetSidSubAuthority( sid, (*GetSidSubAuthorityCount( sid ))++ ) = DOMAIN_USER_RID_GUEST;
++        if (ConvertSidToStringSidW( sid, &str ))
++        {
++            if (!(err = RegCreateKeyExW( accounts, str, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL )))
++            {
++                RegSetValueExW( key, L"Privileges", 0, REG_QWORD, (const BYTE *)&rights.privileges, sizeof(ULONGLONG) );
++                err = RegSetValueExW( key, L"LogonRights", 0, REG_DWORD, (const BYTE *)&rights.access, sizeof(DWORD) );
++                RegCloseKey( key );
++            }
++            LocalFree( str );
++        }
++        free( sid );
++    }
++    RegCloseKey( accounts );
++    if (!err)
++    {
++        DWORD version = POLICY_VERSION;
++        err = RegSetValueExW( policy, L"Version", 0, REG_DWORD, (const BYTE *)&version, sizeof(version) );
++    }
++    if (err) status = error_to_status( err );
++    return status;
++}
++
++static NTSTATUS open_policy_key( const WCHAR *name, REGSAM access, HKEY *ret )
++{
++    static const WCHAR security[] = L"O:BAG:SYD:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)";
++    SECURITY_ATTRIBUTES attr = { sizeof(attr) };
++    NTSTATUS status = STATUS_SUCCESS;
++    DWORD version = 0, size = sizeof(version);
++    HKEY policy;
++    LSTATUS err;
++
++    err = RegOpenKeyExW( HKEY_LOCAL_MACHINE, policy_path, 0, KEY_READ, &policy );
++    if (!err)
++    {
++        RegQueryValueExW( policy, L"Version", NULL, NULL, (BYTE *)&version, &size );
++        if (!version) RegCloseKey( policy );
++    }
++    else if (err != ERROR_FILE_NOT_FOUND) return error_to_status( err );
++
++    if (!version)
++    {
++        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW( security, SDDL_REVISION_1, &attr.lpSecurityDescriptor, NULL ))
++            return STATUS_NO_MEMORY;
++        err = RegCreateKeyExW( HKEY_LOCAL_MACHINE, policy_path, 0, NULL, 0, KEY_ALL_ACCESS, &attr, &policy, NULL );
++        LocalFree( attr.lpSecurityDescriptor );
++        if (err) return error_to_status( err );
++        status = create_policy( policy );
++    }
++    if (!status) status = error_to_status( RegOpenKeyExW( policy, name, 0, access, ret ));
++    RegCloseKey( policy );
++    return status;
++}
++
++
++/* rights of accounts */
++
++static NTSTATUS open_account_key( PSID sid, REGSAM access, BOOL create, HKEY *key )
++{
++    HKEY accounts;
++    NTSTATUS status;
++    WCHAR *name;
++
++    if (!sid || !IsValidSid( sid )) return STATUS_INVALID_SID;
++    if (!ConvertSidToStringSidW( sid, &name )) return STATUS_NO_MEMORY;
++    if (!(status = open_policy_key( L"Accounts", create ? KEY_ALL_ACCESS : KEY_READ, &accounts )))
++    {
++        if (create) status = error_to_status( RegCreateKeyExW( accounts, name, 0, NULL, 0, access, NULL, key, NULL ));
++        else status = error_to_status( RegOpenKeyExW( accounts, name, 0, access, key ));
++        RegCloseKey( accounts );
++    }
++    LocalFree( name );
++    return status;
++}
++
++static void read_rights( HKEY key, struct account_rights *rights )
++{
++    DWORD size = sizeof(rights->privileges);
++
++    if (RegGetValueW( key, NULL, L"Privileges", RRF_RT_REG_QWORD, NULL, &rights->privileges, &size )) rights->privileges = 0;
++    size = sizeof(rights->access);
++    if (RegGetValueW( key, NULL, L"LogonRights", RRF_RT_REG_DWORD, NULL, &rights->access, &size )) rights->access = 0;
++}
++
++static NTSTATUS write_rights( HKEY key, const struct account_rights *rights )
++{
++    LSTATUS err;
++
++    if (!(err = RegSetValueExW( key, L"Privileges", 0, REG_QWORD, (const BYTE *)&rights->privileges, sizeof(rights->privileges) )))
++        err = RegSetValueExW( key, L"LogonRights", 0, REG_DWORD, (const BYTE *)&rights->access, sizeof(rights->access) );
++    return error_to_status( err );
++}
++
++NTSTATUS get_account_rights( PSID sid, struct account_rights *rights )
++{
++    NTSTATUS status;
++    HKEY key;
++
++    if ((status = open_account_key( sid, KEY_READ, FALSE, &key ))) return status;
++    read_rights( key, rights );
++    RegCloseKey( key );
++    return STATUS_SUCCESS;
++}
++
++/* The rights are added if the account has none yet. */
++static NTSTATUS change_account_rights( PSID sid, const struct account_rights *add, const struct account_rights *remove )
++{
++    struct account_rights rights;
++    NTSTATUS status;
++    HKEY key;
++
++    if ((status = open_account_key( sid, KEY_ALL_ACCESS, add != NULL, &key ))) return status;
++    read_rights( key, &rights );
++    if (add)
++    {
++        rights.privileges |= add->privileges;
++        rights.access     |= add->access;
++    }
++    if (remove)
++    {
++        rights.privileges &= ~remove->privileges;
++        rights.access     &= ~remove->access;
++    }
++    /* an account without rights is none */
++    if (remove && !rights.privileges && !rights.access) status = error_to_status( RegDeleteKeyW( key, L"" ));
++    else status = write_rights( key, &rights );
++    RegCloseKey( key );
++    return status;
++}
++
++static NTSTATUS find_right( const UNICODE_STRING *name, struct account_rights *rights )
++{
++    const WCHAR *str;
++    LUID luid = { 0 };
++    ULONG i;
++
++    if (!name || !name->Buffer) return STATUS_INVALID_PARAMETER;
++    for (i = 0; i < ARRAY_SIZE(logon_rights); i++)
++    {
++        if (!is_equal( logon_rights[i].name, name )) continue;
++        rights->access |= logon_rights[i].access;
++        return STATUS_SUCCESS;
++    }
++    for (i = SE_MIN_WELL_KNOWN_PRIVILEGE; i <= SE_MAX_WELL_KNOWN_PRIVILEGE; i++)
++    {
++        luid.LowPart = i;
++        if (!(str = get_wellknown_privilege_name( &luid )) || !is_equal( str, name )) continue;
++        rights->privileges |= PRIV( i );
++        return STATUS_SUCCESS;
++    }
++    return STATUS_NO_SUCH_PRIVILEGE;
++}
++
++static NTSTATUS find_rights( const UNICODE_STRING *names, ULONG count, struct account_rights *rights )
++{
++    NTSTATUS status = STATUS_SUCCESS;
++    ULONG i;
++
++    memset( rights, 0, sizeof(*rights) );
++    if (count && !names) return STATUS_INVALID_PARAMETER;
++    for (i = 0; i < count && !status; i++) status = find_right( &names[i], rights );
++    return status;
++}
++
++/******************************************************************************
++ * LsaAddAccountRights [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaAddAccountRights( LSA_HANDLE policy, PSID sid, LSA_UNICODE_STRING *names, ULONG count )
++{
++    struct account_rights rights;
++    NTSTATUS status;
++
++    TRACE( "(%p, %s, %p, %lu)\n", policy, debugstr_sid(sid), names, count );
++
++    if (!policy) return STATUS_INVALID_HANDLE;
++    if (!sid) return STATUS_INVALID_PARAMETER;
++    if ((status = find_rights( names, count, &rights ))) return status;
++    return change_account_rights( sid, &rights, NULL );
++}
++
++/******************************************************************************
++ * LsaRemoveAccountRights [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaRemoveAccountRights( LSA_HANDLE policy, PSID sid, BOOLEAN all, LSA_UNICODE_STRING *names, ULONG count )
++{
++    struct account_rights rights;
++    NTSTATUS status;
++
++    TRACE( "(%p, %s, %d, %p, %lu)\n", policy, debugstr_sid(sid), all, names, count );
++
++    if (!policy) return STATUS_INVALID_HANDLE;
++    if (!sid || (!all && !names)) return STATUS_INVALID_PARAMETER;
++    if (all)
++    {
++        rights.privileges = ~(ULONGLONG)0;
++        rights.access = ~0u;
++    }
++    else if ((status = find_rights( names, count, &rights ))) return status;
++    return change_account_rights( sid, NULL, &rights );
++}
++
++/******************************************************************************
++ * LsaEnumerateAccountRights [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaEnumerateAccountRights( LSA_HANDLE policy, PSID sid, LSA_UNICODE_STRING **names, ULONG *ret_count )
++{
++    const WCHAR *found[64 + ARRAY_SIZE(logon_rights)];
++    struct account_rights rights;
++    UNICODE_STRING *strings;
++    ULONG i, count = 0, size;
++    LUID luid = { 0 };
++    NTSTATUS status;
++    WCHAR *data;
++
++    TRACE( "(%p, %s, %p, %p)\n", policy, debugstr_sid(sid), names, ret_count );
++
++    if (!policy) return STATUS_INVALID_HANDLE;
++    if (!sid || !names || !ret_count) return STATUS_INVALID_PARAMETER;
++    *names = NULL;
++    *ret_count = 0;
++    if ((status = get_account_rights( sid, &rights ))) return status;
++
++    for (i = SE_MIN_WELL_KNOWN_PRIVILEGE; i <= SE_MAX_WELL_KNOWN_PRIVILEGE; i++)
++    {
++        luid.LowPart = i;
++        if (rights.privileges & PRIV( i ) && (found[count] = get_wellknown_privilege_name( &luid ))) count++;
++    }
++    for (i = 0; i < ARRAY_SIZE(logon_rights); i++)
++        if (rights.access & logon_rights[i].access) found[count++] = logon_rights[i].name;
++    if (!count) return STATUS_OBJECT_NAME_NOT_FOUND;
++
++    for (i = size = 0; i < count; i++) size += sizeof(*strings) + (wcslen( found[i] ) + 1) * sizeof(WCHAR);
++    if (!(strings = malloc( size ))) return STATUS_NO_MEMORY;
++    data = (WCHAR *)(strings + count);
++    for (i = 0; i < count; i++)
++    {
++        wcscpy( data, found[i] );
++        RtlInitUnicodeString( &strings[i], data );
++        data += wcslen( data ) + 1;
++    }
++    *names = strings;
++    *ret_count = count;
++    return STATUS_SUCCESS;
++}
++
++/* with one of these rights, or all of them */
++static NTSTATUS list_accounts( const struct account_rights *wanted, ULONG start, LSA_ENUMERATION_INFORMATION **ret, ULONG *ret_count )
++{
++    ULONG i, index = 0, count = 0, allocated = 0;
++    struct { BYTE data[SECURITY_MAX_SID_SIZE]; } *sids = NULL, *new;
++    LSA_ENUMERATION_INFORMATION *info;
++    WCHAR name[256];
++    HKEY accounts;
++    NTSTATUS status;
++
++    if ((status = open_policy_key( L"Accounts", KEY_READ, &accounts ))) return status;
++    for (i = 0; !status; i++)
++    {
++        struct account_rights rights;
++        DWORD len = ARRAY_SIZE(name);
++        HKEY key;
++        PSID sid;
++
++        if (RegEnumKeyExW( accounts, i, name, &len, NULL, NULL, NULL, NULL )) break;
++        if (RegOpenKeyExW( accounts, name, 0, KEY_READ, &key )) continue;
++        read_rights( key, &rights );
++        RegCloseKey( key );
++        if (wanted && !(rights.privileges & wanted->privileges) && !(rights.access & wanted->access)) continue;
++        if (!ConvertStringSidToSidW( name, &sid )) continue;
++        if (index++ >= start)
++        {
++            if (count == allocated)
++            {
++                allocated = max( 16, allocated * 2 );
++                if ((new = realloc( sids, allocated * sizeof(*sids) ))) sids = new;
++                else status = STATUS_NO_MEMORY;
++            }
++            if (!status) CopySid( sizeof(*sids), &sids[count++], sid );
++        }
++        LocalFree( sid );
++    }
++    RegCloseKey( accounts );
++
++    if (!status && !count) status = STATUS_NO_MORE_ENTRIES;
++    if (!status)
++    {
++        if ((info = malloc( count * (sizeof(*info) + sizeof(*sids)) )))
++        {
++            memcpy( info + count, sids, count * sizeof(*sids) );
++            for (i = 0; i < count; i++) info[i].Sid = (char *)(info + count) + i * sizeof(*sids);
++            *ret = info;
++            *ret_count = count;
++        }
++        else status = STATUS_NO_MEMORY;
++    }
++    free( sids );
++    return status;
++}
++
++/******************************************************************************
++ * LsaEnumerateAccounts [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaEnumerateAccounts( LSA_HANDLE policy, LSA_ENUMERATION_HANDLE *context, void **buffer, ULONG max_size, ULONG *count )
++{
++    NTSTATUS status;
++
++    TRACE( "(%p, %p, %p, %lu, %p)\n", policy, context, buffer, max_size, count );
++
++    if (!policy) return STATUS_INVALID_HANDLE;
++    if (!context || !buffer || !count) return STATUS_INVALID_PARAMETER;
++    *buffer = NULL;
++    *count = 0;
++    if (!(status = list_accounts( NULL, *context, (LSA_ENUMERATION_INFORMATION **)buffer, count ))) *context += *count;
++    return status;
++}
++
++/******************************************************************************
++ * LsaEnumerateAccountsWithUserRight [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaEnumerateAccountsWithUserRight( LSA_HANDLE policy, LSA_UNICODE_STRING *name, void **buffer, ULONG *count )
++{
++    struct account_rights rights;
++    NTSTATUS status;
++
++    TRACE( "(%p, %s, %p, %p)\n", policy, name ? debugstr_us(name) : "(null)", buffer, count );
++
++    if (!policy) return STATUS_INVALID_HANDLE;
++    if (!buffer || !count) return STATUS_INVALID_PARAMETER;
++    *buffer = NULL;
++    *count = 0;
++    if (name && (status = find_rights( name, 1, &rights ))) return status;
++    return list_accounts( name ? &rights : NULL, 0, (LSA_ENUMERATION_INFORMATION **)buffer, count );
++}
++
++
++/* handles of accounts and secrets */
++
++enum handle_type
++{
++    HANDLE_ACCOUNT = 0x4163636f,
++    HANDLE_SECRET  = 0x53656372,
++};
++
++struct policy_object
++{
++    enum handle_type type;
++    ACCESS_MASK      access;
++    union
++    {
++        BYTE  sid[SECURITY_MAX_SID_SIZE];
++        WCHAR name[MAX_SECRET_NAME + 1];
++    } u;
++};
++
++static struct policy_object *get_object( LSA_HANDLE handle, enum handle_type type )
++{
++    struct policy_object *object = handle;
++
++    if (!object || object == POLICY_HANDLE || object->type != type) return NULL;
++    return object;
++}
++
++static NTSTATUS create_object( enum handle_type type, ACCESS_MASK access, const void *data, SIZE_T size, LSA_HANDLE *ret )
++{
++    struct policy_object *object;
++
++    if (!(object = calloc( 1, sizeof(*object) ))) return STATUS_NO_MEMORY;
++    object->type = type;
++    object->access = access;
++    memcpy( &object->u, data, size );
++    *ret = object;
++    return STATUS_SUCCESS;
++}
++
++/******************************************************************************
++ * LsaClose [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaClose( LSA_HANDLE handle )
++{
++    struct policy_object *object = handle;
++
++    TRACE( "(%p)\n", handle );
++
++    if (!handle) return STATUS_INVALID_HANDLE;
++    if (handle == POLICY_HANDLE) return STATUS_SUCCESS;
++    if (object->type != HANDLE_ACCOUNT && object->type != HANDLE_SECRET) return STATUS_INVALID_HANDLE;
++    object->type = 0;
++    free( object );
++    return STATUS_SUCCESS;
++}
++
++/******************************************************************************
++ * LsaOpenAccount [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaOpenAccount( LSA_HANDLE policy, PSID sid, ACCESS_MASK access, LSA_HANDLE *account )
++{
++    NTSTATUS status;
++    HKEY key;
++
++    TRACE( "(%p, %s, %#lx, %p)\n", policy, debugstr_sid(sid), access, account );
++
++    if (!policy) return STATUS_INVALID_HANDLE;
++    if (!account) return STATUS_INVALID_PARAMETER;
++    *account = NULL;
++    if ((status = open_account_key( sid, KEY_READ, FALSE, &key ))) return status;
++    RegCloseKey( key );
++    return create_object( HANDLE_ACCOUNT, access, sid, GetLengthSid( sid ), account );
++}
++
++/******************************************************************************
++ * LsaCreateAccount [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaCreateAccount( LSA_HANDLE policy, PSID sid, ACCESS_MASK access, LSA_HANDLE *account )
++{
++    NTSTATUS status;
++    HKEY key;
++
++    TRACE( "(%p, %s, %#lx, %p)\n", policy, debugstr_sid(sid), access, account );
++
++    if (!policy) return STATUS_INVALID_HANDLE;
++    if (!account) return STATUS_INVALID_PARAMETER;
++    *account = NULL;
++    if (!(status = open_account_key( sid, KEY_READ, FALSE, &key )))
++    {
++        RegCloseKey( key );
++        return STATUS_OBJECT_NAME_COLLISION;
++    }
++    if (status != STATUS_OBJECT_NAME_NOT_FOUND) return status;
++    if ((status = open_account_key( sid, KEY_ALL_ACCESS, TRUE, &key ))) return status;
++    RegCloseKey( key );
++    return create_object( HANDLE_ACCOUNT, access, sid, GetLengthSid( sid ), account );
++}
++
++/******************************************************************************
++ * LsaEnumeratePrivilegesOfAccount [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaEnumeratePrivilegesOfAccount( LSA_HANDLE account, PRIVILEGE_SET **ret )
++{
++    struct policy_object *object = get_object( account, HANDLE_ACCOUNT );
++    struct account_rights rights;
++    PRIVILEGE_SET *set;
++    NTSTATUS status;
++    ULONG i;
++
++    TRACE( "(%p, %p)\n", account, ret );
++
++    if (!object) return STATUS_INVALID_HANDLE;
++    if (!ret) return STATUS_INVALID_PARAMETER;
++    if ((status = get_account_rights( object->u.sid, &rights ))) return status;
++    if (!(set = calloc( 1, offsetof( PRIVILEGE_SET, Privilege[64] )))) return STATUS_NO_MEMORY;
++    for (i = 0; i < 64; i++)
++        if (rights.privileges & PRIV( i )) set->Privilege[set->PrivilegeCount++].Luid.LowPart = i;
++    *ret = set;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS get_privileges( const PRIVILEGE_SET *set, struct account_rights *rights )
++{
++    ULONG i;
++
++    memset( rights, 0, sizeof(*rights) );
++    if (!set) return STATUS_INVALID_PARAMETER;
++    for (i = 0; i < set->PrivilegeCount; i++)
++    {
++        if (!get_wellknown_privilege_name( &set->Privilege[i].Luid )) return STATUS_NO_SUCH_PRIVILEGE;
++        rights->privileges |= PRIV( set->Privilege[i].Luid.LowPart );
++    }
++    return STATUS_SUCCESS;
++}
++
++/******************************************************************************
++ * LsaAddPrivilegesToAccount [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaAddPrivilegesToAccount( LSA_HANDLE account, PRIVILEGE_SET *set )
++{
++    struct policy_object *object = get_object( account, HANDLE_ACCOUNT );
++    struct account_rights rights;
++    NTSTATUS status;
++
++    TRACE( "(%p, %p)\n", account, set );
++
++    if (!object) return STATUS_INVALID_HANDLE;
++    if ((status = get_privileges( set, &rights ))) return status;
++    return change_account_rights( object->u.sid, &rights, NULL );
++}
++
++/* The account stays, even if it has none left. */
++static NTSTATUS set_rights( PSID sid, const struct account_rights *rights )
++{
++    NTSTATUS status;
++    HKEY key;
++
++    if ((status = open_account_key( sid, KEY_ALL_ACCESS, FALSE, &key ))) return status;
++    status = write_rights( key, rights );
++    RegCloseKey( key );
++    return status;
++}
++
++/******************************************************************************
++ * LsaRemovePrivilegesFromAccount [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaRemovePrivilegesFromAccount( LSA_HANDLE account, BOOLEAN all, PRIVILEGE_SET *set )
++{
++    struct policy_object *object = get_object( account, HANDLE_ACCOUNT );
++    struct account_rights rights, remove = { ~(ULONGLONG)0 };
++    NTSTATUS status;
++
++    TRACE( "(%p, %d, %p)\n", account, all, set );
++
++    if (!object) return STATUS_INVALID_HANDLE;
++    if (!all && (status = get_privileges( set, &remove ))) return status;
++    if ((status = get_account_rights( object->u.sid, &rights ))) return status;
++    rights.privileges &= ~remove.privileges;
++    return set_rights( object->u.sid, &rights );
++}
++
++/******************************************************************************
++ * LsaGetSystemAccessAccount [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaGetSystemAccessAccount( LSA_HANDLE account, ULONG *access )
++{
++    struct policy_object *object = get_object( account, HANDLE_ACCOUNT );
++    struct account_rights rights;
++    NTSTATUS status;
++
++    TRACE( "(%p, %p)\n", account, access );
++
++    if (!object) return STATUS_INVALID_HANDLE;
++    if (!access) return STATUS_INVALID_PARAMETER;
++    if (!(status = get_account_rights( object->u.sid, &rights ))) *access = rights.access;
++    return status;
++}
++
++/******************************************************************************
++ * LsaSetSystemAccessAccount [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaSetSystemAccessAccount( LSA_HANDLE account, ULONG access )
++{
++    struct policy_object *object = get_object( account, HANDLE_ACCOUNT );
++    struct account_rights rights;
++    NTSTATUS status;
++    ULONG i, valid = 0;
++
++    TRACE( "(%p, %#lx)\n", account, access );
++
++    if (!object) return STATUS_INVALID_HANDLE;
++    for (i = 0; i < ARRAY_SIZE(logon_rights); i++) valid |= logon_rights[i].access;
++    if (access & ~valid) return STATUS_INVALID_PARAMETER;
++    if ((status = get_account_rights( object->u.sid, &rights ))) return status;
++    rights.access = access;
++    return set_rights( object->u.sid, &rights );
++}
++
++
++/* secrets */
++
++static NTSTATUS get_secret_name( const UNICODE_STRING *str, WCHAR name[MAX_SECRET_NAME + 1] )
++{
++    if (!str || !str->Buffer || !str->Length) return STATUS_INVALID_PARAMETER;
++    if (str->Length > MAX_SECRET_NAME * sizeof(WCHAR)) return STATUS_NAME_TOO_LONG;
++    memcpy( name, str->Buffer, str->Length );
++    name[str->Length / sizeof(WCHAR)] = 0;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS read_secret( HKEY key, const WCHAR *name, UNICODE_STRING **ret )
++{
++    UNICODE_STRING *str;
++    DWORD size = 0;
++    LSTATUS err;
++
++    if ((err = RegGetValueW( key, NULL, name, RRF_RT_REG_BINARY, NULL, NULL, &size ))) return error_to_status( err );
++    if (!(str = calloc( 1, sizeof(*str) + size + sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
++    str->Buffer = (WCHAR *)(str + 1);
++    if ((err = RegGetValueW( key, NULL, name, RRF_RT_REG_BINARY, NULL, str->Buffer, &size )))
++    {
++        free( str );
++        return error_to_status( err );
++    }
++    str->Length = str->MaximumLength = size;
++    *ret = str;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS write_secret( HKEY key, const WCHAR *name, const UNICODE_STRING *data )
++{
++    if (data->Length && !data->Buffer) return STATUS_INVALID_PARAMETER;
++    return error_to_status( RegSetValueExW( key, name, 0, REG_BINARY, (const BYTE *)data->Buffer, data->Length ));
++}
++
++/******************************************************************************
++ * LsaRetrievePrivateData [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaRetrievePrivateData( LSA_HANDLE policy, LSA_UNICODE_STRING *name, LSA_UNICODE_STRING **data )
++{
++    WCHAR str[MAX_SECRET_NAME + 1];
++    NTSTATUS status;
++    HKEY key;
++
++    TRACE( "(%p, %s, %p)\n", policy, name ? debugstr_us(name) : "(null)", data );
++
++    if (!policy) return STATUS_INVALID_HANDLE;
++    if (!data) return STATUS_INVALID_PARAMETER;
++    *data = NULL;
++    if ((status = get_secret_name( name, str ))) return status;
++    if ((status = open_policy_key( L"Secrets", KEY_READ, &key ))) return status;
++    status = read_secret( key, str, data );
++    RegCloseKey( key );
++    return status;
++}
++
++/******************************************************************************
++ * LsaStorePrivateData [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaStorePrivateData( LSA_HANDLE policy, LSA_UNICODE_STRING *name, LSA_UNICODE_STRING *data )
++{
++    WCHAR str[MAX_SECRET_NAME + ARRAY_SIZE(OLD_SUFFIX)];
++    NTSTATUS status;
++    HKEY key;
++
++    TRACE( "(%p, %s, %p)\n", policy, name ? debugstr_us(name) : "(null)", data );
++
++    if (!policy) return STATUS_INVALID_HANDLE;
++    if ((status = get_secret_name( name, str ))) return status;
++    if ((status = open_policy_key( L"Secrets", KEY_ALL_ACCESS, &key ))) return status;
++    if (data) status = write_secret( key, str, data );
++    else
++    {
++        status = error_to_status( RegDeleteValueW( key, str ));
++        wcscat( str, OLD_SUFFIX );
++        RegDeleteValueW( key, str );
++    }
++    RegCloseKey( key );
++    return status;
++}
++
++/******************************************************************************
++ * LsaCreateSecret [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaCreateSecret( LSA_HANDLE policy, LSA_UNICODE_STRING *name, ACCESS_MASK access, LSA_HANDLE *secret )
++{
++    UNICODE_STRING empty = { 0 };
++    WCHAR str[MAX_SECRET_NAME + 1];
++    NTSTATUS status;
++    HKEY key;
++
++    TRACE( "(%p, %s, %#lx, %p)\n", policy, name ? debugstr_us(name) : "(null)", access, secret );
++
++    if (!policy) return STATUS_INVALID_HANDLE;
++    if (!secret) return STATUS_INVALID_PARAMETER;
++    *secret = NULL;
++    if ((status = get_secret_name( name, str ))) return status;
++    if ((status = open_policy_key( L"Secrets", KEY_ALL_ACCESS, &key ))) return status;
++    if (!RegQueryValueExW( key, str, NULL, NULL, NULL, NULL )) status = STATUS_OBJECT_NAME_COLLISION;
++    else status = write_secret( key, str, &empty );
++    RegCloseKey( key );
++    return status ? status : create_object( HANDLE_SECRET, access, str, sizeof(str), secret );
++}
++
++/******************************************************************************
++ * LsaOpenSecret [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaOpenSecret( LSA_HANDLE policy, LSA_UNICODE_STRING *name, ACCESS_MASK access, LSA_HANDLE *secret )
++{
++    WCHAR str[MAX_SECRET_NAME + 1];
++    NTSTATUS status;
++    HKEY key;
++
++    TRACE( "(%p, %s, %#lx, %p)\n", policy, name ? debugstr_us(name) : "(null)", access, secret );
++
++    if (!policy) return STATUS_INVALID_HANDLE;
++    if (!secret) return STATUS_INVALID_PARAMETER;
++    *secret = NULL;
++    if ((status = get_secret_name( name, str ))) return status;
++    if ((status = open_policy_key( L"Secrets", KEY_READ, &key ))) return status;
++    status = error_to_status( RegQueryValueExW( key, str, NULL, NULL, NULL, NULL ));
++    RegCloseKey( key );
++    return status ? status : create_object( HANDLE_SECRET, access, str, sizeof(str), secret );
++}
++
++/******************************************************************************
++ * LsaSetSecret [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaSetSecret( LSA_HANDLE secret, LSA_UNICODE_STRING *current, LSA_UNICODE_STRING *old )
++{
++    struct policy_object *object = get_object( secret, HANDLE_SECRET );
++    WCHAR old_name[MAX_SECRET_NAME + ARRAY_SIZE(OLD_SUFFIX)];
++    UNICODE_STRING *previous = NULL;
++    NTSTATUS status;
++    HKEY key;
++
++    TRACE( "(%p, %p, %p)\n", secret, current, old );
++
++    if (!object) return STATUS_INVALID_HANDLE;
++    if ((status = open_policy_key( L"Secrets", KEY_ALL_ACCESS, &key ))) return status;
++    wcscpy( old_name, object->u.name );
++    wcscat( old_name, OLD_SUFFIX );
++
++    /* without a given one, the old value is what has been there until now */
++    if (!old && current && !read_secret( key, object->u.name, &previous )) old = previous;
++    if (old) status = write_secret( key, old_name, old );
++    if (!status && current) status = write_secret( key, object->u.name, current );
++    free( previous );
++    RegCloseKey( key );
++    return status;
++}
++
++/******************************************************************************
++ * LsaQuerySecret [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaQuerySecret( LSA_HANDLE secret, LSA_UNICODE_STRING **current, LARGE_INTEGER *current_time,
++                                LSA_UNICODE_STRING **old, LARGE_INTEGER *old_time )
++{
++    struct policy_object *object = get_object( secret, HANDLE_SECRET );
++    WCHAR old_name[MAX_SECRET_NAME + ARRAY_SIZE(OLD_SUFFIX)];
++    NTSTATUS status;
++    HKEY key;
++
++    TRACE( "(%p, %p, %p, %p, %p)\n", secret, current, current_time, old, old_time );
++
++    if (!object) return STATUS_INVALID_HANDLE;
++    if ((status = open_policy_key( L"Secrets", KEY_READ, &key ))) return status;
++    wcscpy( old_name, object->u.name );
++    wcscat( old_name, OLD_SUFFIX );
++    if (current)
++    {
++        *current = NULL;
++        status = read_secret( key, object->u.name, current );
++    }
++    if (old)
++    {
++        *old = NULL;
++        read_secret( key, old_name, old );
++    }
++    /* nobody has written them down */
++    if (current_time) current_time->QuadPart = 0;
++    if (old_time) old_time->QuadPart = 0;
++    RegCloseKey( key );
++    return status;
++}
++
++/******************************************************************************
++ * LsaDelete [ADVAPI32.@]
++ */
++NTSTATUS WINAPI LsaDelete( LSA_HANDLE handle )
++{
++    struct policy_object *object;
++    NTSTATUS status;
++    HKEY key;
++
++    TRACE( "(%p)\n", handle );
++
++    if ((object = get_object( handle, HANDLE_ACCOUNT )))
++    {
++        if ((status = open_account_key( object->u.sid, KEY_ALL_ACCESS, FALSE, &key ))) return status;
++        status = error_to_status( RegDeleteKeyW( key, L"" ));
++        RegCloseKey( key );
++    }
++    else if ((object = get_object( handle, HANDLE_SECRET )))
++    {
++        UNICODE_STRING name;
++
++        RtlInitUnicodeString( &name, object->u.name );
++        status = LsaStorePrivateData( POLICY_HANDLE, &name, NULL );
++    }
++    else return STATUS_INVALID_HANDLE;
++
++    if (!status) LsaClose( handle );
++    return status;
++}
++
++
++/* names of SIDs that aren't in the database of accounts */
++
++static BOOL get_mapping( HKEY mappings, const WCHAR *sid, WCHAR *domain, WCHAR *account )
++{
++    DWORD size = (MAX_MAPPED_NAME + 1) * sizeof(WCHAR);
++
++    if (RegGetValueW( mappings, sid, L"Domain", RRF_RT_REG_SZ, NULL, domain, &size )) return FALSE;
++    size = (MAX_MAPPED_NAME + 1) * sizeof(WCHAR);
++    if (RegGetValueW( mappings, sid, L"Account", RRF_RT_REG_SZ, NULL, account, &size )) account[0] = 0;
++    return TRUE;
++}
++
++/* The account is empty for a domain. */
++BOOL find_mapped_sid( PSID sid, WCHAR domain[MAX_MAPPED_NAME + 1], WCHAR account[MAX_MAPPED_NAME + 1] )
++{
++    BOOL ret = FALSE;
++    HKEY mappings;
++    WCHAR *str;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, mapping_path, 0, KEY_READ, &mappings )) return FALSE;
++    if (ConvertSidToStringSidW( sid, &str ))
++    {
++        ret = get_mapping( mappings, str, domain, account );
++        LocalFree( str );
++    }
++    RegCloseKey( mappings );
++    return ret;
++}
++
++/* The domain can be missing. A name without a domain can be that of one. */
++BOOL find_mapped_name( const UNICODE_STRING *domain, const UNICODE_STRING *account, PSID *sid,
++                       WCHAR domain_name[MAX_MAPPED_NAME + 1], BOOL *is_domain )
++{
++    WCHAR name[256], account_name[MAX_MAPPED_NAME + 1];
++    BOOL ret = FALSE;
++    HKEY mappings;
++    DWORD i;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, mapping_path, 0, KEY_READ, &mappings )) return FALSE;
++    for (i = 0; !ret; i++)
++    {
++        DWORD len = ARRAY_SIZE(name);
++
++        if (RegEnumKeyExW( mappings, i, name, &len, NULL, NULL, NULL, NULL )) break;
++        if (!get_mapping( mappings, name, domain_name, account_name )) continue;
++        if (domain && domain->Buffer)
++        {
++            if (!is_equal( domain_name, domain ) || !is_equal( account_name, account )) continue;
++            *is_domain = !account_name[0];
++        }
++        else
++        {
++            *is_domain = !account_name[0];
++            if (!is_equal( *is_domain ? domain_name : account_name, account )) continue;
++        }
++        ret = ConvertStringSidToSidW( name, sid );
++    }
++    RegCloseKey( mappings );
++    return ret;
++}
++
++static NTSTATUS add_mapping( const LSA_SID_NAME_MAPPING_OPERATION_ADD_INPUT *input, LSA_SID_NAME_MAPPING_OPERATION_ERROR *error )
++{
++    static const SID_IDENTIFIER_AUTHORITY authority = { SECURITY_NT_AUTHORITY };
++    WCHAR domain[MAX_MAPPED_NAME + 1], account[MAX_MAPPED_NAME + 1], *str;
++    BOOL is_domain = !input->AccountName.Length, dummy;
++    BYTE sid[SECURITY_MAX_SID_SIZE], domain_sid[SECURITY_MAX_SID_SIZE];
++    HKEY mappings, key;
++    SID_NAME_USE use;
++    DWORD size, len;
++    LSTATUS err;
++    PSID other;
++
++    *error = LsaSidNameMappingOperation_NonMappingError;
++    if (!input->DomainName.Length || input->DomainName.Length > MAX_MAPPED_NAME * sizeof(WCHAR) ||
++        input->AccountName.Length > MAX_MAPPED_NAME * sizeof(WCHAR)) return STATUS_INVALID_PARAMETER;
++    if (!input->Sid || !IsValidSid( input->Sid ) || !*GetSidSubAuthorityCount( input->Sid ) ||
++        memcmp( GetSidIdentifierAuthority( input->Sid ), &authority, sizeof(authority) ) ||
++        *GetSidSubAuthority( input->Sid, 0 ) < SECURITY_MIN_BASE_RID ||
++        *GetSidSubAuthority( input->Sid, 0 ) > SECURITY_MAX_BASE_RID ||
++        is_domain != (*GetSidSubAuthorityCount( input->Sid ) == 1)) return STATUS_INVALID_SID;
++    CopySid( sizeof(sid), sid, input->Sid );
++
++    if (!is_domain)
++    {
++        UNICODE_STRING none = { 0 };
++
++        /* an account needs its domain before */
++        if (!find_mapped_name( &input->DomainName, &none, &other, domain, &dummy ))
++        {
++            *error = LsaSidNameMappingOperation_DomainNotFound;
++            return STATUS_NO_SUCH_DOMAIN;
++        }
++        CopySid( sizeof(domain_sid), domain_sid, other );
++        LocalFree( other );
++        if (*GetSidSubAuthority( domain_sid, 0 ) != *GetSidSubAuthority( sid, 0 ))
++        {
++            *error = LsaSidNameMappingOperation_DomainSidPrefixMismatch;
++            return STATUS_INVALID_SID;
++        }
++    }
++
++    len = ARRAY_SIZE(domain);
++    size = ARRAY_SIZE(account);
++    if (LookupAccountSidW( NULL, sid, account, &size, domain, &len, &use ))
++    {
++        *error = LsaSidNameMappingOperation_SidCollision;
++        return STATUS_OBJECT_NAME_COLLISION;
++    }
++    if (!(str = malloc( input->DomainName.Length + input->AccountName.Length + 2 * sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
++    swprintf( str, (input->DomainName.Length + input->AccountName.Length) / sizeof(WCHAR) + 2, is_domain ? L"%.*s" : L"%.*s\\%.*s",
++              (int)(input->DomainName.Length / sizeof(WCHAR)), input->DomainName.Buffer,
++              (int)(input->AccountName.Length / sizeof(WCHAR)), input->AccountName.Buffer );
++    len = ARRAY_SIZE(domain);
++    size = sizeof(domain_sid);
++    if (LookupAccountNameW( NULL, str, domain_sid, &size, domain, &len, &use ))
++    {
++        free( str );
++        *error = LsaSidNameMappingOperation_NameCollision;
++        return STATUS_OBJECT_NAME_COLLISION;
++    }
++    free( str );
++
++    if ((err = RegCreateKeyExW( HKEY_LOCAL_MACHINE, mapping_path, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &mappings, NULL )))
++        return error_to_status( err );
++    if (!ConvertSidToStringSidW( sid, &str )) err = ERROR_OUTOFMEMORY;
++    else
++    {
++        if (!(err = RegCreateKeyExW( mappings, str, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &key, NULL )))
++        {
++            memcpy( domain, input->DomainName.Buffer, input->DomainName.Length );
++            domain[input->DomainName.Length / sizeof(WCHAR)] = 0;
++            memcpy( account, input->AccountName.Buffer, input->AccountName.Length );
++            account[input->AccountName.Length / sizeof(WCHAR)] = 0;
++            RegSetValueExW( key, L"Account", 0, REG_SZ, (BYTE *)account, (wcslen( account ) + 1) * sizeof(WCHAR) );
++            err = RegSetValueExW( key, L"Domain", 0, REG_SZ, (BYTE *)domain, (wcslen( domain ) + 1) * sizeof(WCHAR) );
++            RegCloseKey( key );
++        }
++        LocalFree( str );
++    }
++    RegCloseKey( mappings );
++    if (!err) *error = LsaSidNameMappingOperation_Success;
++    return error_to_status( err );
++}
++
++/* A domain goes together with its accounts. */
++static NTSTATUS remove_mapping( const LSA_SID_NAME_MAPPING_OPERATION_REMOVE_INPUT *input, LSA_SID_NAME_MAPPING_OPERATION_ERROR *error )
++{
++    WCHAR name[256], domain[MAX_MAPPED_NAME + 1], account[MAX_MAPPED_NAME + 1];
++    BOOL found = FALSE;
++    HKEY mappings;
++    DWORD i = 0;
++    LSTATUS err;
++
++    *error = LsaSidNameMappingOperation_NonMappingError;
++    if (!input->DomainName.Length) return STATUS_INVALID_PARAMETER;
++    err = RegOpenKeyExW( HKEY_LOCAL_MACHINE, mapping_path, 0, KEY_ALL_ACCESS, &mappings );
++    if (err && err != ERROR_FILE_NOT_FOUND) return error_to_status( err );
++    while (!err)
++    {
++        DWORD len = ARRAY_SIZE(name);
++
++        if (RegEnumKeyExW( mappings, i, name, &len, NULL, NULL, NULL, NULL )) break;
++        i++;
++        if (!get_mapping( mappings, name, domain, account ) || !is_equal( domain, &input->DomainName )) continue;
++        if (input->AccountName.Length && !is_equal( account, &input->AccountName )) continue;
++        if ((err = RegDeleteKeyW( mappings, name ))) break;
++        found = TRUE;
++        i--;
++    }
++    if (err != ERROR_FILE_NOT_FOUND) RegCloseKey( mappings );
++    if (err && err != ERROR_FILE_NOT_FOUND) return error_to_status( err );
++    *error = found ? LsaSidNameMappingOperation_Success : LsaSidNameMappingOperation_MappingNotFound;
++    return found ? STATUS_SUCCESS : STATUS_NOT_FOUND;
++}
++
++/******************************************************************************
++ * LsaManageSidNameMapping [ADVAPI32.@]
++ *
++ * The documentation doesn't tell which status goes with the errors.
++ */
++NTSTATUS WINAPI LsaManageSidNameMapping( LSA_SID_NAME_MAPPING_OPERATION_TYPE type, LSA_SID_NAME_MAPPING_OPERATION_INPUT *input,
++                                         LSA_SID_NAME_MAPPING_OPERATION_OUTPUT **output )
++{
++    LSA_SID_NAME_MAPPING_OPERATION_ERROR error = LsaSidNameMappingOperation_Success;
++    NTSTATUS status = STATUS_SUCCESS;
++    ULONG i;
++
++    TRACE( "(%d, %p, %p)\n", type, input, output );
++
++    if (!input || !output) return STATUS_INVALID_PARAMETER;
++    *output = NULL;
++    switch (type)
++    {
++    case LsaSidNameMappingOperation_Add:
++        status = add_mapping( &input->AddInput, &error );
++        break;
++    case LsaSidNameMappingOperation_Remove:
++        status = remove_mapping( &input->RemoveInput, &error );
++        break;
++    case LsaSidNameMappingOperation_AddMultiple:
++        for (i = 0; i < input->AddMultipleInput.Count && !status; i++)
++            status = add_mapping( &input->AddMultipleInput.Mappings[i], &error );
++        break;
++    default:
++        return STATUS_INVALID_PARAMETER;
++    }
++    if ((*output = calloc( 1, sizeof(**output) ))) (*output)->AddOutput.ErrorCode = error;
++    return status;
++}
+diff --git a/dlls/advapi32/security.c b/dlls/advapi32/security.c
+index cb6ddfc0..467c7deb 100644
+--- a/dlls/advapi32/security.c
++++ b/dlls/advapi32/security.c
+@@ -36,6 +36,7 @@
+ #include "aclapi.h"
+ #include "objbase.h"
+ #include "iads.h"
++#include "ntsam.h"
+ #include "advapi32_misc.h"
+ #include "lmcons.h"
+ #include "userenv.h"
+@@ -251,7 +252,7 @@ BOOL ADVAPI_IsLocalComputer(LPCWSTR ServerName)
+ static BOOL WINAPI init_computer_sid( INIT_ONCE *init_once, void *parameter, void **context )
+ {
+     DWORD *sub_authority = parameter;
+-    unsigned int i, count;
++    unsigned int count;
+     DWORD len, index;
+     BOOL found = FALSE;
+     DWORD values[3];
+@@ -265,10 +266,10 @@ static BOOL WINAPI init_computer_sid( INIT_ONCE *init_once, void *parameter, voi
+         count = sscanf(buffer, "S-1-5-21-%lu-%lu-%lu", &values[0], &values[1], &values[2]);
+         if (count == 3)
+         {
+-            if (found)
+-                ERR( "Multiple users are not supported.\n" );
+-            for (i = 0; i < 3; ++i)
+-                sub_authority[i] = values[i];
++            /* other users of this computer have the same */
++            if (found && memcmp( sub_authority, values, sizeof(values) ))
++                ERR( "Multiple computers are not supported.\n" );
++            memcpy( sub_authority, values, sizeof(values) );
+             found = TRUE;
+         }
+         ++index;
+@@ -967,6 +968,52 @@ static WCHAR *get_service_name( PSID sid )
+     return ret;
+ }
+ 
++/* open the domain of the accounts that users have made, or the one with the groups that every computer has */
++static NTSTATUS open_account_domain( BOOL builtin, SAM_HANDLE *domain )
++{
++    static SID builtin_sid = { SID_REVISION, 1, { SECURITY_NT_AUTHORITY }, { SECURITY_BUILTIN_DOMAIN_RID } };
++    SAM_HANDLE server;
++    NTSTATUS status;
++    MAX_SID local;
++
++    if (!builtin && !ADVAPI_GetComputerSid( &local )) return STATUS_NO_SUCH_DOMAIN;
++    if ((status = SamConnect( NULL, &server, SAM_SERVER_CONNECT | SAM_SERVER_LOOKUP_DOMAIN, NULL ))) return status;
++    status = SamOpenDomain( server, DOMAIN_LOOKUP, builtin ? (PSID)&builtin_sid : (PSID)&local, domain );
++    SamCloseHandle( server );
++    return status;
++}
++
++/* The SID has to be one of this computer. */
++static WCHAR *get_account_name( PSID sid, SID_NAME_USE *use )
++{
++    ULONG count = *GetSidSubAuthorityCount( sid );
++    BOOL builtin = *GetSidSubAuthority( sid, 0 ) == SECURITY_BUILTIN_DOMAIN_RID;
++    UNICODE_STRING *names;
++    SAM_HANDLE domain;
++    SID_NAME_USE *uses;
++    WCHAR *ret = NULL;
++
++    if (open_account_domain( builtin, &domain )) return NULL;
++    if (!SamLookupIdsInDomain( domain, 1, GetSidSubAuthority( sid, count - 1 ), &names, &uses ))
++    {
++        ret = wcsdup( names[0].Buffer );
++        *use = uses[0];
++        SamFreeMemory( names );
++        SamFreeMemory( uses );
++    }
++    SamCloseHandle( domain );
++    return ret;
++}
++
++static BOOL is_builtin_account( PSID sid )
++{
++    static const SID_IDENTIFIER_AUTHORITY authority = { SECURITY_NT_AUTHORITY };
++
++    return IsValidSid( sid ) && *GetSidSubAuthorityCount( sid ) == 2 &&
++           !memcmp( GetSidIdentifierAuthority( sid ), &authority, sizeof(authority) ) &&
++           *GetSidSubAuthority( sid, 0 ) == SECURITY_BUILTIN_DOMAIN_RID;
++}
++
+ /******************************************************************************
+  * LookupAccountSidW [ADVAPI32.@]
+  *
+@@ -996,6 +1043,7 @@ LookupAccountSidW(
+     SID_NAME_USE use = 0;
+     LPWSTR computer_name = NULL;
+     LPWSTR account_name = NULL;
++    WCHAR mapped_domain[MAX_MAPPED_NAME + 1], mapped_account[MAX_MAPPED_NAME + 1];
+ 
+     TRACE("(%s,sid=%s,%p,%p(%lu),%p,%p(%lu),%p)\n",
+ 	  debugstr_w(system),debugstr_sid(sid),
+@@ -1029,6 +1077,17 @@ LookupAccountSidW(
+         use = SidTypeWellKnownGroup;
+     }
+ 
++    if (dm == NULL && is_builtin_account(sid) && (account_name = get_account_name(sid, &use))) {
++        ac = account_name;
++        dm = L"BUILTIN";
++    }
++
++    if (dm == NULL && find_mapped_sid(sid, mapped_domain, mapped_account)) {
++        ac = mapped_account;
++        dm = mapped_domain;
++        use = mapped_account[0] ? SidTypeWellKnownGroup : SidTypeDomain;
++    }
++
+     if (dm == NULL) {
+         MAX_SID local;
+ 
+@@ -1049,22 +1108,16 @@ LookupAccountSidW(
+                     local.SubAuthorityCount++;
+ 
+                     if (EqualPrefixSid(sid, &local)) {
++                        DWORD rid = ((MAX_SID *)sid)->SubAuthority[4];
++
+                         dm = computer_name;
+                         use = 1;
+-                        switch (((MAX_SID *)sid)->SubAuthority[4]) {
+-                        case DOMAIN_USER_RID_ADMIN:
+-                            ac = L"Administrator";
+-                            break;
+-                        case DOMAIN_USER_RID_GUEST:
+-                            ac = L"Guest";
+-                            break;
++                        /* the user of the host is known without the database */
++                        if (rid != 1000 && (account_name = get_account_name(sid, &use))) ac = account_name;
++                        else switch (rid) {
+                         case DOMAIN_GROUP_RID_ADMINS:
+                             ac = L"Domain Admins";
+                             break;
+-                        case DOMAIN_GROUP_RID_USERS:
+-                            ac = L"None";
+-                            use = SidTypeGroup;
+-                            break;
+                         case DOMAIN_GROUP_RID_GUESTS:
+                             ac = L"Domain Guests";
+                             break;
+@@ -1423,7 +1476,7 @@ static BOOL match_account( ULONG idx, const LSA_UNICODE_STRING *account )
+ /*
+  * Helper function for LookupAccountNameW
+  */
+-BOOL lookup_local_wellknown_name( const LSA_UNICODE_STRING *account_and_domain,
++static BOOL lookup_local_wellknown_name( const LSA_UNICODE_STRING *account_and_domain,
+                                   PSID Sid, LPDWORD cbSid,
+                                   LPWSTR ReferencedDomainName,
+                                   LPDWORD cchReferencedDomainName,
+@@ -1486,7 +1539,7 @@ BOOL lookup_local_wellknown_name( const LSA_UNICODE_STRING *account_and_domain,
+     return ret;
+ }
+ 
+-BOOL lookup_local_user_name( const LSA_UNICODE_STRING *account_and_domain,
++static BOOL lookup_local_user_name( const LSA_UNICODE_STRING *account_and_domain,
+                              PSID Sid, LPDWORD cbSid,
+                              LPWSTR ReferencedDomainName,
+                              LPDWORD cchReferencedDomainName,
+@@ -1511,8 +1564,8 @@ BOOL lookup_local_user_name( const LSA_UNICODE_STRING *account_and_domain,
+         if (GetComputerNameW( userName, &nameLen ) &&
+             (domain.Length / sizeof(WCHAR) != nameLen || wcsnicmp( domain.Buffer, userName, nameLen )))
+         {
+-            SetLastError(ERROR_NONE_MAPPED);
+-            ret = FALSE;
++            free( userName );
++            return FALSE;
+         }
+         nameLen = UNLEN + 1;
+     }
+@@ -1538,8 +1591,89 @@ BOOL lookup_local_user_name( const LSA_UNICODE_STRING *account_and_domain,
+     return ret;
+ }
+ 
++/* what LookupAccountNameW() returns */
++static BOOL return_sid( PSID src, const WCHAR *src_domain, SID_NAME_USE src_use,
++                        PSID sid, DWORD *sid_size, WCHAR *domain, DWORD *domain_size, SID_NAME_USE *use )
++{
++    DWORD size = GetLengthSid( src ), len = wcslen( src_domain );
++    BOOL fits = *sid_size >= size && *domain_size > len;
++
++    /* some callers aren't interested in the domain */
++    if (sid && *sid_size >= size) CopySid( size, sid, src );
++    *sid_size = size;
++    *domain_size = fits ? len : len + 1;
++    if (!fits)
++    {
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    if (domain) wcscpy( domain, src_domain );
++    *use = src_use;
++    return TRUE;
++}
++
++/* users and groups of this computer, the groups that every computer has come first */
++static BOOL lookup_local_account_name( const LSA_UNICODE_STRING *account_and_domain, PSID sid, DWORD *sid_size,
++                                       WCHAR *domain_name, DWORD *domain_size, SID_NAME_USE *use, BOOL *handled )
++{
++    WCHAR computer[MAX_COMPUTERNAME_LENGTH + 1];
++    LSA_UNICODE_STRING account, domain;
++    DWORD len = ARRAY_SIZE(computer);
++    BOOL ret = FALSE;
++    int builtin;
++
++    *handled = FALSE;
++    split_domain_account( account_and_domain, &account, &domain );
++    if (!account.Length || !GetComputerNameW( computer, &len )) return FALSE;
++
++    for (builtin = 1; builtin >= 0 && !*handled; builtin--)
++    {
++        const WCHAR *name = builtin ? L"BUILTIN" : computer;
++        SAM_HANDLE handle;
++        SID_NAME_USE *uses;
++        ULONG *rids;
++        PSID found;
++
++        if (domain.Buffer && (domain.Length != wcslen( name ) * sizeof(WCHAR) ||
++                              wcsnicmp( domain.Buffer, name, domain.Length / sizeof(WCHAR) ))) continue;
++        if (open_account_domain( builtin, &handle )) continue;
++        if (!SamLookupNamesInDomain( handle, 1, &account, &rids, &uses ))
++        {
++            if (!SamRidToSid( handle, rids[0], &found ))
++            {
++                ret = return_sid( found, name, uses[0], sid, sid_size, domain_name, domain_size, use );
++                *handled = TRUE;
++                SamFreeMemory( found );
++            }
++            SamFreeMemory( rids );
++            SamFreeMemory( uses );
++        }
++        SamCloseHandle( handle );
++    }
++    return ret;
++}
++
++/* those that a program has defined with LsaManageSidNameMapping() */
++static BOOL lookup_mapped_name( const LSA_UNICODE_STRING *account_and_domain, PSID sid, DWORD *sid_size,
++                                WCHAR *domain_name, DWORD *domain_size, SID_NAME_USE *use, BOOL *handled )
++{
++    WCHAR found_domain[MAX_MAPPED_NAME + 1];
++    LSA_UNICODE_STRING account, domain;
++    BOOL ret, is_domain;
++    PSID found;
++
++    *handled = FALSE;
++    split_domain_account( account_and_domain, &account, &domain );
++    if (!account.Length || !find_mapped_name( &domain, &account, &found, found_domain, &is_domain )) return FALSE;
++    *handled = TRUE;
++    ret = return_sid( found, found_domain, is_domain ? SidTypeDomain : SidTypeWellKnownGroup,
++                      sid, sid_size, domain_name, domain_size, use );
++    LocalFree( found );
++    return ret;
++}
++
+ /* Every service has an account of its own, whose SID is made of its name. */
+-BOOL lookup_local_service_name( const LSA_UNICODE_STRING *account_and_domain, PSID sid, DWORD *sid_size,
++static BOOL lookup_local_service_name( const LSA_UNICODE_STRING *account_and_domain, PSID sid, DWORD *sid_size,
+                                 WCHAR *domain_name, DWORD *domain_size, SID_NAME_USE *use, BOOL *handled )
+ {
+     static const DWORD domain_len = ARRAY_SIZE(service_domainW) - 1;
+@@ -1594,6 +1728,20 @@ BOOL lookup_local_service_name( const LSA_UNICODE_STRING *account_and_domain, PS
+     return TRUE;
+ }
+ 
++/* The name is known if handled is set, even if the buffers are too small. */
++BOOL lookup_local_name( const LSA_UNICODE_STRING *name, PSID sid, DWORD *sid_size, WCHAR *domain,
++                        DWORD *domain_size, SID_NAME_USE *use, BOOL *handled )
++{
++    BOOL ret;
++
++    ret = lookup_local_wellknown_name( name, sid, sid_size, domain, domain_size, use, handled );
++    if (!*handled) ret = lookup_local_service_name( name, sid, sid_size, domain, domain_size, use, handled );
++    if (!*handled) ret = lookup_local_user_name( name, sid, sid_size, domain, domain_size, use, handled );
++    if (!*handled) ret = lookup_local_account_name( name, sid, sid_size, domain, domain_size, use, handled );
++    if (!*handled) ret = lookup_mapped_name( name, sid, sid_size, domain, domain_size, use, handled );
++    return ret;
++}
++
+ /******************************************************************************
+  * LookupAccountNameW [ADVAPI32.@]
+  */
+@@ -1621,20 +1769,7 @@ BOOL WINAPI LookupAccountNameW( LPCWSTR lpSystemName, LPCWSTR lpAccountName, PSI
+ 
+     RtlInitUnicodeString( &account, lpAccountName );
+ 
+-    /* Check well known SIDs first */
+-    ret = lookup_local_wellknown_name( &account, Sid, cbSid, ReferencedDomainName,
+-                                       cchReferencedDomainName, peUse, &handled );
+-    if (handled)
+-        return ret;
+-
+-    ret = lookup_local_service_name( &account, Sid, cbSid, ReferencedDomainName,
+-                                     cchReferencedDomainName, peUse, &handled );
+-    if (handled)
+-        return ret;
+-
+-    /* Check user names */
+-    ret = lookup_local_user_name( &account, Sid, cbSid, ReferencedDomainName,
+-                                  cchReferencedDomainName, peUse, &handled);
++    ret = lookup_local_name( &account, Sid, cbSid, ReferencedDomainName, cchReferencedDomainName, peUse, &handled );
+     if (handled)
+         return ret;
+ 
+diff --git a/dlls/advapi32/tests/lsa.c b/dlls/advapi32/tests/lsa.c
+index d23fa607..8e96bcf3 100644
+--- a/dlls/advapi32/tests/lsa.c
++++ b/dlls/advapi32/tests/lsa.c
+@@ -41,6 +41,20 @@ DEFINE_GUID(GUID_NULL,0,0,0,0,0,0,0,0,0,0,0);
+ static BOOL (WINAPI *pGetSystemPreferredUILanguages)(DWORD, ULONG*, WCHAR*, ULONG*);
+ static NTSTATUS (WINAPI *pLsaGetUserName)(PUNICODE_STRING *user, PUNICODE_STRING *domain);
+ 
++static NTSTATUS (WINAPI *pLsaAddPrivilegesToAccount)(LSA_HANDLE,PRIVILEGE_SET*);
++static NTSTATUS (WINAPI *pLsaCreateAccount)(LSA_HANDLE,PSID,ACCESS_MASK,LSA_HANDLE*);
++static NTSTATUS (WINAPI *pLsaCreateSecret)(LSA_HANDLE,LSA_UNICODE_STRING*,ACCESS_MASK,LSA_HANDLE*);
++static NTSTATUS (WINAPI *pLsaDelete)(LSA_HANDLE);
++static NTSTATUS (WINAPI *pLsaEnumeratePrivilegesOfAccount)(LSA_HANDLE,PRIVILEGE_SET**);
++static NTSTATUS (WINAPI *pLsaGetSystemAccessAccount)(LSA_HANDLE,ULONG*);
++static NTSTATUS (WINAPI *pLsaManageSidNameMapping)(LSA_SID_NAME_MAPPING_OPERATION_TYPE,LSA_SID_NAME_MAPPING_OPERATION_INPUT*,LSA_SID_NAME_MAPPING_OPERATION_OUTPUT**);
++static NTSTATUS (WINAPI *pLsaOpenAccount)(LSA_HANDLE,PSID,ACCESS_MASK,LSA_HANDLE*);
++static NTSTATUS (WINAPI *pLsaOpenSecret)(LSA_HANDLE,LSA_UNICODE_STRING*,ACCESS_MASK,LSA_HANDLE*);
++static NTSTATUS (WINAPI *pLsaQuerySecret)(LSA_HANDLE,LSA_UNICODE_STRING**,LARGE_INTEGER*,LSA_UNICODE_STRING**,LARGE_INTEGER*);
++static NTSTATUS (WINAPI *pLsaRemovePrivilegesFromAccount)(LSA_HANDLE,BOOLEAN,PRIVILEGE_SET*);
++static NTSTATUS (WINAPI *pLsaSetSecret)(LSA_HANDLE,LSA_UNICODE_STRING*,LSA_UNICODE_STRING*);
++static NTSTATUS (WINAPI *pLsaSetSystemAccessAccount)(LSA_HANDLE,ULONG);
++
+ static void test_lsa(void)
+ {
+     NTSTATUS status;
+@@ -823,6 +837,351 @@ static void test_lsa_policy(void)
+     LsaClose(policy);
+ }
+ 
++static BOOL has_right( LSA_HANDLE policy, PSID sid, const WCHAR *name, ULONG *count )
++{
++    LSA_UNICODE_STRING *rights;
++    NTSTATUS status;
++    BOOL ret = FALSE;
++    ULONG i;
++
++    *count = 0;
++    status = LsaEnumerateAccountRights( policy, sid, &rights, count );
++    ok( !status || status == STATUS_OBJECT_NAME_NOT_FOUND, "got %#lx\n", status );
++    if (status) return FALSE;
++    for (i = 0; i < *count; i++) if (!wcscmp( rights[i].Buffer, name )) ret = TRUE;
++    LsaFreeMemory( rights );
++    return ret;
++}
++
++static BOOL has_account( LSA_HANDLE policy, const WCHAR *name, PSID sid )
++{
++    LSA_ENUMERATION_INFORMATION *info;
++    LSA_UNICODE_STRING right;
++    NTSTATUS status;
++    ULONG count, i;
++    BOOL ret = FALSE;
++
++    RtlInitUnicodeString( &right, name );
++    status = LsaEnumerateAccountsWithUserRight( policy, &right, (void **)&info, &count );
++    ok( !status || status == STATUS_NO_MORE_ENTRIES, "got %#lx\n", status );
++    if (status) return FALSE;
++    for (i = 0; i < count; i++) if (EqualSid( info[i].Sid, sid )) ret = TRUE;
++    LsaFreeMemory( info );
++    return ret;
++}
++
++static void test_account_rights(void)
++{
++    static SID test_sid = { SID_REVISION, 1, { SECURITY_NT_AUTHORITY }, { 1234 } };
++    LSA_OBJECT_ATTRIBUTES attr = { sizeof(attr) };
++    LSA_UNICODE_STRING names[2], *rights;
++    LSA_ENUMERATION_INFORMATION *info;
++    BYTE buffer[SECURITY_MAX_SID_SIZE];
++    LSA_ENUMERATION_HANDLE context = 0;
++    PRIVILEGE_SET set = { 1 };
++    LSA_HANDLE policy;
++    NTSTATUS status;
++    DWORD size;
++    ULONG count;
++
++    status = LsaOpenPolicy( NULL, &attr, POLICY_ALL_ACCESS, &policy );
++    if (status == STATUS_ACCESS_DENIED)
++    {
++        skip( "not enough permissions for account rights\n" );
++        return;
++    }
++    ok( !status, "got %#lx\n", status );
++
++    size = sizeof(buffer);
++    CreateWellKnownSid( WinBuiltinAdministratorsSid, NULL, buffer, &size );
++    ok( has_right( policy, buffer, L"SeDebugPrivilege", &count ), "missing\n" );
++    ok( has_right( policy, buffer, L"SeInteractiveLogonRight", &count ), "missing\n" );
++    ok( !has_right( policy, buffer, L"SeTcbPrivilege", &count ), "found\n" );
++    ok( count > 10, "got %lu\n", count );
++    ok( has_account( policy, L"SeBackupPrivilege", buffer ), "missing\n" );
++
++    status = LsaEnumerateAccountRights( policy, &test_sid, &rights, &count );
++    ok( status == STATUS_OBJECT_NAME_NOT_FOUND, "got %#lx\n", status );
++    ok( !count, "got %lu\n", count );
++    RtlInitUnicodeString( &names[0], L"SeServiceLogonRight" );
++    RtlInitUnicodeString( &names[1], L"SeNoSuchRight" );
++    status = LsaAddAccountRights( policy, &test_sid, names, 2 );
++    ok( status == STATUS_NO_SUCH_PRIVILEGE, "got %#lx\n", status );
++    RtlInitUnicodeString( &names[1], L"SeBackupPrivilege" );
++    status = LsaAddAccountRights( policy, &test_sid, names, 2 );
++    ok( !status, "got %#lx\n", status );
++    status = LsaAddAccountRights( policy, &test_sid, names, 1 );
++    ok( !status, "got %#lx\n", status );
++    ok( has_right( policy, &test_sid, L"SeServiceLogonRight", &count ), "missing\n" );
++    ok( has_right( policy, &test_sid, L"SeBackupPrivilege", &count ), "missing\n" );
++    ok( count == 2, "got %lu\n", count );
++    ok( has_account( policy, L"SeBackupPrivilege", &test_sid ), "missing\n" );
++    ok( !has_account( policy, L"SeRestorePrivilege", &test_sid ), "found\n" );
++    status = LsaEnumerateAccountsWithUserRight( policy, &names[0], NULL, &count );
++    ok( status, "succeeded\n" );
++    RtlInitUnicodeString( &names[1], L"SeNoSuchRight" );
++    status = LsaEnumerateAccountsWithUserRight( policy, &names[1], (void **)&info, &count );
++    ok( status == STATUS_NO_SUCH_PRIVILEGE, "got %#lx\n", status );
++    status = LsaEnumerateAccounts( policy, &context, (void **)&info, 0x10000, &count );
++    ok( !status, "got %#lx\n", status );
++    ok( count > 5, "got %lu\n", count );
++    LsaFreeMemory( info );
++    status = LsaEnumerateAccounts( policy, &context, (void **)&info, 0x10000, &count );
++    ok( status == STATUS_NO_MORE_ENTRIES, "got %#lx\n", status );
++
++    status = LsaRemoveAccountRights( policy, &test_sid, FALSE, NULL, 0 );
++    ok( status == STATUS_INVALID_PARAMETER, "got %#lx\n", status );
++    status = LsaRemoveAccountRights( policy, &test_sid, FALSE, names, 1 );
++    ok( !status, "got %#lx\n", status );
++    ok( !has_right( policy, &test_sid, L"SeServiceLogonRight", &count ), "found\n" );
++    ok( count == 1, "got %lu\n", count );
++    status = LsaRemoveAccountRights( policy, &test_sid, TRUE, NULL, 0 );
++    ok( !status, "got %#lx\n", status );
++    status = LsaEnumerateAccountRights( policy, &test_sid, &rights, &count );
++    ok( status == STATUS_OBJECT_NAME_NOT_FOUND, "got %#lx\n", status );
++    status = LsaRemoveAccountRights( policy, &test_sid, TRUE, NULL, 0 );
++    ok( status == STATUS_OBJECT_NAME_NOT_FOUND, "got %#lx\n", status );
++
++    if (pLsaCreateAccount)
++    {
++        PRIVILEGE_SET *privileges;
++        LSA_HANDLE account;
++        ULONG access;
++
++        status = pLsaOpenAccount( policy, &test_sid, ACCOUNT_ALL_ACCESS, &account );
++        ok( status == STATUS_OBJECT_NAME_NOT_FOUND, "got %#lx\n", status );
++        status = pLsaCreateAccount( policy, &test_sid, ACCOUNT_ALL_ACCESS, &account );
++        ok( !status, "got %#lx\n", status );
++        set.Privilege[0].Luid.LowPart = 18; /* SeRestorePrivilege */
++        status = pLsaAddPrivilegesToAccount( account, &set );
++        ok( !status, "got %#lx\n", status );
++        status = pLsaSetSystemAccessAccount( account, 1 );
++        ok( !status, "got %#lx\n", status );
++        access = 0;
++        status = pLsaGetSystemAccessAccount( account, &access );
++        ok( !status, "got %#lx\n", status );
++        ok( access == 1, "got %#lx\n", access );
++        ok( has_right( policy, &test_sid, L"SeRestorePrivilege", &count ), "missing\n" );
++        ok( has_right( policy, &test_sid, L"SeInteractiveLogonRight", &count ), "missing\n" );
++        ok( count == 2, "got %lu\n", count );
++        status = pLsaEnumeratePrivilegesOfAccount( account, &privileges );
++        ok( !status, "got %#lx\n", status );
++        ok( privileges->PrivilegeCount == 1, "got %lu\n", privileges->PrivilegeCount );
++        ok( privileges->Privilege[0].Luid.LowPart == 18, "got %lu\n", privileges->Privilege[0].Luid.LowPart );
++        LsaFreeMemory( privileges );
++        status = pLsaRemovePrivilegesFromAccount( account, FALSE, &set );
++        ok( !status, "got %#lx\n", status );
++        ok( !has_right( policy, &test_sid, L"SeRestorePrivilege", &count ), "found\n" );
++        status = pLsaDelete( account );
++        ok( !status, "got %#lx\n", status );
++        status = pLsaOpenAccount( policy, &test_sid, ACCOUNT_ALL_ACCESS, &account );
++        ok( status == STATUS_OBJECT_NAME_NOT_FOUND, "got %#lx\n", status );
++    }
++    LsaClose( policy );
++}
++
++static void test_private_data(void)
++{
++    LSA_OBJECT_ATTRIBUTES attr = { sizeof(attr) };
++    LSA_UNICODE_STRING name, data, *ret, *old;
++    LARGE_INTEGER time, old_time;
++    LSA_HANDLE policy;
++    NTSTATUS status;
++
++    status = LsaOpenPolicy( NULL, &attr, POLICY_ALL_ACCESS, &policy );
++    if (status == STATUS_ACCESS_DENIED)
++    {
++        skip( "not enough permissions for private data\n" );
++        return;
++    }
++    ok( !status, "got %#lx\n", status );
++
++    RtlInitUnicodeString( &name, L"L$lsw_test" );
++    RtlInitUnicodeString( &data, L"my secret" );
++    ret = (void *)0xdeadbeef;
++    status = LsaRetrievePrivateData( policy, &name, &ret );
++    ok( status == STATUS_OBJECT_NAME_NOT_FOUND, "got %#lx\n", status );
++    ok( !ret, "got %p\n", ret );
++    status = LsaStorePrivateData( policy, &name, &data );
++    ok( !status, "got %#lx\n", status );
++    status = LsaRetrievePrivateData( policy, &name, &ret );
++    ok( !status, "got %#lx\n", status );
++    ok( ret->Length == data.Length && !memcmp( ret->Buffer, data.Buffer, data.Length ), "got other data\n" );
++    LsaFreeMemory( ret );
++
++    if (pLsaOpenSecret)
++    {
++        LSA_HANDLE secret;
++
++        status = pLsaCreateSecret( policy, &name, SECRET_ALL_ACCESS, &secret );
++        ok( status == STATUS_OBJECT_NAME_COLLISION, "got %#lx\n", status );
++        status = pLsaOpenSecret( policy, &name, SECRET_ALL_ACCESS, &secret );
++        ok( !status, "got %#lx\n", status );
++        RtlInitUnicodeString( &data, L"new" );
++        status = pLsaSetSecret( secret, &data, NULL );
++        ok( !status, "got %#lx\n", status );
++        status = pLsaQuerySecret( secret, &ret, &time, &old, &old_time );
++        ok( !status, "got %#lx\n", status );
++        ok( ret->Length == data.Length && !memcmp( ret->Buffer, data.Buffer, data.Length ), "got other data\n" );
++        ok( old && old->Length == 18 && !memcmp( old->Buffer, L"my secret", 18 ), "got other old data\n" );
++        LsaFreeMemory( ret );
++        LsaFreeMemory( old );
++        LsaClose( secret );
++    }
++
++    status = LsaStorePrivateData( policy, &name, NULL );
++    ok( !status, "got %#lx\n", status );
++    status = LsaRetrievePrivateData( policy, &name, &ret );
++    ok( status == STATUS_OBJECT_NAME_NOT_FOUND, "got %#lx\n", status );
++    status = LsaStorePrivateData( policy, &name, NULL );
++    ok( status == STATUS_OBJECT_NAME_NOT_FOUND, "got %#lx\n", status );
++    LsaClose( policy );
++}
++
++static NTSTATUS map_name( BOOL add, const WCHAR *domain, const WCHAR *account, PSID sid, LSA_SID_NAME_MAPPING_OPERATION_ERROR *error )
++{
++    LSA_SID_NAME_MAPPING_OPERATION_INPUT input = {{{0}}};
++    LSA_SID_NAME_MAPPING_OPERATION_OUTPUT *output = NULL;
++    NTSTATUS status;
++
++    if (add)
++    {
++        RtlInitUnicodeString( &input.AddInput.DomainName, domain );
++        RtlInitUnicodeString( &input.AddInput.AccountName, account );
++        input.AddInput.Sid = sid;
++    }
++    else
++    {
++        RtlInitUnicodeString( &input.RemoveInput.DomainName, domain );
++        RtlInitUnicodeString( &input.RemoveInput.AccountName, account );
++    }
++    status = pLsaManageSidNameMapping( add ? LsaSidNameMappingOperation_Add : LsaSidNameMappingOperation_Remove, &input, &output );
++    *error = output ? output->AddOutput.ErrorCode : 0xdeadbeef;
++    if (output) LsaFreeMemory( output );
++    return status;
++}
++
++static void test_LsaManageSidNameMapping(void)
++{
++    static SID domain_sid = { SID_REVISION, 1, { SECURITY_NT_AUTHORITY }, { 110 } }, other_sid = { SID_REVISION, 1, { SECURITY_NT_AUTHORITY }, { 1 } };
++    LSA_SID_NAME_MAPPING_OPERATION_ERROR error;
++    LSA_OBJECT_ATTRIBUTES attr = { sizeof(attr) };
++    SID_IDENTIFIER_AUTHORITY authority = { SECURITY_NT_AUTHORITY };
++    LSA_REFERENCED_DOMAIN_LIST *domains;
++    WCHAR name[256], domain[256];
++    LSA_TRANSLATED_NAME *names;
++    LSA_TRANSLATED_SID *sids;
++    LSA_TRANSLATED_SID2 *sids2;
++    DWORD size, domain_size;
++    LSA_UNICODE_STRING str;
++    BYTE buffer[SECURITY_MAX_SID_SIZE];
++    PSID sid, sid_list[1];
++    LSA_HANDLE policy;
++    SID_NAME_USE use;
++    NTSTATUS status;
++    BOOL ret;
++
++    if (!pLsaManageSidNameMapping)
++    {
++        win_skip( "LsaManageSidNameMapping is missing\n" );
++        return;
++    }
++    AllocateAndInitializeSid( &authority, 3, 110, 5, 77, 0, 0, 0, 0, 0, &sid );
++
++    status = map_name( TRUE, L"LSW TEST", L"user", sid, &error );
++    if (status == STATUS_PRIVILEGE_NOT_HELD || status == STATUS_ACCESS_DENIED)
++    {
++        skip( "not enough permissions to map names\n" );
++        FreeSid( sid );
++        return;
++    }
++    ok( status, "succeeded\n" );
++    ok( error == LsaSidNameMappingOperation_DomainNotFound, "got %u\n", error );
++    status = map_name( TRUE, L"LSW TEST", NULL, &other_sid, &error );
++    ok( status, "succeeded\n" );
++    status = map_name( TRUE, L"LSW TEST", NULL, &domain_sid, &error );
++    ok( !status, "got %#lx\n", status );
++    ok( error == LsaSidNameMappingOperation_Success, "got %u\n", error );
++    status = map_name( TRUE, L"LSW TEST", NULL, &domain_sid, &error );
++    ok( status, "succeeded\n" );
++    ok( error == LsaSidNameMappingOperation_NameCollision || error == LsaSidNameMappingOperation_SidCollision, "got %u\n", error );
++    status = map_name( TRUE, L"LSW TEST", L"user", sid, &error );
++    ok( !status, "got %#lx\n", status );
++    ok( error == LsaSidNameMappingOperation_Success, "got %u\n", error );
++    status = map_name( TRUE, L"LSW TEST", L"user2", sid, &error );
++    ok( status, "succeeded\n" );
++    ok( error == LsaSidNameMappingOperation_SidCollision, "got %u\n", error );
++
++    size = ARRAY_SIZE(name);
++    domain_size = ARRAY_SIZE(domain);
++    ret = LookupAccountSidW( NULL, sid, name, &size, domain, &domain_size, &use );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !wcscmp( name, L"user" ), "got %s\n", debugstr_w(name) );
++    ok( !wcscmp( domain, L"LSW TEST" ), "got %s\n", debugstr_w(domain) );
++    ok( use == SidTypeWellKnownGroup, "got %u\n", use );
++    size = sizeof(buffer);
++    domain_size = ARRAY_SIZE(domain);
++    ret = LookupAccountNameW( NULL, L"LSW TEST\\user", buffer, &size, domain, &domain_size, &use );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( EqualSid( buffer, sid ), "got another SID\n" );
++    ok( !wcscmp( domain, L"LSW TEST" ), "got %s\n", debugstr_w(domain) );
++
++    status = LsaOpenPolicy( NULL, &attr, POLICY_LOOKUP_NAMES, &policy );
++    ok( !status, "got %#lx\n", status );
++    sid_list[0] = sid;
++    status = LsaLookupSids( policy, 1, sid_list, &domains, &names );
++    ok( !status, "got %#lx\n", status );
++    ok( names[0].Name.Length == 8 && !memcmp( names[0].Name.Buffer, L"user", 8 ), "got %s\n", debugstr_w(names[0].Name.Buffer) );
++    ok( domains->Entries == 1 && EqualSid( domains->Domains[0].Sid, &domain_sid ), "got another domain\n" );
++    LsaFreeMemory( names );
++    LsaFreeMemory( domains );
++    RtlInitUnicodeString( &str, L"LSW TEST\\user" );
++    status = LsaLookupNames( policy, 1, &str, &domains, &sids );
++    ok( !status, "got %#lx\n", status );
++    ok( sids[0].RelativeId == 77, "got %lu\n", sids[0].RelativeId );
++    LsaFreeMemory( sids );
++    LsaFreeMemory( domains );
++    status = LsaLookupNames2( policy, 0, 1, &str, &domains, &sids2 );
++    ok( !status, "got %#lx\n", status );
++    ok( EqualSid( sids2[0].Sid, sid ), "got another SID\n" );
++    LsaFreeMemory( sids2 );
++    LsaFreeMemory( domains );
++
++    RtlInitUnicodeString( &str, L"Guest" );
++    status = LsaLookupNames( policy, 1, &str, &domains, &sids );
++    ok( !status, "got %#lx\n", status );
++    ok( sids[0].Use == SidTypeUser, "got %u\n", sids[0].Use );
++    ok( sids[0].RelativeId == DOMAIN_USER_RID_GUEST, "got %lu\n", sids[0].RelativeId );
++    LsaFreeMemory( sids );
++    LsaFreeMemory( domains );
++    RtlInitUnicodeString( &str, L"BUILTIN\\Event Log Readers" );
++    status = LsaLookupNames( policy, 1, &str, &domains, &sids );
++    ok( !status, "got %#lx\n", status );
++    ok( sids[0].Use == SidTypeAlias, "got %u\n", sids[0].Use );
++    ok( sids[0].RelativeId == 573, "got %lu\n", sids[0].RelativeId );
++    LsaFreeMemory( sids );
++    LsaFreeMemory( domains );
++    RtlInitUnicodeString( &str, L"nosuchuser" );
++    status = LsaLookupNames( policy, 1, &str, &domains, &sids );
++    ok( status == STATUS_NONE_MAPPED, "got %#lx\n", status );
++    LsaFreeMemory( sids );
++    LsaFreeMemory( domains );
++    LsaClose( policy );
++
++    status = map_name( FALSE, L"LSW TEST", L"user", NULL, &error );
++    ok( !status, "got %#lx\n", status );
++    status = map_name( FALSE, L"LSW TEST", L"user", NULL, &error );
++    ok( status, "succeeded\n" );
++    ok( error == LsaSidNameMappingOperation_MappingNotFound, "got %u\n", error );
++    size = ARRAY_SIZE(name);
++    domain_size = ARRAY_SIZE(domain);
++    ret = LookupAccountSidW( NULL, sid, name, &size, domain, &domain_size, &use );
++    ok( !ret, "found %s\n", debugstr_w(name) );
++    status = map_name( FALSE, L"LSW TEST", NULL, NULL, &error );
++    ok( !status, "got %#lx\n", status );
++    FreeSid( sid );
++}
++
+ START_TEST(lsa)
+ {
+     HMODULE hkernel32 = GetModuleHandleA("kernel32.dll");
+@@ -839,4 +1198,23 @@ START_TEST(lsa)
+     test_audit_policy();
+     test_user_audit_policy();
+     test_lsa_policy();
++
++#define LOAD( name ) p##name = (void *)GetProcAddress( GetModuleHandleA( "advapi32.dll" ), #name )
++    LOAD( LsaAddPrivilegesToAccount );
++    LOAD( LsaCreateAccount );
++    LOAD( LsaCreateSecret );
++    LOAD( LsaDelete );
++    LOAD( LsaEnumeratePrivilegesOfAccount );
++    LOAD( LsaGetSystemAccessAccount );
++    LOAD( LsaManageSidNameMapping );
++    LOAD( LsaOpenAccount );
++    LOAD( LsaOpenSecret );
++    LOAD( LsaQuerySecret );
++    LOAD( LsaRemovePrivilegesFromAccount );
++    LOAD( LsaSetSecret );
++    LOAD( LsaSetSystemAccessAccount );
++#undef LOAD
++    test_account_rights();
++    test_private_data();
++    test_LsaManageSidNameMapping();
+ }
+diff --git a/include/ntlsa.h b/include/ntlsa.h
+index f8ffe847..b611b29c 100644
+--- a/include/ntlsa.h
++++ b/include/ntlsa.h
+@@ -22,11 +22,46 @@ typedef struct _POLICY_PRIVILEGE_DEFINITION
+     LUID LocalValue;
+ } POLICY_PRIVILEGE_DEFINITION, *PPOLICY_PRIVILEGE_DEFINITION;
+ 
++/* how an account can log on */
++#define SECURITY_ACCESS_INTERACTIVE_LOGON             0x00000001
++#define SECURITY_ACCESS_NETWORK_LOGON                 0x00000002
++#define SECURITY_ACCESS_BATCH_LOGON                   0x00000004
++#define SECURITY_ACCESS_SERVICE_LOGON                 0x00000010
++#define SECURITY_ACCESS_PROXY_LOGON                   0x00000020
++#define SECURITY_ACCESS_DENY_INTERACTIVE_LOGON        0x00000040
++#define SECURITY_ACCESS_DENY_NETWORK_LOGON            0x00000080
++#define SECURITY_ACCESS_DENY_BATCH_LOGON              0x00000100
++#define SECURITY_ACCESS_DENY_SERVICE_LOGON            0x00000200
++#define SECURITY_ACCESS_REMOTE_INTERACTIVE_LOGON      0x00000400
++#define SECURITY_ACCESS_DENY_REMOTE_INTERACTIVE_LOGON 0x00000800
++
++#define ACCOUNT_VIEW                 0x00000001
++#define ACCOUNT_ADJUST_PRIVILEGES    0x00000002
++#define ACCOUNT_ADJUST_QUOTAS        0x00000004
++#define ACCOUNT_ADJUST_SYSTEM_ACCESS 0x00000008
++#define ACCOUNT_ALL_ACCESS           (STANDARD_RIGHTS_REQUIRED | 0x0000000f)
++
++#define SECRET_SET_VALUE   0x00000001
++#define SECRET_QUERY_VALUE 0x00000002
++#define SECRET_ALL_ACCESS  (STANDARD_RIGHTS_REQUIRED | 0x00000003)
++
++NTSTATUS WINAPI LsaAddPrivilegesToAccount(LSA_HANDLE,PRIVILEGE_SET*);
++NTSTATUS WINAPI LsaCreateAccount(LSA_HANDLE,PSID,ACCESS_MASK,LSA_HANDLE*);
++NTSTATUS WINAPI LsaCreateSecret(LSA_HANDLE,LSA_UNICODE_STRING*,ACCESS_MASK,LSA_HANDLE*);
++NTSTATUS WINAPI LsaDelete(LSA_HANDLE);
+ NTSTATUS WINAPI LsaEnumerateAccounts(LSA_HANDLE,PLSA_ENUMERATION_HANDLE,PVOID*,ULONG,PULONG);
+ NTSTATUS WINAPI LsaEnumeratePrivileges(LSA_HANDLE,PLSA_ENUMERATION_HANDLE,PVOID*,ULONG,PULONG);
++NTSTATUS WINAPI LsaEnumeratePrivilegesOfAccount(LSA_HANDLE,PRIVILEGE_SET**);
++NTSTATUS WINAPI LsaGetSystemAccessAccount(LSA_HANDLE,ULONG*);
+ NTSTATUS WINAPI LsaLookupPrivilegeDisplayName(LSA_HANDLE policy, LSA_UNICODE_STRING *name,
+     LSA_UNICODE_STRING **display_name, SHORT *language);
+ NTSTATUS WINAPI LsaLookupPrivilegeName(LSA_HANDLE policy, LUID *value, LSA_UNICODE_STRING **name);
+ NTSTATUS WINAPI LsaLookupPrivilegeValue(LSA_HANDLE,LSA_UNICODE_STRING*,LUID*);
++NTSTATUS WINAPI LsaOpenAccount(LSA_HANDLE,PSID,ACCESS_MASK,LSA_HANDLE*);
++NTSTATUS WINAPI LsaOpenSecret(LSA_HANDLE,LSA_UNICODE_STRING*,ACCESS_MASK,LSA_HANDLE*);
++NTSTATUS WINAPI LsaQuerySecret(LSA_HANDLE,LSA_UNICODE_STRING**,LARGE_INTEGER*,LSA_UNICODE_STRING**,LARGE_INTEGER*);
+ NTSTATUS WINAPI LsaQuerySecurityObject(LSA_HANDLE,SECURITY_INFORMATION,PSECURITY_DESCRIPTOR*);
++NTSTATUS WINAPI LsaRemovePrivilegesFromAccount(LSA_HANDLE,BOOLEAN,PRIVILEGE_SET*);
++NTSTATUS WINAPI LsaSetSecret(LSA_HANDLE,LSA_UNICODE_STRING*,LSA_UNICODE_STRING*);
+ NTSTATUS WINAPI LsaSetSecurityObject(LSA_HANDLE,SECURITY_INFORMATION,PSECURITY_DESCRIPTOR);
++NTSTATUS WINAPI LsaSetSystemAccessAccount(LSA_HANDLE,ULONG);
+diff --git a/include/ntsecapi.h b/include/ntsecapi.h
+index 97810a81..2585f3cd 100644
+--- a/include/ntsecapi.h
++++ b/include/ntsecapi.h
+@@ -322,6 +322,11 @@ typedef struct
+     PLSA_TRUST_INFORMATION Domains;
+ } LSA_REFERENCED_DOMAIN_LIST, *PLSA_REFERENCED_DOMAIN_LIST;
+ 
++typedef struct _LSA_ENUMERATION_INFORMATION
++{
++    PSID Sid;
++} LSA_ENUMERATION_INFORMATION, *PLSA_ENUMERATION_INFORMATION;
++
+ typedef struct _LSA_TRANSLATED_SID
+ {
+     SID_NAME_USE Use;
+@@ -836,6 +841,67 @@ WINADVAPI BOOLEAN  WINAPI RtlGenRandom(PVOID,ULONG);
+ WINADVAPI NTSTATUS WINAPI RtlEncryptMemory(PVOID,ULONG,ULONG);
+ WINADVAPI NTSTATUS WINAPI RtlDecryptMemory(PVOID,ULONG,ULONG);
+ 
++typedef enum _LSA_SID_NAME_MAPPING_OPERATION_TYPE
++{
++    LsaSidNameMappingOperation_Add,
++    LsaSidNameMappingOperation_Remove,
++    LsaSidNameMappingOperation_AddMultiple
++} LSA_SID_NAME_MAPPING_OPERATION_TYPE, *PLSA_SID_NAME_MAPPING_OPERATION_TYPE;
++
++typedef enum _LSA_SID_NAME_MAPPING_OPERATION_ERROR
++{
++    LsaSidNameMappingOperation_Success,
++    LsaSidNameMappingOperation_NonMappingError,
++    LsaSidNameMappingOperation_NameCollision,
++    LsaSidNameMappingOperation_SidCollision,
++    LsaSidNameMappingOperation_DomainNotFound,
++    LsaSidNameMappingOperation_DomainSidPrefixMismatch,
++    LsaSidNameMappingOperation_MappingNotFound
++} LSA_SID_NAME_MAPPING_OPERATION_ERROR, *PLSA_SID_NAME_MAPPING_OPERATION_ERROR;
++
++typedef struct _LSA_SID_NAME_MAPPING_OPERATION_ADD_INPUT
++{
++    UNICODE_STRING DomainName;
++    UNICODE_STRING AccountName;
++    PSID           Sid;
++    ULONG          Flags;
++} LSA_SID_NAME_MAPPING_OPERATION_ADD_INPUT, *PLSA_SID_NAME_MAPPING_OPERATION_ADD_INPUT;
++
++typedef struct _LSA_SID_NAME_MAPPING_OPERATION_REMOVE_INPUT
++{
++    UNICODE_STRING DomainName;
++    UNICODE_STRING AccountName;
++} LSA_SID_NAME_MAPPING_OPERATION_REMOVE_INPUT, *PLSA_SID_NAME_MAPPING_OPERATION_REMOVE_INPUT;
++
++typedef struct _LSA_SID_NAME_MAPPING_OPERATION_ADD_MULTIPLE_INPUT
++{
++    ULONG                                     Count;
++    PLSA_SID_NAME_MAPPING_OPERATION_ADD_INPUT Mappings;
++} LSA_SID_NAME_MAPPING_OPERATION_ADD_MULTIPLE_INPUT, *PLSA_SID_NAME_MAPPING_OPERATION_ADD_MULTIPLE_INPUT;
++
++typedef union _LSA_SID_NAME_MAPPING_OPERATION_INPUT
++{
++    LSA_SID_NAME_MAPPING_OPERATION_ADD_INPUT          AddInput;
++    LSA_SID_NAME_MAPPING_OPERATION_REMOVE_INPUT       RemoveInput;
++    LSA_SID_NAME_MAPPING_OPERATION_ADD_MULTIPLE_INPUT AddMultipleInput;
++} LSA_SID_NAME_MAPPING_OPERATION_INPUT, *PLSA_SID_NAME_MAPPING_OPERATION_INPUT;
++
++typedef struct _LSA_SID_NAME_MAPPING_OPERATION_GENERIC_OUTPUT
++{
++    LSA_SID_NAME_MAPPING_OPERATION_ERROR ErrorCode;
++} LSA_SID_NAME_MAPPING_OPERATION_GENERIC_OUTPUT, *PLSA_SID_NAME_MAPPING_OPERATION_GENERIC_OUTPUT;
++
++typedef LSA_SID_NAME_MAPPING_OPERATION_GENERIC_OUTPUT LSA_SID_NAME_MAPPING_OPERATION_ADD_OUTPUT, *PLSA_SID_NAME_MAPPING_OPERATION_ADD_OUTPUT;
++typedef LSA_SID_NAME_MAPPING_OPERATION_GENERIC_OUTPUT LSA_SID_NAME_MAPPING_OPERATION_REMOVE_OUTPUT, *PLSA_SID_NAME_MAPPING_OPERATION_REMOVE_OUTPUT;
++typedef LSA_SID_NAME_MAPPING_OPERATION_GENERIC_OUTPUT LSA_SID_NAME_MAPPING_OPERATION_ADD_MULTIPLE_OUTPUT, *PLSA_SID_NAME_MAPPING_OPERATION_ADD_MULTIPLE_OUTPUT;
++
++typedef union _LSA_SID_NAME_MAPPING_OPERATION_OUTPUT
++{
++    LSA_SID_NAME_MAPPING_OPERATION_ADD_OUTPUT          AddOutput;
++    LSA_SID_NAME_MAPPING_OPERATION_REMOVE_OUTPUT       RemoveOutput;
++    LSA_SID_NAME_MAPPING_OPERATION_ADD_MULTIPLE_OUTPUT AddMultipleOutput;
++} LSA_SID_NAME_MAPPING_OPERATION_OUTPUT, *PLSA_SID_NAME_MAPPING_OPERATION_OUTPUT;
++
+ WINADVAPI NTSTATUS WINAPI LsaAddAccountRights(LSA_HANDLE,PSID,PLSA_UNICODE_STRING,ULONG);
+ WINADVAPI NTSTATUS WINAPI LsaClose(LSA_HANDLE);
+ WINADVAPI NTSTATUS WINAPI LsaCreateTrustedDomainEx(LSA_HANDLE,PTRUSTED_DOMAIN_INFORMATION_EX,
+@@ -853,6 +919,8 @@ WINADVAPI NTSTATUS WINAPI LsaLookupNames2(LSA_HANDLE,ULONG,ULONG,PLSA_UNICODE_ST
+                                           PLSA_TRANSLATED_SID2*);
+ WINADVAPI NTSTATUS WINAPI LsaLookupSids(LSA_HANDLE,ULONG,PSID *,PLSA_REFERENCED_DOMAIN_LIST *,PLSA_TRANSLATED_NAME *);
+ WINADVAPI NTSTATUS WINAPI LsaLookupSids2(LSA_HANDLE,ULONG,ULONG,PSID *,PLSA_REFERENCED_DOMAIN_LIST *,PLSA_TRANSLATED_NAME *);
++WINADVAPI NTSTATUS WINAPI LsaManageSidNameMapping(LSA_SID_NAME_MAPPING_OPERATION_TYPE,PLSA_SID_NAME_MAPPING_OPERATION_INPUT,
++                                                  PLSA_SID_NAME_MAPPING_OPERATION_OUTPUT*);
+ WINADVAPI ULONG    WINAPI LsaNtStatusToWinError(NTSTATUS);
+ WINADVAPI NTSTATUS WINAPI LsaOpenPolicy(PLSA_UNICODE_STRING,PLSA_OBJECT_ATTRIBUTES,ACCESS_MASK,PLSA_HANDLE);
+ WINADVAPI NTSTATUS WINAPI LsaOpenTrustedDomainByName(LSA_HANDLE,PLSA_UNICODE_STRING,ACCESS_MASK,PLSA_HANDLE);
+-- 
+2.43.0
+

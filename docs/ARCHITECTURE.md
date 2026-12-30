@@ -410,6 +410,26 @@ the profile of the system finds those of the user. So:
 
 For Linux, all of them are the user who started LSW. The accounts are there for compatibility, not for protection.
 
+### Users, groups and the security policy (`dlls/samlib`, `dlls/netapi32/access.c`, `dlls/advapi32/policy.c`)
+
+Installers and services make accounts, put them into groups and give them rights. In Wine, `NetUserAdd()` changed a list
+in the memory of the process, and nobody else ever saw the user. LSW has a database:
+
+* `samlib.dll` keeps it in `HKLM\SAM\SAM`, in a layout of its own: two domains (the computer and `BUILTIN`), and in
+  each the users, groups and aliases by the number at the end of their SID, with an index of the names. A mutex guards
+  changes of several values. There is no server: every process works on the registry with its own rights, and the
+  access rights of the keys decide. Everybody can read accounts, administrators can change them.
+* The hashes of passwords are in keys that only administrators and `SYSTEM` can open. The registry's files get the mode
+  0600. That's all the protection there is: who can read the files of the prefix gets the hashes, and a
+  program that isn't elevated can't change even its own user's password.
+* `netapi32.dll` is a layer above it, as on Windows. Its many structures are described by tables with one line for each field.
+* The user who started LSW is the one with the number 1000. LSW doesn't know this user's password.
+* `HKLM\SECURITY\Policy` has the rights of accounts, with Windows' defaults, and private data, which isn't
+  encrypted, only protected like the hashes.
+* `LookupAccountName()` and its relatives look at the accounts that every Windows has, then at services, the
+  user, the database, and names that programs have given to SIDs below `S-1-5-80` to `S-1-5-111`. Those are gone with the last
+  program, as they are gone on Windows after a restart.
+
 ### Hotkeys
 
 With X11, a program gets the keys that are typed into its windows. Hotkeys of Windows programs therefore only worked there, which is
