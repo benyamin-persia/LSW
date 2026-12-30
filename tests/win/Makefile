@@ -53,6 +53,12 @@ CONSOLE += wfp
 TARGETS += $(foreach a,32 64,$(O)/wfp$(a).exe)
 endif
 
+# mingw-w64 has no header for projected file systems
+ifneq ($(wildcard $(WINESRC)/include/projectedfslib.h),)
+CONSOLE += projfs
+TARGETS += $(foreach a,32 64,$(O)/projfs$(a).exe)
+endif
+
 # drivers with callouts need headers and libraries that mingw-w64 doesn't have
 FWPSHDRS = $(addprefix $(O)/include/,ndis.h fwpsk.h fwpmk.h)
 WINELIB = $(WINEOBJ)/dlls/$(1).sys/$(2)-windows/lib$(1).a
@@ -324,6 +330,12 @@ $(O)/include/wine/vulkan.h: $(WINESRC)/include/wine/vulkan.h
 	cp $< $@
 $(O)/vulkan32.exe $(O)/vulkan64.exe: $(O)/include/wine/vulkan.h
 $(O)/vulkan32.exe $(O)/vulkan64.exe: CFLAGS += -I$(O)/include
+
+$(O)/include/projectedfslib.h: $(WINESRC)/include/projectedfslib.h
+	mkdir -p $(@D)
+	cp $< $@
+$(O)/projfs32.exe $(O)/projfs64.exe: $(O)/include/projectedfslib.h
+$(O)/projfs32.exe $(O)/projfs64.exe: CFLAGS += -I$(O)/include
 
 $(O)/include/interactioncontext.h: $(WINESRC)/include/interactioncontext.h
 	mkdir -p $(@D)

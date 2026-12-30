@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 21:57:01 +0000
+Subject: [PATCH] ws2_32: Let child processes use sockets that they inherit.
+
+Sockets made from the information of WSADuplicateSocket() can be inherited like
+others, and getpeername(), getsockopt() and WSAPoll() accept sockets that this
+process didn't create itself.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ws2_32/socket.c     |  8 ++--
+ dlls/ws2_32/tests/sock.c | 97 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 102 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index 3991c95b..653683ad 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -2031,7 +2031,7 @@ int WINAPI getpeername( SOCKET s, struct sockaddr *addr, int *len )
+ 
+     TRACE( "socket %#Ix, addr %p, len %d\n", s, addr, len ? *len : 0 );
+ 
+-    if (!socket_list_find( s ))
++    if (!is_valid_socket( s ))
+     {
+         WSASetLastError( WSAENOTSOCK );
+         return -1;
+@@ -2103,7 +2103,7 @@ int WINAPI getsockopt( SOCKET s, int level, int optname, char *optval, int *optl
+ 
+     if ((level != SOL_SOCKET || optname != SO_OPENTYPE))
+     {
+-        if (!socket_list_find( s ))
++        if (!is_valid_socket( s ))
+         {
+             SetLastError( WSAENOTSOCK );
+             return SOCKET_ERROR;
+@@ -3620,7 +3620,7 @@ int WINAPI WSAPoll( WSAPOLLFD *fds, ULONG count, int timeout )
+     {
+         unsigned int flags = AFD_POLL_HUP | AFD_POLL_RESET | AFD_POLL_CONNECT_ERR;
+ 
+-        if ((INT_PTR)fds[i].fd < 0 || !socket_list_find( fds[i].fd ))
++        if ((INT_PTR)fds[i].fd < 0 || !is_valid_socket( fds[i].fd ))
+         {
+             fds[i].revents = POLLNVAL;
+             continue;
+@@ -4575,6 +4575,8 @@ SOCKET WINAPI WSASocketW(int af, int type, int protocol,
+     {
+         ret = lpProtocolInfo->dwServiceFlags3;
+         TRACE( "got duplicate %#Ix\n", ret );
++        SetHandleInformation( SOCKET2HANDLE(ret), HANDLE_FLAG_INHERIT,
++                              (flags & WSA_FLAG_NO_HANDLE_INHERIT) ? 0 : HANDLE_FLAG_INHERIT );
+         if (!socket_list_add(ret))
+         {
+             CloseHandle(SOCKET2HANDLE(ret));
+diff --git a/dlls/ws2_32/tests/sock.c b/dlls/ws2_32/tests/sock.c
+index d25a1947..f1810ea9 100644
+--- a/dlls/ws2_32/tests/sock.c
++++ b/dlls/ws2_32/tests/sock.c
+@@ -3963,6 +3963,94 @@ static void test_WSADuplicateSocket(void)
+     closesocket(source);
+ }
+ 
++/* the child process of test_inherited_sockets() */
++static void inherited_sockets_child(const char *arg)
++{
++    SOCKET s = strtoul(arg, NULL, 16), dup;
++    struct sockaddr_in addr;
++    WSAPROTOCOL_INFOW info;
++    WSAPOLLFD pollfd = {0};
++    char buffer[8] = {0};
++    int ret, type, len;
++
++    len = sizeof(addr);
++    ret = getpeername(s, (struct sockaddr *)&addr, &len);
++    ok(!ret, "got error %d\n", WSAGetLastError());
++    ok(addr.sin_family == AF_INET, "got family %u\n", addr.sin_family);
++
++    len = sizeof(type);
++    ret = getsockopt(s, SOL_SOCKET, SO_TYPE, (char *)&type, &len);
++    ok(!ret, "got error %d\n", WSAGetLastError());
++    ok(type == SOCK_STREAM, "got type %d\n", type);
++
++    pollfd.fd = s;
++    pollfd.events = POLLRDNORM;
++    ret = WSAPoll(&pollfd, 1, 5000);
++    ok(ret == 1, "got %d\n", ret);
++    ok(pollfd.revents == POLLRDNORM, "got %#x\n", pollfd.revents);
++
++    ret = WSADuplicateSocketW(s, GetCurrentProcessId(), &info);
++    ok(!ret, "got error %d\n", WSAGetLastError());
++    dup = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, 0);
++    ok(dup != INVALID_SOCKET, "got error %d\n", WSAGetLastError());
++    ret = closesocket(s);
++    ok(!ret, "got error %d\n", WSAGetLastError());
++
++    ret = recv(dup, buffer, 5, 0);
++    ok(ret == 5, "got %d, error %d\n", ret, WSAGetLastError());
++    ok(!strcmp(buffer, "hello"), "got %s\n", debugstr_a(buffer));
++    ret = send(dup, "bye", 3, 0);
++    ok(ret == 3, "got %d, error %d\n", ret, WSAGetLastError());
++    closesocket(dup);
++}
++
++static void test_inherited_sockets(void)
++{
++    STARTUPINFOA si = {sizeof(si)};
++    char path[MAX_PATH + 50], **argv;
++    SOCKET client, server, dup;
++    PROCESS_INFORMATION pi;
++    WSAPROTOCOL_INFOW info;
++    char buffer[8] = {0};
++    DWORD flags;
++    int ret;
++
++    tcp_socketpair(&client, &server);
++
++    ret = WSADuplicateSocketW(server, GetCurrentProcessId(), &info);
++    ok(!ret, "got error %d\n", WSAGetLastError());
++    dup = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, WSA_FLAG_NO_HANDLE_INHERIT);
++    ok(dup != INVALID_SOCKET, "got error %d\n", WSAGetLastError());
++    ret = GetHandleInformation((HANDLE)dup, &flags);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(!(flags & HANDLE_FLAG_INHERIT), "got %#lx\n", flags);
++    closesocket(dup);
++
++    ret = WSADuplicateSocketW(server, GetCurrentProcessId(), &info);
++    ok(!ret, "got error %d\n", WSAGetLastError());
++    dup = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, 0);
++    ok(dup != INVALID_SOCKET, "got error %d\n", WSAGetLastError());
++    ret = GetHandleInformation((HANDLE)dup, &flags);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(flags & HANDLE_FLAG_INHERIT, "got %#lx\n", flags);
++    closesocket(server);
++
++    ret = send(client, "hello", 5, 0);
++    ok(ret == 5, "got %d, error %d\n", ret, WSAGetLastError());
++
++    winetest_get_mainargs(&argv);
++    sprintf(path, "\"%s\" sock inherited %Ix", argv[0], dup);
++    ret = CreateProcessA(NULL, path, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
++    ok(ret, "got error %lu\n", GetLastError());
++    closesocket(dup);
++    wait_child_process(&pi);
++
++    ret = recv(client, buffer, 8, 0);
++    ok(ret == 3, "got %d, error %d\n", ret, WSAGetLastError());
++    ok(!strcmp(buffer, "bye"), "got %s\n", debugstr_a(buffer));
++    closesocket(client);
++}
++
+ static void test_WSAConnectByList(void)
+ {
+     char buffer[offsetof(SOCKET_ADDRESS_LIST, Address[2])];
+@@ -16028,8 +16116,16 @@ static void test_afunix(void)
+ 
+ START_TEST( sock )
+ {
++    char **argv;
+     int i;
+ 
++    if (winetest_get_mainargs(&argv) >= 4 && !strcmp(argv[2], "inherited"))
++    {
++        Init();
++        inherited_sockets_child(argv[3]);
++        return;
++    }
++
+ /* Leave these tests at the beginning. They depend on WSAStartup not having been
+  * called, which is done by Init() below. */
+     test_WithoutWSAStartup();
+@@ -16054,6 +16150,7 @@ START_TEST( sock )
+ 
+     test_WSASocket();
+     test_WSADuplicateSocket();
++    test_inherited_sockets();
+     test_WSAConnectByList();
+     test_WSAConnectByName();
+     test_WSAEnumNetworkEvents();
+-- 
+2.43.0
+

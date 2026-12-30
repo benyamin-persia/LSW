@@ -1,0 +1,3730 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 21:12:54 +0000
+Subject: [PATCH] projectedfslib: New DLL.
+
+Virtual file systems for Git and for build systems use it. The files of the
+provider are there for all programs, get their contents when somebody reads
+them, and become normal files when somebody writes to them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac                               |    2 +
+ dlls/projectedfslib/Makefile.in            |    5 +
+ dlls/projectedfslib/main.c                 | 1350 ++++++++++++++
+ dlls/projectedfslib/projectedfslib.spec    |   19 +
+ dlls/projectedfslib/tests/Makefile.in      |    5 +
+ dlls/projectedfslib/tests/projectedfslib.c | 1934 ++++++++++++++++++++
+ include/Makefile.in                        |    2 +
+ include/projectedfslib.h                   |  317 ++++
+ 8 files changed, 3634 insertions(+)
+ create mode 100644 dlls/projectedfslib/Makefile.in
+ create mode 100644 dlls/projectedfslib/main.c
+ create mode 100644 dlls/projectedfslib/projectedfslib.spec
+ create mode 100644 dlls/projectedfslib/tests/Makefile.in
+ create mode 100644 dlls/projectedfslib/tests/projectedfslib.c
+ create mode 100644 include/projectedfslib.h
+
+diff --git a/configure.ac b/configure.ac
+index 67135f32..99091934 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3233,6 +3233,8 @@ WINE_CONFIG_MAKEFILE(dlls/printui)
+ WINE_CONFIG_MAKEFILE(dlls/prntvpt)
+ WINE_CONFIG_MAKEFILE(dlls/prntvpt/tests)
+ WINE_CONFIG_MAKEFILE(dlls/profapi)
++WINE_CONFIG_MAKEFILE(dlls/projectedfslib)
++WINE_CONFIG_MAKEFILE(dlls/projectedfslib/tests)
+ WINE_CONFIG_MAKEFILE(dlls/propsys)
+ WINE_CONFIG_MAKEFILE(dlls/propsys/tests)
+ WINE_CONFIG_MAKEFILE(dlls/protontts)
+diff --git a/dlls/projectedfslib/Makefile.in b/dlls/projectedfslib/Makefile.in
+new file mode 100644
+index 00000000..76c35372
+--- /dev/null
++++ b/dlls/projectedfslib/Makefile.in
+@@ -0,0 +1,5 @@
++MODULE    = projectedfslib.dll
++IMPORTLIB = projectedfslib
++
++SOURCES = \
++	main.c
+diff --git a/dlls/projectedfslib/main.c b/dlls/projectedfslib/main.c
+new file mode 100644
+index 00000000..d4129da5
+--- /dev/null
++++ b/dlls/projectedfslib/main.c
+@@ -0,0 +1,1350 @@
++/*
++ * Projected file system
++ *
++ * Copyright (C) 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * A provider starts an instance for its directory. The programs that use the files there are blocked in ntdll,
++ * and what they need comes as commands from the server; our threads call the functions of the provider for them.
++ * One command can take several calls: a directory has a start, some pieces and an end. A provider can also say
++ * that it gives the answer to a call later, and then another thread goes on with the command.
++ *
++ * All that happens on disk is done by ntdll, see dlls/ntdll/unix/virtfile.c.
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <malloc.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "projectedfslib.h"
++#include "wine/debug.h"
++#include "wine/list.h"
++#include "wine/virtfs.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(projectedfslib);
++
++C_ASSERT( sizeof(PRJ_PLACEHOLDER_VERSION_INFO) == VIRTFS_VERSION_SIZE );
++
++#define INSTANCE_MAGIC     0x4a525050
++#define MAX_THREADS        128
++#define MIN_ENUM_BUFFER    0x10000
++#define MAX_ENUM_BUFFER    0x400000
++
++/* what the provider fills with files */
++struct dir_buffer
++{
++    char        *data;
++    unsigned int size;
++    unsigned int used;
++};
++
++enum step
++{
++    STEP_CALL,         /* the only call */
++    STEP_ENUM_START,
++    STEP_ENUM_GET,
++    STEP_ENUM_END
++};
++
++struct command
++{
++    struct list                  entry;        /* in instance->commands */
++    struct list                  ready_entry;  /* in instance->ready */
++    enum step                    step;
++    INT32                        id;           /* the call that the provider works on */
++    BOOL                         pending;      /* its function has returned ERROR_IO_PENDING */
++    BOOL                         completed;    /* it has called PrjCompleteCommand() */
++    BOOL                         first;        /* first piece of a directory */
++    HRESULT                      hr;           /* result of the call */
++    HRESULT                      enum_hr;
++    UINT32                       notify;
++    GUID                         enum_id;
++    struct dir_buffer            buffer;
++    const WCHAR                 *name;         /* these are behind the structure */
++    const WCHAR                 *name2;
++    const WCHAR                 *image;
++    PRJ_PLACEHOLDER_VERSION_INFO version;
++    BOOL                         has_version;
++    struct virtfs_command        cmd;
++};
++
++struct instance
++{
++    DWORD                 magic;
++    PRJ_CALLBACKS         callbacks;
++    void                 *context;
++    GUID                  guid;
++    UINT32                alignment;
++    HANDLE                root;            /* the directory */
++    HANDLE                connection;      /* signaled when there are commands */
++    HANDLE                stop_event;
++    HANDLE                ready_semaphore; /* number of commands in ready */
++    HANDLE                run_semaphore;   /* how many threads may still call the provider */
++    BOOL                  lost;            /* somebody has deleted the directory */
++    CRITICAL_SECTION      cs;
++    struct list           commands;
++    struct list           ready;           /* commands that can go on */
++    LONG                  last_id;
++    unsigned int          thread_count;
++    HANDLE                threads[MAX_THREADS];
++    DWORD                 thread_ids[MAX_THREADS];
++};
++
++static HRESULT hresult_from_status( NTSTATUS status )
++{
++    return status ? HRESULT_FROM_WIN32( RtlNtStatusToDosError( status )) : S_OK;
++}
++
++/* The programs that wait get this as their error. Codes without an own status keep their number. */
++static NTSTATUS status_from_hresult( HRESULT hr )
++{
++    if (SUCCEEDED( hr )) return STATUS_SUCCESS;
++    if (hr & FACILITY_NT_BIT) return hr & ~FACILITY_NT_BIT;
++    if (HRESULT_FACILITY( hr ) != FACILITY_WIN32) return STATUS_UNSUCCESSFUL;
++
++    switch (HRESULT_CODE( hr ))
++    {
++    case ERROR_FILE_NOT_FOUND:      return STATUS_OBJECT_NAME_NOT_FOUND;
++    case ERROR_PATH_NOT_FOUND:      return STATUS_OBJECT_PATH_NOT_FOUND;
++    case ERROR_ACCESS_DENIED:       return STATUS_ACCESS_DENIED;
++    case ERROR_NOT_ENOUGH_MEMORY:
++    case ERROR_OUTOFMEMORY:         return STATUS_NO_MEMORY;
++    case ERROR_WRITE_PROTECT:       return STATUS_MEDIA_WRITE_PROTECTED;
++    case ERROR_SHARING_VIOLATION:   return STATUS_SHARING_VIOLATION;
++    case ERROR_NOT_SUPPORTED:       return STATUS_NOT_SUPPORTED;
++    case ERROR_FILE_EXISTS:
++    case ERROR_ALREADY_EXISTS:      return STATUS_OBJECT_NAME_COLLISION;
++    case ERROR_INVALID_PARAMETER:   return STATUS_INVALID_PARAMETER;
++    case ERROR_DISK_FULL:           return STATUS_DISK_FULL;
++    case ERROR_INVALID_NAME:        return STATUS_OBJECT_NAME_INVALID;
++    case ERROR_DIR_NOT_EMPTY:       return STATUS_DIRECTORY_NOT_EMPTY;
++    case ERROR_IO_DEVICE:           return STATUS_IO_DEVICE_ERROR;
++    case ERROR_OPERATION_ABORTED:   return STATUS_CANCELLED;
++    default:                        return 0xc0070000 | HRESULT_CODE( hr );  /* NTSTATUS_FROM_WIN32 */
++    }
++}
++
++static NTSTATUS virtfs_control( HANDLE handle, ULONG code, const void *in, ULONG in_size,
++                                void *out, ULONG out_size, ULONG *ret_size )
++{
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++
++    io.Information = 0;
++    status = NtFsControlFile( handle, 0, NULL, NULL, &io, code, (void *)in, in_size, out, out_size );
++    if (ret_size) *ret_size = io.Information;
++    return status;
++}
++
++static struct instance *get_instance( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context )
++{
++    struct instance *instance = (struct instance *)context;
++
++    if (!instance || instance->magic != INSTANCE_MAGIC) return NULL;
++    return instance;
++}
++
++static HANDLE open_directory( const WCHAR *path )
++{
++    return CreateFileW( path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
++                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
++                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0 );
++}
++
++static NTSTATUS query_item( HANDLE root, const WCHAR *name, struct virtfs_info *info )
++{
++    struct virtfs_item item = { 0 };
++
++    item.name     = (ULONG_PTR)name;
++    item.name_len = wcslen( name ) * sizeof(WCHAR);
++    return virtfs_control( root, FSCTL_VIRTFS_QUERY, &item, sizeof(item), info, sizeof(*info), NULL );
++}
++
++
++/* commands */
++
++static NTSTATUS complete_command( struct instance *instance, const struct command *command, NTSTATUS status,
++                                  UINT32 notify )
++{
++    struct virtfs_complete params;
++
++    if (command->cmd.flags & VIRTFS_CMD_NOWAIT) return STATUS_SUCCESS;
++    params.id     = command->cmd.id;
++    params.status = status;
++    params.notify = notify;
++    return virtfs_control( instance->connection, FSCTL_VIRTFS_COMPLETE, &params, sizeof(params), NULL, 0, NULL );
++}
++
++/* a piece of a directory */
++static NTSTATUS send_entries( struct instance *instance, const struct command *command )
++{
++    struct virtfs_complete *params;
++    NTSTATUS status;
++
++    if (!(params = malloc( sizeof(*params) + command->buffer.used ))) return STATUS_NO_MEMORY;
++    params->id     = command->cmd.id;
++    params->status = STATUS_PENDING;
++    params->notify = 0;
++    memcpy( params + 1, command->buffer.data, command->buffer.used );
++    status = virtfs_control( instance->connection, FSCTL_VIRTFS_COMPLETE, params,
++                             sizeof(*params) + command->buffer.used, NULL, 0, NULL );
++    free( params );
++    return status;
++}
++
++static void free_command( struct instance *instance, struct command *command )
++{
++    EnterCriticalSection( &instance->cs );
++    list_remove( &command->entry );
++    LeaveCriticalSection( &instance->cs );
++    free( command->buffer.data );
++    free( command );
++}
++
++static void fill_callback_data( struct instance *instance, struct command *command, PRJ_CALLBACK_DATA *data )
++{
++    memset( data, 0, sizeof(*data) );
++    data->Size = sizeof(*data);
++    data->NamespaceVirtualizationContext = (PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT)instance;
++    data->CommandId = command->id;
++    /* the command knows which file it is for */
++    memcpy( &data->FileId, &command->cmd.id, sizeof(command->cmd.id) );
++    memcpy( data->FileId.Data4, &command->cmd.ino, sizeof(command->cmd.ino) );
++    data->DataStreamId = data->FileId;
++    data->FilePathName = command->name;
++    if (command->has_version) data->VersionInfo = &command->version;
++    if (command->cmd.pid)
++    {
++        data->TriggeringProcessId = command->cmd.pid;
++        data->TriggeringProcessImageFileName = command->image;
++    }
++    data->InstanceContext = instance->context;
++}
++
++static HRESULT call_notification( struct instance *instance, struct command *command, PRJ_CALLBACK_DATA *data )
++{
++    /* apart from the first bit these are the same in another place */
++    PRJ_NOTIFICATION notification = command->cmd.notify << 1;
++    PRJ_NOTIFICATION_PARAMETERS params;
++    const WCHAR *target = NULL;
++    HRESULT hr;
++
++    memset( &params, 0, sizeof(params) );
++    switch (notification)
++    {
++    case PRJ_NOTIFICATION_PRE_RENAME:
++    case PRJ_NOTIFICATION_PRE_SET_HARDLINK:
++    case PRJ_NOTIFICATION_FILE_RENAMED:
++    case PRJ_NOTIFICATION_HARDLINK_CREATED:
++        target = command->name2;
++        break;
++    case PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_FILE_DELETED:
++        params.FileDeletedOnHandleClose.IsFileModified = !!(command->cmd.flags & VIRTFS_CMD_MODIFIED);
++        break;
++    default:
++        break;
++    }
++    if (!instance->callbacks.NotificationCallback) return S_OK;
++    hr = instance->callbacks.NotificationCallback( data, !!(command->cmd.flags & VIRTFS_CMD_DIRECTORY),
++                                                   notification, target, &params );
++    switch (notification)
++    {
++    case PRJ_NOTIFICATION_FILE_OPENED:
++    case PRJ_NOTIFICATION_NEW_FILE_CREATED:
++    case PRJ_NOTIFICATION_FILE_OVERWRITTEN:
++        command->notify = params.PostCreate.NotificationMask;
++        break;
++    case PRJ_NOTIFICATION_FILE_RENAMED:
++        command->notify = params.FileRenamed.NotificationMask;
++        break;
++    default:
++        break;
++    }
++    return hr;
++}
++
++static HRESULT call_provider( struct instance *instance, struct command *command )
++{
++    const PRJ_CALLBACKS *callbacks = &instance->callbacks;
++    PRJ_CALLBACK_DATA data;
++    HRESULT hr;
++
++    EnterCriticalSection( &instance->cs );
++    command->id        = ++instance->last_id;
++    command->pending   = FALSE;
++    command->completed = FALSE;
++    command->notify    = 0;
++    LeaveCriticalSection( &instance->cs );
++
++    fill_callback_data( instance, command, &data );
++    TRACE( "command %d type %u step %u %s\n", data.CommandId, command->cmd.type, command->step,
++           debugstr_w( command->name ));
++
++    switch (command->cmd.type)
++    {
++    case VIRTFS_CMD_ENUM:
++        switch (command->step)
++        {
++        case STEP_ENUM_START:
++            hr = callbacks->StartDirectoryEnumerationCallback( &data, &command->enum_id );
++            break;
++        case STEP_ENUM_GET:
++            if (command->first) data.Flags = PRJ_CB_DATA_FLAG_ENUM_RESTART_SCAN;
++            command->first = FALSE;
++            command->buffer.used = 0;
++            hr = callbacks->GetDirectoryEnumerationCallback( &data, &command->enum_id,
++                                                             command->cmd.name2_len ? command->name2 : NULL,
++                                                             (PRJ_DIR_ENTRY_BUFFER_HANDLE)&command->buffer );
++            break;
++        default:
++            hr = callbacks->EndDirectoryEnumerationCallback( &data, &command->enum_id );
++            break;
++        }
++        break;
++    case VIRTFS_CMD_FIND:
++        hr = callbacks->GetPlaceholderInfoCallback( &data );
++        break;
++    case VIRTFS_CMD_FETCH:
++        hr = callbacks->GetFileDataCallback( &data, command->cmd.offset, command->cmd.length );
++        break;
++    case VIRTFS_CMD_NOTIFY:
++        hr = call_notification( instance, command, &data );
++        break;
++    default:
++        FIXME( "unknown command %u\n", command->cmd.type );
++        hr = E_NOTIMPL;
++        break;
++    }
++    TRACE( "command %d returns %#lx\n", data.CommandId, hr );
++    return hr;
++}
++
++static UINT32 get_notify_mask( UINT32 mask )
++{
++    if (!mask || mask == PRJ_NOTIFY_USE_EXISTING_MASK) return 0;
++    if (mask & PRJ_NOTIFY_SUPPRESS_NOTIFICATIONS) return VIRTFS_NOTIFY_SUPPRESS;
++    return mask >> 1;
++}
++
++/* one call has a result; returns FALSE if this was all */
++static BOOL finish_call( struct instance *instance, struct command *command, HRESULT hr )
++{
++    NTSTATUS status;
++
++    switch (command->step)
++    {
++    case STEP_CALL:
++        complete_command( instance, command, status_from_hresult( hr ), get_notify_mask( command->notify ) );
++        return FALSE;
++
++    case STEP_ENUM_START:
++        if (FAILED( hr ))
++        {
++            complete_command( instance, command, status_from_hresult( hr ), 0 );
++            return FALSE;
++        }
++        command->step = STEP_ENUM_GET;
++        return TRUE;
++
++    case STEP_ENUM_GET:
++        if (hr == HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER ) && !command->buffer.used &&
++            command->buffer.size < MAX_ENUM_BUFFER)
++        {
++            char *new = realloc( command->buffer.data, command->buffer.size * 2 );
++            if (new)
++            {
++                command->buffer.data = new;
++                command->buffer.size *= 2;
++                return TRUE;
++            }
++        }
++        if (SUCCEEDED( hr ) && command->buffer.used)
++        {
++            status = send_entries( instance, command );
++            if (!status) return TRUE;
++            hr = HRESULT_FROM_NT( status );  /* nobody waits any more */
++        }
++        command->enum_hr = hr;
++        command->step = STEP_ENUM_END;
++        return TRUE;
++
++    default:
++        complete_command( instance, command, status_from_hresult( command->enum_hr ), 0 );
++        return FALSE;
++    }
++}
++
++/* call the provider until the command is complete, or until it wants to have more time */
++static void run_command( struct instance *instance, struct command *command, BOOL has_result, HRESULT hr )
++{
++    HANDLE handles[2] = { instance->run_semaphore, instance->stop_event };
++    /* a thread that waits for something for a longer time doesn't count */
++    BOOL counted = WaitForMultipleObjects( 2, handles, FALSE, 1000 ) == WAIT_OBJECT_0;
++
++    for (;;)
++    {
++        if (!has_result)
++        {
++            hr = call_provider( instance, command );
++            if (hr == HRESULT_FROM_WIN32( ERROR_IO_PENDING ))
++            {
++                EnterCriticalSection( &instance->cs );
++                if (!command->completed)
++                {
++                    command->pending = TRUE;
++                    LeaveCriticalSection( &instance->cs );
++                    break;
++                }
++                hr = command->hr;
++                LeaveCriticalSection( &instance->cs );
++            }
++        }
++        has_result = FALSE;
++        if (!finish_call( instance, command, hr ))
++        {
++            free_command( instance, command );
++            break;
++        }
++    }
++    if (counted) ReleaseSemaphore( instance->run_semaphore, 1, NULL );
++}
++
++/* the program that has caused a call doesn't wait for it any more */
++static void cancel_command( struct instance *instance, const struct virtfs_command *cmd )
++{
++    PRJ_CALLBACK_DATA data;
++    struct command *command;
++    INT32 id = 0;
++
++    if (!instance->callbacks.CancelCommandCallback) return;
++    EnterCriticalSection( &instance->cs );
++    LIST_FOR_EACH_ENTRY( command, &instance->commands, struct command, entry )
++        if (command->cmd.id == cmd->id) id = command->id;
++    LeaveCriticalSection( &instance->cs );
++    if (!id) return;
++
++    memset( &data, 0, sizeof(data) );
++    data.Size = sizeof(data);
++    data.NamespaceVirtualizationContext = (PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT)instance;
++    data.CommandId       = id;
++    data.FilePathName    = L"";
++    data.InstanceContext = instance->context;
++    TRACE( "command %d\n", id );
++    instance->callbacks.CancelCommandCallback( &data );
++}
++
++/* get the next command from the server; returns NULL if there is nothing to call */
++static struct command *get_command( struct instance *instance )
++{
++    unsigned int size = sizeof(struct virtfs_command) + 0x1000;
++    struct virtfs_command *cmd = NULL;
++    struct virtfs_info info;
++    struct command *command;
++    unsigned __int64 cmd_id;
++    const char *names;
++    NTSTATUS status;
++    ULONG total;
++    WCHAR *ptr;
++
++    for (;;)
++    {
++        if (!(cmd = malloc( size ))) return NULL;
++        status = virtfs_control( instance->connection, FSCTL_VIRTFS_GET_COMMAND, NULL, 0, cmd, size, &total );
++        if (!status) break;
++        free( cmd );
++        if (status != STATUS_BUFFER_OVERFLOW)
++        {
++            if (status != STATUS_NO_MORE_ENTRIES)
++            {
++                WARN( "no more commands, status %#lx\n", status );
++                instance->lost = TRUE;
++            }
++            return NULL;
++        }
++        size = total;
++    }
++
++    if (cmd->type == VIRTFS_CMD_CANCEL)
++    {
++        cancel_command( instance, cmd );
++        free( cmd );
++        return NULL;
++    }
++
++    names = (const char *)(cmd + 1);
++    if (!(command = calloc( 1, sizeof(*command) + cmd->name_len + cmd->name2_len + cmd->image_len +
++                            3 * sizeof(WCHAR) )))
++    {
++        free( cmd );
++        return NULL;
++    }
++    ptr = (WCHAR *)(command + 1);
++    command->cmd  = *cmd;
++    command->name = ptr;
++    memcpy( ptr, names, cmd->name_len );
++    ptr += cmd->name_len / sizeof(WCHAR) + 1;
++    command->name2 = ptr;
++    memcpy( ptr, names + cmd->name_len, cmd->name2_len );
++    ptr += cmd->name2_len / sizeof(WCHAR) + 1;
++    command->image = ptr;
++    memcpy( ptr, names + cmd->name_len + cmd->name2_len, cmd->image_len );
++    if (!wcsncmp( command->image, L"\\??\\", 4 )) command->image += 4;
++    cmd_id = cmd->id;
++    free( cmd );
++
++    if (command->cmd.type == VIRTFS_CMD_ENUM)
++    {
++        command->step  = STEP_ENUM_START;
++        command->first = TRUE;
++        /* only this instance sees it */
++        command->enum_id.Data1 = GetCurrentProcessId();
++        command->enum_id.Data3 = 0x4000;
++        memcpy( command->enum_id.Data4, &cmd_id, sizeof(cmd_id) );
++        command->buffer.size = MIN_ENUM_BUFFER;
++        if (!(command->buffer.data = malloc( command->buffer.size )))
++        {
++            complete_command( instance, command, STATUS_NO_MEMORY, 0 );
++            free( command );
++            return NULL;
++        }
++    }
++    if (command->cmd.type != VIRTFS_CMD_FIND)
++    {
++        /* a file that has been renamed has two names: the provider knows the first one */
++        const WCHAR *path = command->cmd.type == VIRTFS_CMD_FETCH && command->cmd.name2_len ? command->name2 :
++                                                                                               command->name;
++        status = query_item( instance->root, path, &info );
++        if (!status && (info.flags & (VIRTFS_STATE_PLACEHOLDER | VIRTFS_STATE_ROOT)))
++        {
++            memcpy( &command->version, info.version, sizeof(command->version) );
++            command->has_version = TRUE;
++        }
++        else if (command->cmd.type != VIRTFS_CMD_NOTIFY) command->has_version = TRUE;
++    }
++
++    EnterCriticalSection( &instance->cs );
++    list_add_tail( &instance->commands, &command->entry );
++    LeaveCriticalSection( &instance->cs );
++    return command;
++}
++
++static DWORD WINAPI worker_thread( void *arg )
++{
++    struct instance *instance = arg;
++    HANDLE handles[3] = { instance->stop_event, instance->ready_semaphore, instance->connection };
++    struct command *command;
++    HRESULT hr;
++
++    SetThreadDescription( GetCurrentThread(), L"projectedfslib_worker" );
++    for (;;)
++    {
++        switch (WaitForMultipleObjects( instance->lost ? 2 : 3, handles, FALSE, INFINITE ))
++        {
++        case WAIT_OBJECT_0 + 1:
++            command = NULL;
++            hr = S_OK;
++            EnterCriticalSection( &instance->cs );
++            if (!list_empty( &instance->ready ))
++            {
++                command = LIST_ENTRY( list_head( &instance->ready ), struct command, ready_entry );
++                list_remove( &command->ready_entry );
++                hr = command->hr;
++            }
++            LeaveCriticalSection( &instance->cs );
++            if (command) run_command( instance, command, TRUE, hr );
++            break;
++
++        case WAIT_OBJECT_0 + 2:
++            if ((command = get_command( instance ))) run_command( instance, command, FALSE, S_OK );
++            break;
++
++        default:
++            return 0;
++        }
++    }
++}
++
++
++/* the interface */
++
++/***********************************************************************
++ *           PrjMarkDirectoryAsPlaceholder   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjMarkDirectoryAsPlaceholder( const WCHAR *root, const WCHAR *target,
++                                              const PRJ_PLACEHOLDER_VERSION_INFO *version, const GUID *id )
++{
++    struct virtfs_mark mark = { 0 };
++    FILE_BASIC_INFORMATION info;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    HANDLE handle;
++
++    TRACE( "%s %s %p %s\n", debugstr_w(root), debugstr_w(target), version, debugstr_guid(id) );
++
++    if (!root || !root[0] || !id) return E_INVALIDARG;
++
++    mark.kind  = VIRTFS_PROJECTED;
++    mark.guid  = *id;
++    mark.flags = VIRTFS_STATE_PLACEHOLDER;
++    if (!target || !target[0])
++    {
++        mark.flags |= VIRTFS_STATE_ROOT;
++        target = root;
++    }
++    if (version)
++    {
++        mark.version_len = sizeof(*version);
++        memcpy( mark.version, version, sizeof(*version) );
++    }
++
++    if ((handle = open_directory( target )) == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
++    if (!(status = NtQueryInformationFile( handle, &io, &info, sizeof(info), FileBasicInformation )))
++    {
++        if (!(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) status = STATUS_NOT_A_DIRECTORY;
++        else if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) status = STATUS_REPARSE_POINT_ENCOUNTERED;
++        else status = virtfs_control( handle, FSCTL_VIRTFS_MARK, &mark, sizeof(mark), NULL, 0, NULL );
++    }
++    CloseHandle( handle );
++    return hresult_from_status( status );
++}
++
++static void free_instance( struct instance *instance )
++{
++    struct command *command, *next;
++
++    instance->magic = 0;
++    if (instance->connection) CloseHandle( instance->connection );  /* nobody waits after this */
++    LIST_FOR_EACH_ENTRY_SAFE( command, next, &instance->commands, struct command, entry )
++        free_command( instance, command );
++    if (instance->root) CloseHandle( instance->root );
++    if (instance->stop_event) CloseHandle( instance->stop_event );
++    if (instance->ready_semaphore) CloseHandle( instance->ready_semaphore );
++    if (instance->run_semaphore) CloseHandle( instance->run_semaphore );
++    DeleteCriticalSection( &instance->cs );
++    free( instance );
++}
++
++static HRESULT connect_instance( struct instance *instance, const PRJ_STARTVIRTUALIZING_OPTIONS *options )
++{
++    static const PRJ_NOTIFICATION_MAPPING default_mapping =
++    {
++        PRJ_NOTIFY_FILE_OPENED | PRJ_NOTIFY_NEW_FILE_CREATED | PRJ_NOTIFY_FILE_OVERWRITTEN, L""
++    };
++    const PRJ_NOTIFICATION_MAPPING *mappings = &default_mapping;
++    unsigned int i, count = 1, size = sizeof(struct virtfs_connect);
++    struct virtfs_connect *params;
++    struct virtfs_mapping *mapping;
++    NTSTATUS status;
++    ULONG handle;
++
++    if (options && options->NotificationMappingsCount)
++    {
++        mappings = options->NotificationMappings;
++        count = options->NotificationMappingsCount;
++        if (!mappings) return E_INVALIDARG;
++    }
++    if (!instance->callbacks.NotificationCallback) count = 0;
++
++    for (i = 0; i < count; i++)
++        size += sizeof(*mapping) + (mappings[i].NotificationRoot ? wcslen( mappings[i].NotificationRoot ) : 0) *
++                                   sizeof(WCHAR) + 8;
++    if (!(params = calloc( 1, size ))) return E_OUTOFMEMORY;
++    params->kind  = VIRTFS_PROJECTED;
++    params->count = count;
++    if (options && (options->Flags & PRJ_FLAG_USE_NEGATIVE_PATH_CACHE))
++        params->flags |= VIRTFS_CONNECT_NEGATIVE_CACHE;
++
++    mapping = (struct virtfs_mapping *)(params + 1);
++    for (i = 0; i < count; i++)
++    {
++        const WCHAR *name = mappings[i].NotificationRoot ? mappings[i].NotificationRoot : L"";
++        unsigned int len;
++
++        while (*name == '\\') name++;
++        len = wcslen( name );
++        while (len && name[len - 1] == '\\') len--;
++        if (len == 1 && name[0] == '.') len = 0;
++        if (mappings[i].NotificationBitMask & PRJ_NOTIFY_SUPPRESS_NOTIFICATIONS)
++            mapping->notify = VIRTFS_NOTIFY_SUPPRESS;
++        else
++            mapping->notify = (UINT32)mappings[i].NotificationBitMask >> 1;
++        mapping->name_len = len * sizeof(WCHAR);
++        memcpy( mapping + 1, name, mapping->name_len );
++        mapping = (struct virtfs_mapping *)((char *)(mapping + 1) + ((mapping->name_len + 7) & ~7));
++    }
++
++    status = virtfs_control( instance->root, FSCTL_VIRTFS_CONNECT, params, (char *)mapping - (char *)params,
++                             &handle, sizeof(handle), NULL );
++    if (!status) instance->connection = ULongToHandle( handle );
++    free( params );
++    return hresult_from_status( status );
++}
++
++/***********************************************************************
++ *           PrjStopVirtualizing   (projectedfslib.@)
++ */
++void WINAPI PrjStopVirtualizing( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context )
++{
++    struct instance *instance = get_instance( context );
++    unsigned int i;
++
++    TRACE( "%p\n", context );
++
++    if (!instance) return;
++    SetEvent( instance->stop_event );
++    for (i = 0; i < instance->thread_count; i++)
++    {
++        if (instance->thread_ids[i] != GetCurrentThreadId()) WaitForSingleObject( instance->threads[i], INFINITE );
++        CloseHandle( instance->threads[i] );
++    }
++    free_instance( instance );
++}
++
++/***********************************************************************
++ *           PrjStartVirtualizing   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjStartVirtualizing( const WCHAR *root, const PRJ_CALLBACKS *callbacks, const void *context,
++                                     const PRJ_STARTVIRTUALIZING_OPTIONS *options,
++                                     PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT *ret )
++{
++    unsigned int threads = 0, concurrent = 0;
++    FILE_FS_SIZE_INFORMATION size_info;
++    struct instance *instance;
++    struct virtfs_info info;
++    IO_STATUS_BLOCK io;
++    SYSTEM_INFO sysinfo;
++    HRESULT hr;
++
++    TRACE( "%s %p %p %p %p\n", debugstr_w(root), callbacks, context, options, ret );
++
++    if (!root || !root[0] || !callbacks || !ret) return E_INVALIDARG;
++    *ret = NULL;
++    if (!callbacks->StartDirectoryEnumerationCallback || !callbacks->EndDirectoryEnumerationCallback ||
++        !callbacks->GetDirectoryEnumerationCallback || !callbacks->GetPlaceholderInfoCallback ||
++        !callbacks->GetFileDataCallback) return E_INVALIDARG;
++
++    if (!(instance = calloc( 1, sizeof(*instance) ))) return E_OUTOFMEMORY;
++    instance->magic     = INSTANCE_MAGIC;
++    instance->callbacks = *callbacks;
++    instance->context   = (void *)context;
++    list_init( &instance->commands );
++    list_init( &instance->ready );
++    InitializeCriticalSectionEx( &instance->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    instance->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": instance.cs");
++
++    if ((instance->root = open_directory( root )) == INVALID_HANDLE_VALUE)
++    {
++        instance->root = 0;
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++        goto failed;
++    }
++    if (!NtQueryVolumeInformationFile( instance->root, &io, &size_info, sizeof(size_info), FileFsSizeInformation ))
++        instance->alignment = size_info.BytesPerSector;
++    if (!instance->alignment) instance->alignment = 512;
++
++    GetSystemInfo( &sysinfo );
++    if (options)
++    {
++        threads    = options->PoolThreadCount;
++        concurrent = options->ConcurrentThreadCount;
++    }
++    if (!concurrent) concurrent = threads ? threads : sysinfo.dwNumberOfProcessors;
++    if (!threads) threads = 2 * concurrent;
++    threads = min( threads, MAX_THREADS );
++
++    instance->stop_event      = CreateEventW( NULL, TRUE, FALSE, NULL );
++    instance->ready_semaphore = CreateSemaphoreW( NULL, 0, MAXLONG, NULL );
++    instance->run_semaphore   = CreateSemaphoreW( NULL, min( concurrent, threads ), MAXLONG, NULL );
++    if (!instance->stop_event || !instance->ready_semaphore || !instance->run_semaphore)
++    {
++        hr = E_OUTOFMEMORY;
++        goto failed;
++    }
++
++    hr = hresult_from_status( query_item( instance->root, L"", &info ));
++    if (FAILED( hr )) goto failed;
++    instance->guid = info.guid;
++    if (FAILED( hr = connect_instance( instance, options ))) goto failed;
++
++    while (instance->thread_count < threads)
++    {
++        HANDLE thread = CreateThread( NULL, 0, worker_thread, instance, 0,
++                                      &instance->thread_ids[instance->thread_count] );
++        if (!thread) break;
++        instance->threads[instance->thread_count++] = thread;
++    }
++    if (!instance->thread_count)
++    {
++        hr = E_OUTOFMEMORY;
++        goto failed;
++    }
++    *ret = (PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT)instance;
++    return S_OK;
++
++failed:
++    WARN( "failed, %#lx\n", hr );
++    instance->cs.DebugInfo->Spare[0] = 0;
++    free_instance( instance );
++    return hr;
++}
++
++/***********************************************************************
++ *           PrjClearNegativePathCache   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjClearNegativePathCache( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context, UINT32 *total )
++{
++    struct instance *instance = get_instance( context );
++    NTSTATUS status;
++    ULONG count = 0;
++
++    TRACE( "%p %p\n", context, total );
++
++    if (!instance) return E_INVALIDARG;
++    status = virtfs_control( instance->connection, FSCTL_VIRTFS_CLEAR_CACHE, NULL, 0, &count, sizeof(count), NULL );
++    if (total) *total = count;
++    return hresult_from_status( status );
++}
++
++/***********************************************************************
++ *           PrjGetVirtualizationInstanceInfo   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjGetVirtualizationInstanceInfo( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context,
++                                                 PRJ_VIRTUALIZATION_INSTANCE_INFO *info )
++{
++    struct instance *instance = get_instance( context );
++
++    TRACE( "%p %p\n", context, info );
++
++    if (!instance || !info) return E_INVALIDARG;
++    info->InstanceID     = instance->guid;
++    info->WriteAlignment = instance->alignment;
++    return S_OK;
++}
++
++static HRESULT get_item( const WCHAR *name, const PRJ_PLACEHOLDER_INFO *info, UINT32 size,
++                         const PRJ_EXTENDED_INFO *extended, struct virtfs_item *item )
++{
++    if (!name || !name[0] || !info || size < FIELD_OFFSET( PRJ_PLACEHOLDER_INFO, VariableData )) return E_INVALIDARG;
++    if (info->FileBasicInfo.FileSize < 0) return E_INVALIDARG;
++
++    memset( item, 0, sizeof(*item) );
++    if (extended)
++    {
++        if (extended->InfoType != PRJ_EXT_INFO_TYPE_SYMLINK || !extended->Symlink.TargetName) return E_INVALIDARG;
++        item->target     = (ULONG_PTR)extended->Symlink.TargetName;
++        item->target_len = wcslen( extended->Symlink.TargetName ) * sizeof(WCHAR);
++        if (!item->target_len) return E_INVALIDARG;
++    }
++    if (info->EaInformation.EaBufferSize) FIXME( "ignoring extended attributes\n" );
++    if (info->SecurityInformation.SecurityBufferSize) FIXME( "ignoring security descriptor\n" );
++    if (info->StreamsInformation.StreamsInfoBufferSize) FIXME( "ignoring streams\n" );
++
++    item->attributes  = info->FileBasicInfo.FileAttributes & ~FILE_ATTRIBUTE_DIRECTORY;
++    if (info->FileBasicInfo.IsDirectory) item->attributes |= FILE_ATTRIBUTE_DIRECTORY;
++    else item->size   = info->FileBasicInfo.FileSize;
++    item->creation    = info->FileBasicInfo.CreationTime.QuadPart;
++    item->access      = info->FileBasicInfo.LastAccessTime.QuadPart;
++    item->write       = info->FileBasicInfo.LastWriteTime.QuadPart;
++    item->change      = info->FileBasicInfo.ChangeTime.QuadPart;
++    item->name        = (ULONG_PTR)name;
++    item->name_len    = wcslen( name ) * sizeof(WCHAR);
++    item->version     = (ULONG_PTR)&info->VersionInfo;
++    item->version_len = sizeof(info->VersionInfo);
++    return S_OK;
++}
++
++/* let ntdll look for a directory in the same way as for any other program */
++static BOOL find_parent_directory( struct instance *instance, const WCHAR *name )
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING str;
++    IO_STATUS_BLOCK io;
++    const WCHAR *end;
++    HANDLE handle;
++
++    if (!(end = wcsrchr( name, '\\' ))) return FALSE;
++    str.Buffer = (WCHAR *)name;
++    str.Length = str.MaximumLength = (end - name) * sizeof(WCHAR);
++    InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, instance->root, NULL );
++    if (NtOpenFile( &handle, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &io,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT )) return FALSE;
++    NtClose( handle );
++    return TRUE;
++}
++
++/* is this a file that a program waits for? */
++static BOOL is_wanted_file( struct instance *instance, const WCHAR *name )
++{
++    struct command *command;
++    BOOL ret = FALSE;
++
++    EnterCriticalSection( &instance->cs );
++    LIST_FOR_EACH_ENTRY( command, &instance->commands, struct command, entry )
++        if (command->cmd.type == VIRTFS_CMD_FIND && !PrjFileNameCompare( command->name, name )) ret = TRUE;
++    LeaveCriticalSection( &instance->cs );
++    return ret;
++}
++
++/***********************************************************************
++ *           PrjWritePlaceholderInfo2   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjWritePlaceholderInfo2( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context, const WCHAR *name,
++                                         const PRJ_PLACEHOLDER_INFO *info, UINT32 size,
++                                         const PRJ_EXTENDED_INFO *extended )
++{
++    struct instance *instance = get_instance( context );
++    struct virtfs_item item;
++    NTSTATUS status;
++    HRESULT hr;
++
++    TRACE( "%p %s %p %u %p\n", context, debugstr_w(name), info, size, extended );
++
++    if (!instance) return E_INVALIDARG;
++    if (FAILED( hr = get_item( name, info, size, extended, &item ))) return hr;
++    status = virtfs_control( instance->root, FSCTL_VIRTFS_CREATE, &item, sizeof(item), NULL, 0, NULL );
++    if (status == STATUS_OBJECT_PATH_NOT_FOUND && find_parent_directory( instance, name ))
++        status = virtfs_control( instance->root, FSCTL_VIRTFS_CREATE, &item, sizeof(item), NULL, 0, NULL );
++    /* another program can have been faster */
++    if (status == STATUS_OBJECT_NAME_COLLISION && is_wanted_file( instance, name )) status = STATUS_SUCCESS;
++    return hresult_from_status( status );
++}
++
++/***********************************************************************
++ *           PrjWritePlaceholderInfo   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjWritePlaceholderInfo( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context, const WCHAR *name,
++                                        const PRJ_PLACEHOLDER_INFO *info, UINT32 size )
++{
++    return PrjWritePlaceholderInfo2( context, name, info, size, NULL );
++}
++
++static UINT32 get_item_flags( PRJ_UPDATE_TYPES flags )
++{
++    UINT32 ret = 0;
++
++    if (flags & PRJ_UPDATE_ALLOW_DIRTY_METADATA) ret |= VIRTFS_ITEM_ALLOW_DIRTY;
++    if (flags & PRJ_UPDATE_ALLOW_DIRTY_DATA)     ret |= VIRTFS_ITEM_ALLOW_FULL;
++    if (flags & PRJ_UPDATE_ALLOW_TOMBSTONE)      ret |= VIRTFS_ITEM_ALLOW_TOMBSTONE;
++    if (flags & PRJ_UPDATE_ALLOW_READ_ONLY)      ret |= VIRTFS_ITEM_ALLOW_READONLY;
++    return ret;
++}
++
++/***********************************************************************
++ *           PrjUpdateFileIfNeeded   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjUpdateFileIfNeeded( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context, const WCHAR *name,
++                                      const PRJ_PLACEHOLDER_INFO *info, UINT32 size, PRJ_UPDATE_TYPES flags,
++                                      PRJ_UPDATE_FAILURE_CAUSES *reason )
++{
++    struct instance *instance = get_instance( context );
++    struct virtfs_info result;
++    struct virtfs_item item;
++    NTSTATUS status;
++    HRESULT hr;
++
++    TRACE( "%p %s %p %u %#x %p\n", context, debugstr_w(name), info, size, flags, reason );
++
++    if (reason) *reason = PRJ_UPDATE_FAILURE_CAUSE_NONE;
++    if (!instance || (flags & ~(PRJ_UPDATE_MAX_VAL - 1))) return E_INVALIDARG;
++    if (FAILED( hr = get_item( name, info, size, NULL, &item ))) return hr;
++    item.flags = get_item_flags( flags );
++    result.failure = 0;
++    status = virtfs_control( instance->root, FSCTL_VIRTFS_UPDATE, &item, sizeof(item), &result, sizeof(result), NULL );
++    if (reason) *reason = result.failure;  /* these are the same bits */
++    return hresult_from_status( status );
++}
++
++/***********************************************************************
++ *           PrjDeleteFile   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjDeleteFile( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context, const WCHAR *name,
++                              PRJ_UPDATE_TYPES flags, PRJ_UPDATE_FAILURE_CAUSES *reason )
++{
++    struct instance *instance = get_instance( context );
++    struct virtfs_item item = { 0 };
++    struct virtfs_info result;
++    NTSTATUS status;
++
++    TRACE( "%p %s %#x %p\n", context, debugstr_w(name), flags, reason );
++
++    if (reason) *reason = PRJ_UPDATE_FAILURE_CAUSE_NONE;
++    if (!instance || !name || !name[0] || (flags & ~(PRJ_UPDATE_MAX_VAL - 1))) return E_INVALIDARG;
++    item.flags     = get_item_flags( flags );
++    item.name      = (ULONG_PTR)name;
++    item.name_len  = wcslen( name ) * sizeof(WCHAR);
++    result.failure = 0;
++    status = virtfs_control( instance->root, FSCTL_VIRTFS_DELETE, &item, sizeof(item), &result, sizeof(result), NULL );
++    if (reason) *reason = result.failure;
++    return hresult_from_status( status );
++}
++
++/***********************************************************************
++ *           PrjWriteFileData   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjWriteFileData( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context, const GUID *stream, void *buffer,
++                                 UINT64 offset, UINT32 length )
++{
++    struct instance *instance = get_instance( context );
++    struct virtfs_data *data = NULL;
++    struct command *command;
++    unsigned __int64 id;
++    unsigned int size = 0;
++    NTSTATUS status;
++
++    TRACE( "%p %s %p %s %#x\n", context, debugstr_guid(stream), buffer, wine_dbgstr_longlong(offset), length );
++
++    if (!instance || !stream || (!buffer && length)) return E_INVALIDARG;
++
++    memcpy( &id, stream, sizeof(id) );
++    EnterCriticalSection( &instance->cs );
++    LIST_FOR_EACH_ENTRY( command, &instance->commands, struct command, entry )
++    {
++        BOOL renamed = command->cmd.name2_len != 0;
++
++        if (command->cmd.id != id || command->cmd.type != VIRTFS_CMD_FETCH) continue;
++        size = sizeof(*data) + (renamed ? command->cmd.name2_len : command->cmd.name_len);
++        if (!(data = malloc( size ))) break;
++        data->id       = id;
++        data->offset   = offset;
++        data->buffer   = (ULONG_PTR)buffer;
++        data->length   = length;
++        data->name_len = size - sizeof(*data);
++        data->dev      = command->cmd.dev;
++        data->ino      = command->cmd.ino;
++        memcpy( data + 1, renamed ? command->name2 : command->name, data->name_len );
++        break;
++    }
++    LeaveCriticalSection( &instance->cs );
++    if (!data) return size ? E_OUTOFMEMORY : E_INVALIDARG;
++
++    status = virtfs_control( instance->root, FSCTL_VIRTFS_WRITE, data, size, NULL, 0, NULL );
++    free( data );
++    if (!status)
++    {
++        /* whoever waits for it sees that something happens */
++        struct virtfs_complete params = { 0 };
++        virtfs_control( instance->connection, FSCTL_VIRTFS_COMPLETE, &params, sizeof(params), NULL, 0, NULL );
++    }
++    return hresult_from_status( status );
++}
++
++/***********************************************************************
++ *           PrjGetOnDiskFileState   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjGetOnDiskFileState( const WCHAR *path, PRJ_FILE_STATE *state )
++{
++    HANDLE dir, file;
++    const WCHAR *name;
++    struct virtfs_info info;
++    WCHAR *full, *end;
++    NTSTATUS status;
++    DWORD len;
++
++    TRACE( "%s %p\n", debugstr_w(path), state );
++
++    if (!path || !path[0] || !state) return E_INVALIDARG;
++    *state = 0;
++
++    if (!(len = GetFullPathNameW( path, 0, NULL, NULL ))) return HRESULT_FROM_WIN32( GetLastError() );
++    if (!(full = malloc( len * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    len = GetFullPathNameW( path, len, full, NULL );
++    while (len > 3 && full[len - 1] == '\\') full[--len] = 0;
++    end = wcsrchr( full, '\\' );
++    if (!end || !end[1])  /* the root of a drive */
++    {
++        free( full );
++        *state = PRJ_FILE_STATE_FULL;
++        return S_OK;
++    }
++    name = wcsrchr( path, '\\' );  /* for the error messages of the parent only */
++    *end = 0;
++    if (end - full == 2 && full[1] == ':')
++    {
++        WCHAR drive[4] = { full[0], ':', '\\', 0 };
++        dir = open_directory( drive );
++    }
++    else dir = open_directory( full );
++    name = end + 1;
++    if (dir == INVALID_HANDLE_VALUE)
++    {
++        DWORD err = GetLastError();
++        free( full );
++        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_DIRECTORY) err = ERROR_PATH_NOT_FOUND;
++        return HRESULT_FROM_WIN32( err );
++    }
++
++    status = query_item( dir, name, &info );
++    if (status == STATUS_OBJECT_NAME_NOT_FOUND)
++    {
++        /* the provider may know it */
++        *end = '\\';
++        file = CreateFileW( full, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, 0 );
++        if (file != INVALID_HANDLE_VALUE)
++        {
++            status = query_item( dir, name, &info );
++            CloseHandle( file );
++        }
++        else if (GetLastError() != ERROR_FILE_NOT_FOUND)
++        {
++            HRESULT hr = HRESULT_FROM_WIN32( GetLastError() );
++            CloseHandle( dir );
++            free( full );
++            return hr;
++        }
++    }
++    CloseHandle( dir );
++    free( full );
++    if (status) return hresult_from_status( status );
++
++    if (info.flags & VIRTFS_STATE_TOMBSTONE) *state = PRJ_FILE_STATE_TOMBSTONE;
++    else if (!(info.flags & (VIRTFS_STATE_PLACEHOLDER | VIRTFS_STATE_ROOT))) *state = PRJ_FILE_STATE_FULL;
++    else
++    {
++        *state = PRJ_FILE_STATE_PLACEHOLDER;
++        if (info.flags & VIRTFS_STATE_HYDRATED) *state |= PRJ_FILE_STATE_HYDRATED_PLACEHOLDER;
++        if (info.flags & VIRTFS_STATE_DIRTY) *state |= PRJ_FILE_STATE_DIRTY_PLACEHOLDER;
++    }
++    return S_OK;
++}
++
++/***********************************************************************
++ *           PrjAllocateAlignedBuffer   (projectedfslib.@)
++ */
++void * WINAPI PrjAllocateAlignedBuffer( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context, size_t size )
++{
++    struct instance *instance = get_instance( context );
++
++    TRACE( "%p %Iu\n", context, size );
++
++    if (!instance) return NULL;
++    return _aligned_malloc( size, max( instance->alignment, 4096 ));
++}
++
++/***********************************************************************
++ *           PrjFreeAlignedBuffer   (projectedfslib.@)
++ */
++void WINAPI PrjFreeAlignedBuffer( void *buffer )
++{
++    TRACE( "%p\n", buffer );
++    _aligned_free( buffer );
++}
++
++/***********************************************************************
++ *           PrjCompleteCommand   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjCompleteCommand( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context, INT32 id, HRESULT result,
++                                   PRJ_COMPLETE_COMMAND_EXTENDED_PARAMETERS *params )
++{
++    struct instance *instance = get_instance( context );
++    struct command *command;
++    HRESULT hr = S_OK;
++
++    TRACE( "%p %d %#lx %p\n", context, id, result, params );
++
++    if (!instance) return E_INVALIDARG;
++    EnterCriticalSection( &instance->cs );
++    LIST_FOR_EACH_ENTRY( command, &instance->commands, struct command, entry )
++    {
++        if (command->id != id) continue;
++        if (command->completed) break;
++        if (params)
++        {
++            if (params->CommandType == PRJ_COMPLETE_COMMAND_TYPE_NOTIFICATION && command->cmd.type == VIRTFS_CMD_NOTIFY)
++                command->notify = params->Notification.NotificationMask;
++            else if (params->CommandType != PRJ_COMPLETE_COMMAND_TYPE_ENUMERATION ||
++                     command->cmd.type != VIRTFS_CMD_ENUM ||
++                     (command->step == STEP_ENUM_GET &&
++                      params->Enumeration.DirEntryBufferHandle != (PRJ_DIR_ENTRY_BUFFER_HANDLE)&command->buffer))
++            {
++                hr = E_INVALIDARG;
++                break;
++            }
++        }
++        command->completed = TRUE;
++        command->hr = result;
++        if (command->pending)
++        {
++            list_add_tail( &instance->ready, &command->ready_entry );
++            ReleaseSemaphore( instance->ready_semaphore, 1, NULL );
++        }
++        break;
++    }
++    LeaveCriticalSection( &instance->cs );
++    return hr;
++}
++
++/***********************************************************************
++ *           PrjFillDirEntryBuffer2   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjFillDirEntryBuffer2( PRJ_DIR_ENTRY_BUFFER_HANDLE handle, const WCHAR *name,
++                                       PRJ_FILE_BASIC_INFO *info, PRJ_EXTENDED_INFO *extended )
++{
++    struct dir_buffer *buffer = (struct dir_buffer *)handle;
++    unsigned int name_len, target_len = 0, size;
++    struct virtfs_entry *entry;
++
++    TRACE( "%p %s %p %p\n", handle, debugstr_w(name), info, extended );
++
++    if (!buffer || !name || !name[0]) return E_INVALIDARG;
++    if (extended)
++    {
++        if (extended->InfoType != PRJ_EXT_INFO_TYPE_SYMLINK || !extended->Symlink.TargetName) return E_INVALIDARG;
++        target_len = wcslen( extended->Symlink.TargetName ) * sizeof(WCHAR);
++    }
++    name_len = wcslen( name ) * sizeof(WCHAR);
++    size = (sizeof(*entry) + name_len + target_len + 7) & ~7;
++    if (size > buffer->size - buffer->used) return HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
++
++    entry = (struct virtfs_entry *)(buffer->data + buffer->used);
++    memset( entry, 0, size );
++    entry->name_len   = name_len;
++    entry->target_len = target_len;
++    if (info)
++    {
++        entry->attributes = info->FileAttributes & ~FILE_ATTRIBUTE_DIRECTORY;
++        if (info->IsDirectory) entry->attributes |= FILE_ATTRIBUTE_DIRECTORY;
++        else entry->size = info->FileSize;
++        entry->creation = info->CreationTime.QuadPart;
++        entry->access   = info->LastAccessTime.QuadPart;
++        entry->write    = info->LastWriteTime.QuadPart;
++        entry->change   = info->ChangeTime.QuadPart;
++    }
++    memcpy( entry + 1, name, name_len );
++    if (target_len) memcpy( (char *)(entry + 1) + name_len, extended->Symlink.TargetName, target_len );
++    buffer->used += size;
++    return S_OK;
++}
++
++/***********************************************************************
++ *           PrjFillDirEntryBuffer   (projectedfslib.@)
++ */
++HRESULT WINAPI PrjFillDirEntryBuffer( const WCHAR *name, PRJ_FILE_BASIC_INFO *info,
++                                      PRJ_DIR_ENTRY_BUFFER_HANDLE handle )
++{
++    return PrjFillDirEntryBuffer2( handle, name, info, NULL );
++}
++
++/***********************************************************************
++ *           PrjFileNameCompare   (projectedfslib.@)
++ */
++int WINAPI PrjFileNameCompare( const WCHAR *name1, const WCHAR *name2 )
++{
++    UNICODE_STRING str1, str2;
++
++    TRACE( "%s %s\n", debugstr_w(name1), debugstr_w(name2) );
++
++    RtlInitUnicodeString( &str1, name1 );
++    RtlInitUnicodeString( &str2, name2 );
++    return RtlCompareUnicodeString( &str1, &str2, TRUE );
++}
++
++/***********************************************************************
++ *           PrjDoesNameContainWildCards   (projectedfslib.@)
++ */
++BOOLEAN WINAPI PrjDoesNameContainWildCards( const WCHAR *name )
++{
++    TRACE( "%s\n", debugstr_w(name) );
++    return name && wcspbrk( name, L"*?<>\"" ) != NULL;
++}
++
++/***********************************************************************
++ *           PrjFileNameMatch   (projectedfslib.@)
++ *
++ * In addition to * and ? patterns can have the characters that kernelbase and others use for DOS:
++ * '<' is everything up to the last dot, '>' one character or nothing at a dot or at the end,
++ * and '"' a dot or nothing at the end.
++ */
++BOOLEAN WINAPI PrjFileNameMatch( const WCHAR *name, const WCHAR *pattern )
++{
++    unsigned int i, p, len, pattern_len, last_dot;
++    BOOLEAN *current, *next, *tmp, *buffer, any, ret;
++
++    TRACE( "%s %s\n", debugstr_w(name), debugstr_w(pattern) );
++
++    if (!name || !pattern) return FALSE;
++    len = wcslen( name );
++    pattern_len = wcslen( pattern );
++    for (last_dot = len; last_dot && name[last_dot - 1] != '.'; last_dot--) /* nothing */;
++
++    /* for each character of the name, the places in the pattern that the characters before can lead to */
++    if (!(buffer = calloc( 2, pattern_len + 1 ))) return FALSE;
++    current = buffer;
++    next    = buffer + pattern_len + 1;
++    current[0] = TRUE;
++
++    for (i = 0; i < len; i++)
++    {
++        WCHAR c = name[i];
++
++        memset( next, 0, pattern_len + 1 );
++        any = FALSE;
++        for (p = 0; p < pattern_len; p++)
++        {
++            if (!current[p]) continue;
++            switch (pattern[p])
++            {
++            case '*':
++                current[p + 1] = next[p] = TRUE;
++                break;
++            case '<':
++                current[p + 1] = TRUE;
++                if (i + 1 == last_dot) next[p + 1] = TRUE;
++                else next[p] = TRUE;
++                break;
++            case '>':
++                if (c == '.') current[p + 1] = TRUE;
++                else next[p + 1] = TRUE;
++                break;
++            case '?':
++                next[p + 1] = TRUE;
++                break;
++            case '"':
++                if (c == '.') next[p + 1] = TRUE;
++                break;
++            default:
++                if (c == pattern[p] || RtlUpcaseUnicodeChar( c ) == RtlUpcaseUnicodeChar( pattern[p] ))
++                    next[p + 1] = TRUE;
++                break;
++            }
++            any = TRUE;
++        }
++        if (!any) break;
++        tmp     = current;
++        current = next;
++        next    = tmp;
++    }
++
++    ret = FALSE;
++    if (i == len)
++    {
++        for (p = 0; p < pattern_len; p++)
++            if (current[p] && (pattern[p] == '*' || pattern[p] == '<' || pattern[p] == '>' || pattern[p] == '"'))
++                current[p + 1] = TRUE;
++        ret = current[pattern_len];
++    }
++    free( buffer );
++    return ret;
++}
+diff --git a/dlls/projectedfslib/projectedfslib.spec b/dlls/projectedfslib/projectedfslib.spec
+new file mode 100644
+index 00000000..1babea8e
+--- /dev/null
++++ b/dlls/projectedfslib/projectedfslib.spec
+@@ -0,0 +1,19 @@
++@ stdcall PrjAllocateAlignedBuffer(ptr long)
++@ stdcall PrjClearNegativePathCache(ptr ptr)
++@ stdcall PrjCompleteCommand(ptr long long ptr)
++@ stdcall PrjDeleteFile(ptr wstr long ptr)
++@ stdcall PrjDoesNameContainWildCards(wstr)
++@ stdcall PrjFileNameCompare(wstr wstr)
++@ stdcall PrjFileNameMatch(wstr wstr)
++@ stdcall PrjFillDirEntryBuffer(wstr ptr ptr)
++@ stdcall PrjFillDirEntryBuffer2(ptr wstr ptr ptr)
++@ stdcall PrjFreeAlignedBuffer(ptr)
++@ stdcall PrjGetOnDiskFileState(wstr ptr)
++@ stdcall PrjGetVirtualizationInstanceInfo(ptr ptr)
++@ stdcall PrjMarkDirectoryAsPlaceholder(wstr wstr ptr ptr)
++@ stdcall PrjStartVirtualizing(wstr ptr ptr ptr ptr)
++@ stdcall PrjStopVirtualizing(ptr)
++@ stdcall PrjUpdateFileIfNeeded(ptr wstr ptr long long ptr)
++@ stdcall PrjWriteFileData(ptr ptr ptr int64 long)
++@ stdcall PrjWritePlaceholderInfo(ptr wstr ptr long)
++@ stdcall PrjWritePlaceholderInfo2(ptr wstr ptr long ptr)
+diff --git a/dlls/projectedfslib/tests/Makefile.in b/dlls/projectedfslib/tests/Makefile.in
+new file mode 100644
+index 00000000..379d0abe
+--- /dev/null
++++ b/dlls/projectedfslib/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = projectedfslib.dll
++IMPORTS   = projectedfslib user32 advapi32
++
++SOURCES = \
++	projectedfslib.c
+diff --git a/dlls/projectedfslib/tests/projectedfslib.c b/dlls/projectedfslib/tests/projectedfslib.c
+new file mode 100644
+index 00000000..2c6949ee
+--- /dev/null
++++ b/dlls/projectedfslib/tests/projectedfslib.c
+@@ -0,0 +1,1934 @@
++/*
++ * Unit tests for the projected file system
++ *
++ * Copyright (C) 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "projectedfslib.h"
++#include "wine/test.h"
++
++#define HR(err) HRESULT_FROM_WIN32( err )
++
++static const GUID instance_guid = {0x6fb3a1c2,0x1234,0x4321,{0x81,0x22,0x33,0x44,0x55,0x66,0x77,0x88}};
++
++static WCHAR work_dir[MAX_PATH], root[MAX_PATH], test_exe[MAX_PATH];
++
++/* what the provider has */
++struct item
++{
++    const WCHAR *name;
++    BOOL         dir;
++    INT64        size;
++    DWORD        attributes;
++    const WCHAR *target;
++};
++
++#define BIG_SIZE 0x140001234
++
++static const struct item items[] =
++{
++    { L"dir", TRUE },
++    { L"dir\\a.txt", FALSE, 100 },
++    { L"dir\\b.bin", FALSE, 200000 },
++    { L"dir\\c.txt", FALSE, 5000 },
++    { L"dir\\sub", TRUE },
++    { L"dir\\sub\\deep.txt", FALSE, 10 },
++    { L"dir\\sub\\deeper", TRUE },
++    { L"dir\\sub\\deeper\\deepest.txt", FALSE, 11 },
++    { L"empty", TRUE },
++    { L"file1.txt", FALSE, 12 },
++    { L"File2.TXT", FALSE, 4097 },
++    { L"file3.txt", FALSE, 33 },
++    { L"file4.txt", FALSE, 34 },
++    { L"file5.txt", FALSE, 35 },
++    { L"file6.txt", FALSE, 36 },
++    { L"file7.txt", FALSE, 37 },
++    { L"hidden.txt", FALSE, 20, FILE_ATTRIBUTE_HIDDEN },
++    { L"prog.exe", FALSE, -1 },
++    { L"readonly.txt", FALSE, 21, FILE_ATTRIBUTE_READONLY },
++    { L"zero.txt", FALSE, 0 },
++    { L"zz-big", FALSE, BIG_SIZE },
++};
++
++static const FILETIME item_time = { 0x12345680, 0x01d00000 };
++static INT64 exe_size;
++
++static INT64 item_size( const struct item *item )
++{
++    return item->size == -1 ? exe_size : item->size;
++}
++
++static const struct item *find_item( const WCHAR *name )
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(items); i++) if (!wcsicmp( items[i].name, name )) return &items[i];
++    return NULL;
++}
++
++static BYTE item_byte( const struct item *item, UINT64 pos )
++{
++    /* most of the big one is empty */
++    if (item->size == BIG_SIZE && pos >= 0x10000 && pos < BIG_SIZE - 0x10000) return 0;
++    return pos * 7 + pos / 251 + (item - items);
++}
++
++/* calls that the provider got */
++static CRITICAL_SECTION log_cs;
++static char log_buffer[0x4000];
++static LONG count_find, count_fetch, count_enum, count_notify, count_cancel;
++
++static void WINAPIV add_log( const char *format, ... )
++{
++    va_list args;
++    int len;
++
++    EnterCriticalSection( &log_cs );
++    len = strlen( log_buffer );
++    va_start( args, format );
++    vsnprintf( log_buffer + len, sizeof(log_buffer) - len - 1, format, args );
++    va_end( args );
++    LeaveCriticalSection( &log_cs );
++}
++
++static void clear_log(void)
++{
++    EnterCriticalSection( &log_cs );
++    log_buffer[0] = 0;
++    LeaveCriticalSection( &log_cs );
++    count_find = count_fetch = count_enum = count_notify = 0;
++}
++
++static void check_log_( int line, const char *expect )
++{
++    int i;
++
++    /* some of them come after the function has returned */
++    for (i = 0; i < 100 && strlen( log_buffer ) < strlen( expect ); i++) Sleep( 10 );
++    ok_(__FILE__, line)( !strcmp( log_buffer, expect ), "got \"%s\", expected \"%s\"\n", log_buffer, expect );
++    clear_log();
++}
++#define check_log( expect ) check_log_( __LINE__, expect )
++
++static const char *notification_name( PRJ_NOTIFICATION notification )
++{
++    switch (notification)
++    {
++    case PRJ_NOTIFICATION_FILE_OPENED: return "opened";
++    case PRJ_NOTIFICATION_NEW_FILE_CREATED: return "created";
++    case PRJ_NOTIFICATION_FILE_OVERWRITTEN: return "overwritten";
++    case PRJ_NOTIFICATION_PRE_DELETE: return "pre_delete";
++    case PRJ_NOTIFICATION_PRE_RENAME: return "pre_rename";
++    case PRJ_NOTIFICATION_PRE_SET_HARDLINK: return "pre_link";
++    case PRJ_NOTIFICATION_FILE_RENAMED: return "renamed";
++    case PRJ_NOTIFICATION_HARDLINK_CREATED: return "linked";
++    case PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_NO_MODIFICATION: return "closed";
++    case PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_FILE_MODIFIED: return "closed_modified";
++    case PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_FILE_DELETED: return "closed_deleted";
++    case PRJ_NOTIFICATION_FILE_PRE_CONVERT_TO_FULL: return "pre_convert";
++    }
++    return "?";
++}
++
++/* how the provider behaves */
++static BOOL use_async, log_calls;
++static HRESULT find_result, fetch_result, enum_result, notify_result;
++static PRJ_NOTIFICATION notify_result_for;
++static PRJ_NOTIFY_TYPES new_mask;
++static HANDLE hang_event;       /* functions wait for this if it is there */
++static HANDLE called_event;
++static INT32 hang_command, cancel_command;
++static DWORD expect_pid;
++static const WCHAR *expect_image;
++static LONG enum_running;
++
++struct enumeration
++{
++    GUID         guid;
++    BOOL         used;
++    BOOL         started;
++    unsigned int pos;
++    WCHAR        dir[MAX_PATH];
++    WCHAR        mask[MAX_PATH];
++};
++
++static struct enumeration enumerations[64];
++static BYTE provider_id[PRJ_PLACEHOLDER_ID_LENGTH] = { 1, 2, 3, 4 };
++
++static void init_info( const struct item *item, PRJ_PLACEHOLDER_INFO *info, BYTE version )
++{
++    memset( info, 0, sizeof(*info) );
++    info->FileBasicInfo.IsDirectory = item->dir;
++    info->FileBasicInfo.FileSize = item_size( item );
++    info->FileBasicInfo.FileAttributes = item->attributes ? item->attributes :
++                                         item->dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
++    info->FileBasicInfo.CreationTime.LowPart  = item_time.dwLowDateTime;
++    info->FileBasicInfo.CreationTime.HighPart = item_time.dwHighDateTime;
++    info->FileBasicInfo.LastAccessTime = info->FileBasicInfo.CreationTime;
++    info->FileBasicInfo.LastWriteTime  = info->FileBasicInfo.CreationTime;
++    info->FileBasicInfo.ChangeTime     = info->FileBasicInfo.CreationTime;
++    memcpy( info->VersionInfo.ProviderID, provider_id, sizeof(provider_id) );
++    info->VersionInfo.ContentID[0] = version;
++    info->VersionInfo.ContentID[127] = item - items;
++}
++
++static void check_callback_data( const PRJ_CALLBACK_DATA *data )
++{
++    ok( data->Size == sizeof(*data), "got size %u\n", data->Size );
++    ok( data->InstanceContext == (void *)0xdeadbeef, "got context %p\n", data->InstanceContext );
++    ok( data->NamespaceVirtualizationContext != NULL, "got no instance\n" );
++    ok( data->FilePathName != NULL, "got no name\n" );
++    ok( data->FilePathName[0] != '\\', "got name %s\n", debugstr_w(data->FilePathName) );
++    if (expect_pid && data->TriggeringProcessId)
++    {
++        ok( data->TriggeringProcessId == expect_pid, "got process %04x, expected %04lx\n",
++            data->TriggeringProcessId, expect_pid );
++        ok( data->TriggeringProcessImageFileName != NULL, "got no image\n" );
++        if (data->TriggeringProcessImageFileName && expect_image)
++        {
++            const WCHAR *name = wcsrchr( data->TriggeringProcessImageFileName, '\\' );
++            ok( name && !wcsicmp( name + 1, expect_image ), "got image %s\n",
++                debugstr_w(data->TriggeringProcessImageFileName) );
++        }
++    }
++}
++
++struct async_call
++{
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context;
++    INT32       command;
++    HRESULT     hr;
++    HRESULT   (*func)( struct async_call *call );
++    GUID        guid;
++    WCHAR       name[MAX_PATH];
++    UINT64      offset;
++    UINT32      length;
++    PRJ_DIR_ENTRY_BUFFER_HANDLE buffer;
++};
++
++static DWORD WINAPI async_thread( void *arg )
++{
++    PRJ_COMPLETE_COMMAND_EXTENDED_PARAMETERS params;
++    struct async_call *call = arg;
++    HRESULT hr;
++
++    if ((call->command % 3) == 0) Sleep( 5 );
++    hr = call->func( call );
++    if (call->buffer)
++    {
++        params.CommandType = PRJ_COMPLETE_COMMAND_TYPE_ENUMERATION;
++        params.Enumeration.DirEntryBufferHandle = call->buffer;
++        hr = PrjCompleteCommand( call->context, call->command, hr, &params );
++    }
++    else hr = PrjCompleteCommand( call->context, call->command, hr, NULL );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    free( call );
++    return 0;
++}
++
++static HRESULT run_call( const PRJ_CALLBACK_DATA *data, struct async_call *call,
++                         HRESULT (*func)( struct async_call *call ) )
++{
++    call->context = data->NamespaceVirtualizationContext;
++    call->command = data->CommandId;
++    call->func    = func;
++    if (call != NULL && data->FilePathName) lstrcpynW( call->name, data->FilePathName, MAX_PATH );
++    if (hang_event)
++    {
++        hang_command = data->CommandId;
++        SetEvent( called_event );
++        WaitForSingleObject( hang_event, 30000 );
++    }
++    if (use_async)
++    {
++        struct async_call *copy = malloc( sizeof(*copy) );
++        HANDLE thread;
++
++        *copy = *call;
++        thread = CreateThread( NULL, 0, async_thread, copy, 0, NULL );
++        CloseHandle( thread );
++        return HR(ERROR_IO_PENDING);
++    }
++    return func( call );
++}
++
++static HRESULT do_find( struct async_call *call )
++{
++    const struct item *item = find_item( call->name );
++    PRJ_PLACEHOLDER_INFO info;
++
++    if (!item) return HR(ERROR_FILE_NOT_FOUND);
++    init_info( item, &info, 1 );
++    return PrjWritePlaceholderInfo( call->context, item->name, &info, sizeof(info) );
++}
++
++static HRESULT CALLBACK provider_find( const PRJ_CALLBACK_DATA *data )
++{
++    struct async_call call = { 0 };
++
++    check_callback_data( data );
++    InterlockedIncrement( &count_find );
++    if (log_calls) add_log( "find %s;", wine_dbgstr_w(data->FilePathName) );
++    if (find_result) return find_result;
++    return run_call( data, &call, do_find );
++}
++
++static HRESULT do_fetch( struct async_call *call )
++{
++    const struct item *item = find_item( call->name );
++    PRJ_VIRTUALIZATION_INSTANCE_INFO info;
++    UINT64 pos = call->offset, end = call->offset + call->length;
++    HRESULT hr = S_OK;
++    BYTE *buffer;
++
++    if (!item) return HR(ERROR_FILE_NOT_FOUND);
++    hr = PrjGetVirtualizationInstanceInfo( call->context, &info );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( IsEqualGUID( &info.InstanceID, &instance_guid ), "got %s\n", debugstr_guid(&info.InstanceID) );
++    ok( info.WriteAlignment && !(info.WriteAlignment & (info.WriteAlignment - 1)), "got %u\n", info.WriteAlignment );
++    buffer = PrjAllocateAlignedBuffer( call->context, 0x10000 );
++    ok( buffer != NULL, "no buffer\n" );
++    ok( !((ULONG_PTR)buffer & (info.WriteAlignment - 1)), "got buffer %p\n", buffer );
++
++    if (item->size == -1)
++    {
++        HANDLE file = CreateFileW( test_exe, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
++        DWORD size;
++
++        ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++        SetFilePointer( file, pos, NULL, FILE_BEGIN );
++        while (hr == S_OK && pos < end)
++        {
++            if (!ReadFile( file, buffer, min( end - pos, 0x10000 ), &size, NULL ) || !size) break;
++            hr = PrjWriteFileData( call->context, &call->guid, buffer, pos, size );
++            ok( hr == S_OK, "got %#lx\n", hr );
++            pos += size;
++        }
++        CloseHandle( file );
++    }
++    else while (hr == S_OK && pos < end)
++    {
++        UINT32 i, size = min( end - pos, 0x10000 );
++
++        if (item->size == BIG_SIZE && pos >= 0x10000 && pos < ((BIG_SIZE - 0x20000) & ~(INT64)0xffff))
++        {
++            /* nobody has to write zeros */
++            pos = (BIG_SIZE - 0x20000) & ~(INT64)0xffff;
++            continue;
++        }
++        for (i = 0; i < size; i++) buffer[i] = item_byte( item, pos + i );
++        hr = PrjWriteFileData( call->context, &call->guid, buffer, pos, size );
++        pos += size;
++    }
++    PrjFreeAlignedBuffer( buffer );
++    return hr;
++}
++
++static HRESULT CALLBACK provider_fetch( const PRJ_CALLBACK_DATA *data, UINT64 offset, UINT32 length )
++{
++    const struct item *item = find_item( data->FilePathName );
++    struct async_call call = { 0 };
++
++    check_callback_data( data );
++    InterlockedIncrement( &count_fetch );
++    if (log_calls) add_log( "fetch %s;", wine_dbgstr_w(data->FilePathName) );
++    ok( data->VersionInfo != NULL, "got no version\n" );
++    if (data->VersionInfo && item)
++    {
++        ok( !memcmp( data->VersionInfo->ProviderID, provider_id, sizeof(provider_id) ), "got another provider\n" );
++        ok( data->VersionInfo->ContentID[127] == item - items, "got %u\n", data->VersionInfo->ContentID[127] );
++    }
++    if (fetch_result) return fetch_result;
++    call.guid   = data->DataStreamId;
++    call.offset = offset;
++    call.length = length;
++    return run_call( data, &call, do_fetch );
++}
++
++static struct enumeration *find_enumeration( const GUID *id )
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(enumerations); i++)
++        if (enumerations[i].used && IsEqualGUID( &enumerations[i].guid, id )) return &enumerations[i];
++    ok( 0, "unknown enumeration %s\n", debugstr_guid(id) );
++    return NULL;
++}
++
++static HRESULT do_nothing( struct async_call *call )
++{
++    return call->hr;
++}
++
++static HRESULT CALLBACK provider_start_enum( const PRJ_CALLBACK_DATA *data, const GUID *id )
++{
++    struct async_call call = { 0 };
++    unsigned int i;
++
++    check_callback_data( data );
++    InterlockedIncrement( &count_enum );
++    if (log_calls) add_log( "enum %s;", wine_dbgstr_w(data->FilePathName) );
++    if (enum_result) return enum_result;
++    EnterCriticalSection( &log_cs );
++    for (i = 0; i < ARRAY_SIZE(enumerations); i++) if (!enumerations[i].used) break;
++    ok( i < ARRAY_SIZE(enumerations), "too many\n" );
++    memset( &enumerations[i], 0, sizeof(enumerations[i]) );
++    enumerations[i].guid = *id;
++    enumerations[i].used = TRUE;
++    lstrcpynW( enumerations[i].dir, data->FilePathName, MAX_PATH );
++    LeaveCriticalSection( &log_cs );
++    InterlockedIncrement( &enum_running );
++    return run_call( data, &call, do_nothing );
++}
++
++static HRESULT do_enum( struct async_call *call )
++{
++    struct enumeration *info = find_enumeration( &call->guid );
++    unsigned int len, count = 0;
++    HRESULT hr;
++
++    if (!info) return E_FAIL;
++    len = wcslen( info->dir );
++    while (info->pos < ARRAY_SIZE(items))
++    {
++        const struct item *item = &items[info->pos];
++        PRJ_PLACEHOLDER_INFO placeholder;
++        const WCHAR *name = item->name;
++
++        if (len)
++        {
++            if (wcsnicmp( name, info->dir, len ) || name[len] != '\\') name = NULL;
++            else name += len + 1;
++        }
++        if (name && !wcschr( name, '\\' ) &&
++            (!info->mask[0] || (PrjDoesNameContainWildCards( info->mask ) ? PrjFileNameMatch( name, info->mask ) :
++                                !PrjFileNameCompare( name, info->mask ))))
++        {
++            init_info( item, &placeholder, 1 );
++            hr = PrjFillDirEntryBuffer( name, &placeholder.FileBasicInfo, call->buffer );
++            if (hr == HR(ERROR_INSUFFICIENT_BUFFER)) return count ? S_OK : hr;
++            ok( hr == S_OK, "got %#lx\n", hr );
++            count++;
++        }
++        info->pos++;
++        if (count == 3) break;  /* there is no need to give everything */
++    }
++    return S_OK;
++}
++
++static HRESULT CALLBACK provider_enum( const PRJ_CALLBACK_DATA *data, const GUID *id, const WCHAR *mask,
++                                       PRJ_DIR_ENTRY_BUFFER_HANDLE buffer )
++{
++    struct enumeration *info = find_enumeration( id );
++    struct async_call call = { 0 };
++
++    check_callback_data( data );
++    if (!info) return E_FAIL;
++    ok( !wcscmp( data->FilePathName, info->dir ), "got %s\n", debugstr_w(data->FilePathName) );
++    if (!info->started || (data->Flags & PRJ_CB_DATA_FLAG_ENUM_RESTART_SCAN))
++    {
++        info->started = TRUE;
++        info->pos     = 0;
++        lstrcpynW( info->mask, mask ? mask : L"", MAX_PATH );
++    }
++    call.guid   = *id;
++    call.buffer = buffer;
++    return run_call( data, &call, do_enum );
++}
++
++static HRESULT CALLBACK provider_end_enum( const PRJ_CALLBACK_DATA *data, const GUID *id )
++{
++    struct enumeration *info = find_enumeration( id );
++
++    check_callback_data( data );
++    if (info) info->used = FALSE;
++    InterlockedDecrement( &enum_running );
++    return S_OK;
++}
++
++static HRESULT CALLBACK provider_notify( const PRJ_CALLBACK_DATA *data, BOOLEAN is_dir, PRJ_NOTIFICATION notification,
++                                         const WCHAR *target, PRJ_NOTIFICATION_PARAMETERS *params )
++{
++    check_callback_data( data );
++    InterlockedIncrement( &count_notify );
++    if (log_calls)
++    {
++        add_log( "%s%s %s", notification_name( notification ), is_dir ? " dir" : "",
++                 wine_dbgstr_w(data->FilePathName) );
++        if (target) add_log( " %s", wine_dbgstr_w(target) );
++        if (notification == PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_FILE_DELETED)
++            add_log( " %u", params->FileDeletedOnHandleClose.IsFileModified );
++        add_log( ";" );
++    }
++    if (new_mask && notification == PRJ_NOTIFICATION_FILE_OPENED) params->PostCreate.NotificationMask = new_mask;
++    if (notify_result_for == notification) return notify_result;
++    return S_OK;
++}
++
++static void CALLBACK provider_cancel( const PRJ_CALLBACK_DATA *data )
++{
++    cancel_command = data->CommandId;
++    InterlockedIncrement( &count_cancel );
++    if (called_event) SetEvent( called_event );
++}
++
++static const PRJ_CALLBACKS callbacks =
++{
++    provider_start_enum, provider_end_enum, provider_enum, provider_find, provider_fetch, NULL,
++    provider_notify, provider_cancel
++};
++
++static PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT start_provider_( int line, const PRJ_NOTIFICATION_MAPPING *mappings,
++                                                             unsigned int count, DWORD flags )
++{
++    static PRJ_NOTIFICATION_MAPPING none = { PRJ_NOTIFY_SUPPRESS_NOTIFICATIONS, L"" };
++    PRJ_STARTVIRTUALIZING_OPTIONS options = { flags, 0, 0, (PRJ_NOTIFICATION_MAPPING *)mappings, count };
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context = NULL;
++    HRESULT hr;
++
++    if (!mappings)
++    {
++        options.NotificationMappings = &none;
++        options.NotificationMappingsCount = 1;
++    }
++    hr = PrjStartVirtualizing( root, &callbacks, (void *)0xdeadbeef, &options, &context );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    ok_(__FILE__, line)( context != NULL, "got no context\n" );
++    clear_log();
++    return context;
++}
++#define start_provider( mappings, count, flags ) start_provider_( __LINE__, mappings, count, flags )
++
++static void delete_tree( const WCHAR *path )
++{
++    WCHAR name[MAX_PATH * 2];
++    WIN32_FIND_DATAW data;
++    HANDLE find;
++
++    swprintf( name, ARRAY_SIZE(name), L"%s\\*", path );
++    find = FindFirstFileW( name, &data );
++    if (find != INVALID_HANDLE_VALUE)
++    {
++        do
++        {
++            if (!wcscmp( data.cFileName, L"." ) || !wcscmp( data.cFileName, L".." )) continue;
++            swprintf( name, ARRAY_SIZE(name), L"%s\\%s", path, data.cFileName );
++            SetFileAttributesW( name, FILE_ATTRIBUTE_NORMAL );
++            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW( name );
++            else if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) RemoveDirectoryW( name );
++            else delete_tree( name );
++        } while (FindNextFileW( find, &data ));
++        FindClose( find );
++    }
++    RemoveDirectoryW( path );
++}
++
++static HRESULT CALLBACK empty_start_enum( const PRJ_CALLBACK_DATA *data, const GUID *id )
++{
++    return S_OK;
++}
++
++static HRESULT CALLBACK empty_enum( const PRJ_CALLBACK_DATA *data, const GUID *id, const WCHAR *mask,
++                                    PRJ_DIR_ENTRY_BUFFER_HANDLE buffer )
++{
++    return S_OK;
++}
++
++static HRESULT CALLBACK empty_find( const PRJ_CALLBACK_DATA *data )
++{
++    return HR(ERROR_FILE_NOT_FOUND);
++}
++
++static HRESULT CALLBACK empty_fetch( const PRJ_CALLBACK_DATA *data, UINT64 offset, UINT32 length )
++{
++    return S_OK;
++}
++
++/* A virtual directory can only be deleted with the help of its provider. */
++static void delete_root(void)
++{
++    static const PRJ_CALLBACKS empty = { empty_start_enum, empty_start_enum, empty_enum, empty_find, empty_fetch };
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context;
++    HRESULT hr;
++
++    if (GetFileAttributesW( root ) == INVALID_FILE_ATTRIBUTES) return;
++    hr = PrjStartVirtualizing( root, &empty, NULL, NULL, &context );
++    delete_tree( root );
++    if (hr == S_OK) PrjStopVirtualizing( context );
++    ok( GetFileAttributesW( root ) == INVALID_FILE_ATTRIBUTES, "%s still exists\n", debugstr_w(root) );
++}
++
++static void create_root_( int line )
++{
++    HRESULT hr;
++
++    delete_root();
++    ok_(__FILE__, line)( CreateDirectoryW( root, NULL ), "got error %lu\n", GetLastError() );
++    hr = PrjMarkDirectoryAsPlaceholder( root, NULL, NULL, &instance_guid );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++}
++#define create_root() create_root_( __LINE__ )
++
++static const WCHAR *get_path( const WCHAR *name )
++{
++    static WCHAR buffers[8][MAX_PATH * 2];
++    static LONG index;
++    WCHAR *buffer = buffers[InterlockedIncrement( &index ) % ARRAY_SIZE(buffers)];
++
++    swprintf( buffer, MAX_PATH * 2, L"%s\\%s", root, name );
++    return buffer;
++}
++
++static HANDLE open_file( const WCHAR *name, DWORD access, DWORD disposition )
++{
++    WCHAR path[MAX_PATH * 2];  /* threads use this as well */
++
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%s", root, name );
++    return CreateFileW( path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++                        disposition, FILE_FLAG_BACKUP_SEMANTICS, 0 );
++}
++
++static DWORD get_file_state( const WCHAR *name )
++{
++    PRJ_FILE_STATE state = 0xdeadbeef;
++    HRESULT hr = PrjGetOnDiskFileState( get_path( name ), &state );
++    return hr ? hr : state;
++}
++
++static void check_file_( int line, const WCHAR *name )
++{
++    const struct item *item = find_item( name );
++    HANDLE file = open_file( name, GENERIC_READ, OPEN_EXISTING );
++    DWORD size, i, total = 0;
++    BYTE buffer[0x4000];
++
++    ok_(__FILE__, line)( file != INVALID_HANDLE_VALUE, "%s: got error %lu\n", debugstr_w(name), GetLastError() );
++    if (file == INVALID_HANDLE_VALUE) return;
++    for (;;)
++    {
++        BOOL ret = ReadFile( file, buffer, sizeof(buffer), &size, NULL );
++        ok_(__FILE__, line)( ret, "%s: got error %lu\n", debugstr_w(name), GetLastError() );
++        if (!ret || !size) break;
++        for (i = 0; i < size; i++) if (buffer[i] != item_byte( item, total + i )) break;
++        ok_(__FILE__, line)( i == size, "%s: different at %#lx\n", debugstr_w(name), total + i );
++        total += size;
++    }
++    ok_(__FILE__, line)( total == item_size( item ), "%s: got %#lx bytes\n", debugstr_w(name), total );
++    CloseHandle( file );
++}
++#define check_file( name ) check_file_( __LINE__, name )
++
++static void write_file_( int line, const WCHAR *path, const char *data )
++{
++    HANDLE file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0 );
++    DWORD size;
++
++    ok_(__FILE__, line)( file != INVALID_HANDLE_VALUE, "%s: got error %lu\n", debugstr_w(path), GetLastError() );
++    ok_(__FILE__, line)( WriteFile( file, data, strlen( data ), &size, NULL ), "got error %lu\n", GetLastError() );
++    CloseHandle( file );
++}
++#define write_file( path, data ) write_file_( __LINE__, path, data )
++
++static void check_data_( int line, const WCHAR *path, const char *expect )
++{
++    HANDLE file = CreateFileW( path, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, 0 );
++    char buffer[256];
++    DWORD size = 0;
++
++    ok_(__FILE__, line)( file != INVALID_HANDLE_VALUE, "%s: got error %lu\n", debugstr_w(path), GetLastError() );
++    ok_(__FILE__, line)( ReadFile( file, buffer, sizeof(buffer) - 1, &size, NULL ), "got error %lu\n", GetLastError() );
++    buffer[size] = 0;
++    ok_(__FILE__, line)( !strcmp( buffer, expect ), "%s: got %s\n", debugstr_w(path), debugstr_a(buffer) );
++    CloseHandle( file );
++}
++#define check_data( path, expect ) check_data_( __LINE__, path, expect )
++
++/* the names in a directory as one string */
++static const char *list_files( const WCHAR *mask, char *buffer )
++{
++    WIN32_FIND_DATAW data;
++    WCHAR path[MAX_PATH * 2];
++    HANDLE find;
++
++    buffer[0] = 0;
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%s", root, mask );
++    find = FindFirstFileW( path, &data );
++    if (find == INVALID_HANDLE_VALUE)
++    {
++        sprintf( buffer, "error %lu", GetLastError() );
++        return buffer;
++    }
++    do
++    {
++        if (!wcscmp( data.cFileName, L"." ) || !wcscmp( data.cFileName, L".." )) continue;
++        if (buffer[0]) strcat( buffer, " " );
++        WideCharToMultiByte( CP_ACP, 0, data.cFileName, -1, buffer + strlen( buffer ), 256, NULL, NULL );
++    } while (FindNextFileW( find, &data ));
++    if (GetLastError() != ERROR_NO_MORE_FILES) sprintf( buffer + strlen( buffer ), " error %lu", GetLastError() );
++    FindClose( find );
++    return buffer;
++}
++
++static void check_list_( int line, const WCHAR *mask, const char *expect )
++{
++    char buffer[4096];
++    const char *got = list_files( mask, buffer );
++    ok_(__FILE__, line)( !strcmp( got, expect ), "got %s, expected %s\n", debugstr_a(got), debugstr_a(expect) );
++}
++#define check_list( mask, expect ) check_list_( __LINE__, mask, expect )
++
++#define ROOT_FILES "dir empty file1.txt File2.TXT file3.txt file4.txt file5.txt file6.txt file7.txt hidden.txt " \
++                   "prog.exe readonly.txt zero.txt zz-big"
++
++static void test_names(void)
++{
++    static const struct
++    {
++        const WCHAR *name;
++        const WCHAR *pattern;
++        BOOL         match;
++    }
++    tests[] =
++    {
++        { L"abc", L"abc", TRUE },
++        { L"abc", L"ABC", TRUE },
++        { L"\x00e4" L"bc", L"\x00c4*", TRUE },
++        { L"abc", L"abcd", FALSE },
++        { L"abcd", L"abc", FALSE },
++        { L"abc", L"", FALSE },
++        { L"", L"", TRUE },
++        { L"abc", L"*", TRUE },
++        { L"", L"*", TRUE },
++        { L"abc", L"a*", TRUE },
++        { L"abc", L"*c", TRUE },
++        { L"abc", L"*b", FALSE },
++        { L"abc", L"a*c", TRUE },
++        { L"abcabd", L"*abd", TRUE },
++        { L"abcabcabd", L"*abc*d", TRUE },
++        { L"abc", L"a?c", TRUE },
++        { L"abc", L"???", TRUE },
++        { L"abc", L"??", FALSE },
++        { L"abc", L"????", FALSE },
++        { L"abc", L"*.*", FALSE },
++        { L"abc.txt", L"*.*", TRUE },
++        { L"abc.txt", L"*.txt", TRUE },
++        { L"abc.txt", L"abc.t?t", TRUE },
++        { L"abc.d.txt", L"<.txt", TRUE },
++        { L"abc.d.txt", L"<.d.txt", TRUE },
++        { L"abc", L"abc>>>", TRUE },
++        { L"abcd", L"abc>>>", TRUE },
++        { L"abcdefg", L"abc>>>", FALSE },
++        { L"abc.txt", L"abc>>>.txt", TRUE },
++        { L"abc", L"abc\"", TRUE },
++        { L"abc.txt", L"abc\"txt", TRUE },
++        { L"abc", L"<\"*", TRUE },
++        { L"abc.txt", L"<\"*", TRUE },
++    };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++        ok( PrjFileNameMatch( tests[i].name, tests[i].pattern ) == tests[i].match, "%s %s: got %d\n",
++            debugstr_w(tests[i].name), debugstr_w(tests[i].pattern), !tests[i].match );
++
++    ok( !PrjDoesNameContainWildCards( L"abc.txt" ), "got TRUE\n" );
++    ok( !PrjDoesNameContainWildCards( L"" ), "got TRUE\n" );
++    ok( PrjDoesNameContainWildCards( L"a*" ), "got FALSE\n" );
++    ok( PrjDoesNameContainWildCards( L"a?c" ), "got FALSE\n" );
++    ok( PrjDoesNameContainWildCards( L"<" ), "got FALSE\n" );
++    ok( PrjDoesNameContainWildCards( L">" ), "got FALSE\n" );
++    ok( PrjDoesNameContainWildCards( L"\"" ), "got FALSE\n" );
++
++    ok( !PrjFileNameCompare( L"abc", L"ABC" ), "got other names\n" );
++    ok( PrjFileNameCompare( L"abc", L"abd" ) < 0, "got wrong order\n" );
++    ok( PrjFileNameCompare( L"abd", L"ABC" ) > 0, "got wrong order\n" );
++    ok( PrjFileNameCompare( L"abc", L"abcd" ) < 0, "got wrong order\n" );
++    ok( PrjFileNameCompare( L"a_", L"aB" ) > 0, "got wrong order\n" );
++}
++
++static void test_root(void)
++{
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context, context2;
++    PRJ_STARTVIRTUALIZING_OPTIONS options = { 0 };
++    PRJ_PLACEHOLDER_VERSION_INFO version = { { 1 } };
++    PRJ_VIRTUALIZATION_INSTANCE_INFO info;
++    PRJ_CALLBACKS incomplete = callbacks;
++    WCHAR path[MAX_PATH], other[MAX_PATH];
++    PRJ_FILE_STATE state;
++    HRESULT hr;
++
++    swprintf( path, ARRAY_SIZE(path), L"%s\\file", work_dir );
++    write_file( path, "test" );
++    ok( CreateDirectoryW( root, NULL ), "got error %lu\n", GetLastError() );
++
++    hr = PrjStartVirtualizing( root, &callbacks, NULL, NULL, &context );
++    ok( hr == HR(ERROR_REPARSE_TAG_MISMATCH), "got %#lx\n", hr );
++    hr = PrjMarkDirectoryAsPlaceholder( path, NULL, NULL, &instance_guid );
++    ok( hr == HR(ERROR_DIRECTORY), "got %#lx\n", hr );
++    hr = PrjGetOnDiskFileState( path, &state );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( state == PRJ_FILE_STATE_FULL, "got %#x\n", state );
++    swprintf( path, ARRAY_SIZE(path), L"%s\\missing", work_dir );
++    hr = PrjMarkDirectoryAsPlaceholder( path, NULL, NULL, &instance_guid );
++    ok( hr == HR(ERROR_FILE_NOT_FOUND), "got %#lx\n", hr );
++    hr = PrjStartVirtualizing( path, &callbacks, NULL, NULL, &context );
++    ok( hr == HR(ERROR_FILE_NOT_FOUND), "got %#lx\n", hr );
++    hr = PrjGetOnDiskFileState( path, &state );
++    ok( hr == HR(ERROR_FILE_NOT_FOUND), "got %#lx\n", hr );
++    wcscat( path, L"\\missing" );
++    hr = PrjGetOnDiskFileState( path, &state );
++    ok( hr == HR(ERROR_PATH_NOT_FOUND), "got %#lx\n", hr );
++
++    hr = PrjMarkDirectoryAsPlaceholder( root, NULL, &version, &instance_guid );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = PrjMarkDirectoryAsPlaceholder( root, NULL, &version, &instance_guid );
++    ok( hr == HR(ERROR_REPARSE_POINT_ENCOUNTERED), "got %#lx\n", hr );
++    hr = PrjGetOnDiskFileState( root, &state );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( state == PRJ_FILE_STATE_PLACEHOLDER, "got %#x\n", state );
++    ok( GetFileAttributesW( root ) & FILE_ATTRIBUTE_DIRECTORY, "got attributes %#lx\n", GetFileAttributesW( root ));
++
++    /* nobody is there */
++    SetLastError( 0xdeadbeef );
++    ok( open_file( L"dir", GENERIC_READ, OPEN_EXISTING ) == INVALID_HANDLE_VALUE, "opened a file\n" );
++    ok( GetLastError() == ERROR_FILE_SYSTEM_VIRTUALIZATION_UNAVAILABLE, "got error %lu\n", GetLastError() );
++    check_list( L"*", "error 369" );
++
++    hr = PrjStartVirtualizing( root, NULL, NULL, NULL, &context );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = PrjStartVirtualizing( NULL, &callbacks, NULL, NULL, &context );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    incomplete.GetFileDataCallback = NULL;
++    hr = PrjStartVirtualizing( root, &incomplete, NULL, NULL, &context );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++
++    options.PoolThreadCount = 1;
++    options.ConcurrentThreadCount = 1;
++    hr = PrjStartVirtualizing( root, &callbacks, (void *)0xdeadbeef, &options, &context );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = PrjStartVirtualizing( root, &callbacks, NULL, NULL, &context2 );
++    ok( FAILED(hr), "got %#lx\n", hr );
++
++    hr = PrjGetVirtualizationInstanceInfo( context, &info );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( IsEqualGUID( &info.InstanceID, &instance_guid ), "got %s\n", debugstr_guid(&info.InstanceID) );
++    hr = PrjGetVirtualizationInstanceInfo( NULL, &info );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    check_file( L"dir\\sub\\deep.txt" );
++
++    /* one can't be in another one */
++    ok( CreateDirectoryW( get_path( L"nested" ), NULL ), "got error %lu\n", GetLastError() );
++    hr = PrjMarkDirectoryAsPlaceholder( get_path( L"nested" ), NULL, NULL, &instance_guid );
++    ok( FAILED(hr), "got %#lx\n", hr );
++    /* but a directory can become a virtual one there */
++    hr = PrjMarkDirectoryAsPlaceholder( root, get_path( L"nested" ), &version, &instance_guid );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( get_file_state( L"nested" ) == PRJ_FILE_STATE_PLACEHOLDER, "got %#lx\n", get_file_state( L"nested" ));
++
++    PrjStopVirtualizing( context );
++    ok( open_file( L"file1.txt", GENERIC_READ, OPEN_EXISTING ) == INVALID_HANDLE_VALUE, "opened a file\n" );
++    ok( GetLastError() == ERROR_FILE_SYSTEM_VIRTUALIZATION_UNAVAILABLE, "got error %lu\n", GetLastError() );
++    /* what has its data doesn't need the provider */
++    ok( get_file_state( L"dir\\sub\\deep.txt" ) == (PRJ_FILE_STATE_PLACEHOLDER | PRJ_FILE_STATE_HYDRATED_PLACEHOLDER),
++        "got %#lx\n", get_file_state( L"dir\\sub\\deep.txt" ));
++    check_file( L"dir\\sub\\deep.txt" );
++
++    /* the directory can have another name later */
++    swprintf( other, ARRAY_SIZE(other), L"%s\\other", work_dir );
++    ok( MoveFileW( root, other ), "got error %lu\n", GetLastError() );
++    hr = PrjStartVirtualizing( other, &callbacks, (void *)0xdeadbeef, NULL, &context );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    wcscpy( path, root );
++    wcscpy( root, other );
++    check_file( L"dir\\a.txt" );
++    PrjStopVirtualizing( context );
++    wcscpy( root, path );
++    ok( MoveFileW( other, root ), "got error %lu\n", GetLastError() );
++    check_file( L"dir\\a.txt" );
++    delete_root();
++}
++
++static void test_placeholders(void)
++{
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context;
++    WIN32_FILE_ATTRIBUTE_DATA data;
++    PRJ_PLACEHOLDER_INFO info;
++    LARGE_INTEGER pos;
++    BYTE buffer[256];
++    DWORD size, i;
++    HANDLE file, file2, map;
++    HRESULT hr;
++    BYTE *view;
++
++    create_root();
++    context = start_provider( NULL, 0, 0 );
++    log_calls = TRUE;
++
++    /* each part of the path gets looked up */
++    ok( GetFileAttributesW( get_path( L"dir\\sub\\deep.txt" )) != INVALID_FILE_ATTRIBUTES, "got error %lu\n", GetLastError() );
++    check_log( "find L\"dir\";find L\"dir\\\\sub\";find L\"dir\\\\sub\\\\deep.txt\";" );
++    ok( get_file_state( L"dir" ) == PRJ_FILE_STATE_PLACEHOLDER, "got %#lx\n", get_file_state( L"dir" ));
++    ok( get_file_state( L"dir\\sub\\deep.txt" ) == PRJ_FILE_STATE_PLACEHOLDER, "got %#lx\n",
++        get_file_state( L"dir\\sub\\deep.txt" ));
++    check_log( "" );
++
++    ok( GetFileAttributesW( get_path( L"dir\\missing" )) == INVALID_FILE_ATTRIBUTES, "found a file\n" );
++    ok( GetLastError() == ERROR_FILE_NOT_FOUND, "got error %lu\n", GetLastError() );
++    check_log( "find L\"dir\\\\missing\";" );
++    ok( GetFileAttributesW( get_path( L"missing\\missing" )) == INVALID_FILE_ATTRIBUTES, "found a file\n" );
++    ok( GetLastError() == ERROR_PATH_NOT_FOUND, "got error %lu\n", GetLastError() );
++    check_log( "find L\"missing\";" );
++
++    /* the provider can choose another case */
++    ok( GetFileAttributesExW( get_path( L"FILE2.txt" ), GetFileExInfoStandard, &data ), "got error %lu\n", GetLastError() );
++    ok( data.nFileSizeLow == 4097 && !data.nFileSizeHigh, "got size %#lx\n", data.nFileSizeLow );
++    ok( !(data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN)),
++        "got attributes %#lx\n", data.dwFileAttributes );
++    ok( !CompareFileTime( &data.ftLastWriteTime, &item_time ), "got another time\n" );
++    check_log( "find L\"FILE2.txt\";" );
++    check_list( L"FILE2.*", "File2.TXT" );
++    clear_log();
++
++    ok( GetFileAttributesW( get_path( L"readonly.txt" )) & FILE_ATTRIBUTE_READONLY, "not read-only\n" );
++    ok( GetFileAttributesW( get_path( L"hidden.txt" )) & FILE_ATTRIBUTE_HIDDEN, "not hidden\n" );
++    check_file( L"readonly.txt" );
++    check_file( L"hidden.txt" );
++    ok( GetFileAttributesW( get_path( L"readonly.txt" )) & FILE_ATTRIBUTE_READONLY, "not read-only\n" );
++    ok( GetFileAttributesW( get_path( L"hidden.txt" )) & FILE_ATTRIBUTE_HIDDEN, "not hidden\n" );
++    clear_log();
++
++    /* opening a file isn't enough */
++    file = open_file( L"dir\\b.bin", GENERIC_READ, OPEN_EXISTING );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    ok( GetFileSizeEx( file, &pos ), "got error %lu\n", GetLastError() );
++    ok( pos.QuadPart == 200000, "got size %s\n", wine_dbgstr_longlong( pos.QuadPart ));
++    check_log( "find L\"dir\\\\b.bin\";" );
++    ok( get_file_state( L"dir\\b.bin" ) == PRJ_FILE_STATE_PLACEHOLDER, "got %#lx\n", get_file_state( L"dir\\b.bin" ));
++    file2 = open_file( L"dir\\b.bin", GENERIC_READ, OPEN_EXISTING );
++    SetFilePointer( file, 100000, NULL, FILE_BEGIN );
++    ok( ReadFile( file, buffer, sizeof(buffer), &size, NULL ), "got error %lu\n", GetLastError() );
++    ok( size == sizeof(buffer), "got size %#lx\n", size );
++    for (i = 0; i < size; i++) if (buffer[i] != item_byte( find_item( L"dir\\b.bin" ), 100000 + i )) break;
++    ok( i == size, "different at %#lx\n", i );
++    check_log( "fetch L\"dir\\\\b.bin\";" );
++    ok( ReadFile( file2, buffer, sizeof(buffer), &size, NULL ), "got error %lu\n", GetLastError() );
++    CloseHandle( file );
++    CloseHandle( file2 );
++    check_file( L"dir\\b.bin" );
++    check_log( "" );
++    ok( get_file_state( L"dir\\b.bin" ) == (PRJ_FILE_STATE_PLACEHOLDER | PRJ_FILE_STATE_HYDRATED_PLACEHOLDER),
++        "got %#lx\n", get_file_state( L"dir\\b.bin" ));
++    ok( GetFileAttributesExW( get_path( L"dir\\b.bin" ), GetFileExInfoStandard, &data ), "got error %lu\n", GetLastError() );
++    ok( !CompareFileTime( &data.ftLastWriteTime, &item_time ), "got another time\n" );
++    check_file( L"zero.txt" );
++    clear_log();
++
++    /* views of a file */
++    file = open_file( L"file1.txt", GENERIC_READ, OPEN_EXISTING );
++    map = CreateFileMappingW( file, NULL, PAGE_READONLY, 0, 0, NULL );
++    ok( map != NULL, "got error %lu\n", GetLastError() );
++    view = MapViewOfFile( map, FILE_MAP_READ, 0, 0, 0 );
++    ok( view != NULL, "got error %lu\n", GetLastError() );
++    for (i = 0; i < 12; i++) if (view[i] != item_byte( find_item( L"file1.txt" ), i )) break;
++    ok( i == 12, "different at %#lx\n", i );
++    UnmapViewOfFile( view );
++    CloseHandle( map );
++    CloseHandle( file );
++    check_log( "find L\"file1.txt\";fetch L\"file1.txt\";" );
++
++    /* overlapped */
++    file = CreateFileW( get_path( L"dir\\c.txt" ), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0 );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    {
++        OVERLAPPED ovl = { 0 };
++        BOOL ret;
++
++        ovl.Offset = 4900;
++        ovl.hEvent = CreateEventW( NULL, TRUE, FALSE, NULL );
++        ret = ReadFile( file, buffer, sizeof(buffer), NULL, &ovl );
++        ok( ret || GetLastError() == ERROR_IO_PENDING, "got error %lu\n", GetLastError() );
++        ok( GetOverlappedResult( file, &ovl, &size, TRUE ), "got error %lu\n", GetLastError() );
++        ok( size == 100, "got size %#lx\n", size );
++        for (i = 0; i < size; i++) if (buffer[i] != item_byte( find_item( L"dir\\c.txt" ), 4900 + i )) break;
++        ok( i == size, "different at %#lx\n", i );
++        CloseHandle( ovl.hEvent );
++    }
++    CloseHandle( file );
++    clear_log();
++
++    /* a file that is large, and mostly empty */
++    file = open_file( L"zz-big", GENERIC_READ, OPEN_EXISTING );
++    pos.QuadPart = BIG_SIZE - 0x100;
++    ok( SetFilePointerEx( file, pos, NULL, FILE_BEGIN ), "got error %lu\n", GetLastError() );
++    ok( ReadFile( file, buffer, sizeof(buffer), &size, NULL ), "got error %lu\n", GetLastError() );
++    ok( size == 0x100, "got size %#lx\n", size );
++    for (i = 0; i < size; i++) if (buffer[i] != item_byte( find_item( L"zz-big" ), BIG_SIZE - 0x100 + i )) break;
++    ok( i == size, "different at %#lx\n", i );
++    pos.QuadPart = 0x100000000;
++    ok( SetFilePointerEx( file, pos, NULL, FILE_BEGIN ), "got error %lu\n", GetLastError() );
++    ok( ReadFile( file, buffer, sizeof(buffer), &size, NULL ), "got error %lu\n", GetLastError() );
++    ok( size == 0x100 && !buffer[0] && !buffer[255], "got other data\n" );
++    CloseHandle( file );
++    clear_log();
++
++    /* errors of the provider */
++    fetch_result = HR(ERROR_CRC);
++    file = open_file( L"file3.txt", GENERIC_READ, OPEN_EXISTING );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    ok( !ReadFile( file, buffer, sizeof(buffer), &size, NULL ), "succeeded\n" );
++    ok( GetLastError() == ERROR_CRC, "got error %lu\n", GetLastError() );
++    fetch_result = E_FAIL;
++    ok( !ReadFile( file, buffer, sizeof(buffer), &size, NULL ), "succeeded\n" );
++    ok( get_file_state( L"file3.txt" ) == PRJ_FILE_STATE_PLACEHOLDER, "got %#lx\n", get_file_state( L"file3.txt" ));
++    fetch_result = S_OK;
++    CloseHandle( file );
++    check_file( L"file3.txt" );
++    find_result = HR(ERROR_ACCESS_DENIED);
++    ok( GetFileAttributesW( get_path( L"file4.txt" )) == INVALID_FILE_ATTRIBUTES, "found a file\n" );
++    ok( GetLastError() == ERROR_ACCESS_DENIED, "got error %lu\n", GetLastError() );
++    find_result = S_OK;
++    ok( GetFileAttributesW( get_path( L"file4.txt" )) != INVALID_FILE_ATTRIBUTES, "got error %lu\n", GetLastError() );
++    clear_log();
++
++    /* the provider can make files before somebody wants to have them */
++    init_info( find_item( L"dir\\sub\\deeper\\deepest.txt" ), &info, 1 );
++    hr = PrjWritePlaceholderInfo( context, L"dir\\sub\\deeper\\deepest.txt", &info, sizeof(info) );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( get_file_state( L"dir\\sub\\deeper\\deepest.txt" ) == PRJ_FILE_STATE_PLACEHOLDER, "got %#lx\n",
++        get_file_state( L"dir\\sub\\deeper\\deepest.txt" ));
++    clear_log();
++    check_file( L"dir\\sub\\deeper\\deepest.txt" );
++    check_log( "fetch L\"dir\\\\sub\\\\deeper\\\\deepest.txt\";" );
++    hr = PrjWritePlaceholderInfo( context, L"dir\\sub\\deeper\\deepest.txt", &info, sizeof(info) );
++    ok( hr == HR(ERROR_ALREADY_EXISTS) || hr == HR(ERROR_FILE_EXISTS), "got %#lx\n", hr );
++    hr = PrjWritePlaceholderInfo( context, L"missing\\file", &info, sizeof(info) );
++    ok( hr == HR(ERROR_PATH_NOT_FOUND), "got %#lx\n", hr );
++    hr = PrjWritePlaceholderInfo( context, L"..\\file2", &info, sizeof(info) );
++    ok( FAILED(hr), "got %#lx\n", hr );
++    hr = PrjWritePlaceholderInfo( context, L"dir\\..\\..\\file2", &info, sizeof(info) );
++    ok( FAILED(hr), "got %#lx\n", hr );
++    hr = PrjWritePlaceholderInfo( context, L"\\file2", &info, sizeof(info) );
++    ok( FAILED(hr), "got %#lx\n", hr );
++    hr = PrjWritePlaceholderInfo( context, L"C:\\file2", &info, sizeof(info) );
++    ok( FAILED(hr), "got %#lx\n", hr );
++    hr = PrjWritePlaceholderInfo( context, L"file\\", &info, 10 );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = PrjWriteFileData( context, &instance_guid, buffer, 0, 10 );
++    ok( FAILED(hr), "got %#lx\n", hr );
++
++    log_calls = FALSE;
++    PrjStopVirtualizing( context );
++    delete_root();
++}
++
++static void test_enumeration(void)
++{
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context;
++    char buffer[1024];
++    WIN32_FIND_DATAW data;
++    UNICODE_STRING mask;
++    IO_STATUS_BLOCK io;
++    HANDLE find, dir;
++    NTSTATUS status;
++    unsigned int count;
++
++    create_root();
++    context = start_provider( NULL, 0, 0 );
++
++    check_list( L"*", ROOT_FILES );
++    ok( count_enum == 1, "got %lu\n", count_enum );
++    ok( !count_find, "got %lu\n", count_find );
++    ok( !enum_running, "got %lu\n", enum_running );
++    check_list( L"*.txt", "file1.txt File2.TXT file3.txt file4.txt file5.txt file6.txt file7.txt hidden.txt "
++                "readonly.txt zero.txt" );
++    check_list( L"file?.txt", "file1.txt File2.TXT file3.txt file4.txt file5.txt file6.txt file7.txt" );
++    check_list( L"file2.txt", "File2.TXT" );
++    check_list( L"*.*", ROOT_FILES );
++    check_list( L"missing*", "error 2" );
++    check_list( L"missing", "error 2" );
++    check_list( L"dir\\*", "a.txt b.bin c.txt sub" );
++    check_list( L"empty\\*", "" );
++    check_list( L"missing\\*", "error 3" );
++
++    /* the same with some of the files on disk */
++    clear_log();
++    check_file( L"File2.TXT" );
++    check_file( L"dir\\c.txt" );
++    ok( CreateDirectoryW( get_path( L"new" ), NULL ), "got error %lu\n", GetLastError() );
++    write_file( get_path( L"DIR\\Alpha.txt" ), "new" );
++    write_file( get_path( L"empty\\new.txt" ), "new" );
++    check_list( L"*", "dir empty file1.txt File2.TXT file3.txt file4.txt file5.txt file6.txt file7.txt hidden.txt "
++                "new prog.exe readonly.txt zero.txt zz-big" );
++    check_list( L"dir\\*", "a.txt Alpha.txt b.bin c.txt sub" );
++    check_list( L"empty\\*", "new.txt" );
++    check_list( L"dir\\a*", "a.txt Alpha.txt" );
++    ok( DeleteFileW( get_path( L"dir\\Alpha.txt" )), "got error %lu\n", GetLastError() );
++    ok( DeleteFileW( get_path( L"dir\\c.txt" )), "got error %lu\n", GetLastError() );
++    check_list( L"dir\\*", "a.txt b.bin sub" );
++
++    /* the information is the same as later on disk */
++    for (count = 0; count < 2; count++)
++    {
++        find = FindFirstFileW( get_path( L"*" ), &data );
++        ok( find != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++        do
++        {
++            const struct item *item = find_item( data.cFileName );
++            DWORD attributes = 0;
++
++            if (!item) continue;
++            ok( !!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == item->dir, "%s: got attributes %#lx\n",
++                debugstr_w(data.cFileName), data.dwFileAttributes );
++            attributes = data.dwFileAttributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
++            ok( attributes == item->attributes, "%s: got attributes %#lx\n",
++                debugstr_w(data.cFileName), data.dwFileAttributes );
++            if (item->dir) continue;
++            ok( ((UINT64)data.nFileSizeHigh << 32 | data.nFileSizeLow) == item_size( item ), "%s: got size %#lx\n",
++                debugstr_w(data.cFileName), data.nFileSizeLow );
++            ok( !CompareFileTime( &data.ftLastWriteTime, &item_time ), "%s: got another time\n",
++                debugstr_w(data.cFileName) );
++            if (count) GetFileAttributesW( get_path( data.cFileName ));
++        } while (FindNextFileW( find, &data ));
++        FindClose( find );
++    }
++
++    /* from the start with another mask */
++    dir = open_file( L"", FILE_LIST_DIRECTORY | SYNCHRONIZE, OPEN_EXISTING );
++    ok( dir != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    RtlInitUnicodeString( &mask, L"file*" );
++    status = NtQueryDirectoryFile( dir, 0, NULL, NULL, &io, buffer, sizeof(buffer), FileNamesInformation, TRUE, &mask, TRUE );
++    ok( !status, "got %#lx\n", status );
++    ok( !wcsnicmp( ((FILE_NAMES_INFORMATION *)buffer)->FileName, L"file1.txt", 9 ), "got another name\n" );
++    status = NtQueryDirectoryFile( dir, 0, NULL, NULL, &io, buffer, sizeof(buffer), FileNamesInformation, TRUE, NULL, FALSE );
++    ok( !status, "got %#lx\n", status );
++    ok( !wcsnicmp( ((FILE_NAMES_INFORMATION *)buffer)->FileName, L"File2.TXT", 9 ), "got another name\n" );
++    RtlInitUnicodeString( &mask, L"*.exe" );
++    status = NtQueryDirectoryFile( dir, 0, NULL, NULL, &io, buffer, sizeof(buffer), FileNamesInformation, TRUE, &mask, TRUE );
++    ok( !status, "got %#lx\n", status );
++    ok( !wcsnicmp( ((FILE_NAMES_INFORMATION *)buffer)->FileName, L"prog.exe", 8 ), "got another name\n" );
++    status = NtQueryDirectoryFile( dir, 0, NULL, NULL, &io, buffer, sizeof(buffer), FileNamesInformation, TRUE, NULL, FALSE );
++    ok( status == STATUS_NO_MORE_FILES, "got %#lx\n", status );
++    CloseHandle( dir );
++    dir = open_file( L"", FILE_LIST_DIRECTORY | SYNCHRONIZE, OPEN_EXISTING );
++    RtlInitUnicodeString( &mask, L"nothing" );
++    status = NtQueryDirectoryFile( dir, 0, NULL, NULL, &io, buffer, sizeof(buffer), FileNamesInformation, TRUE, &mask, TRUE );
++    ok( status == STATUS_NO_SUCH_FILE, "got %#lx\n", status );
++    status = NtQueryDirectoryFile( dir, 0, NULL, NULL, &io, buffer, sizeof(buffer), FileNamesInformation, TRUE, NULL, FALSE );
++    ok( status == STATUS_NO_MORE_FILES, "got %#lx\n", status );
++    CloseHandle( dir );
++
++    /* errors */
++    enum_result = HR(ERROR_ACCESS_DENIED);
++    check_list( L"*", "error 5" );
++    enum_result = S_OK;
++    ok( !enum_running, "got %lu\n", enum_running );
++
++    PrjStopVirtualizing( context );
++    delete_root();
++}
++
++static void test_changes(void)
++{
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context;
++    WCHAR outside[MAX_PATH], outside2[MAX_PATH];
++    DWORD size;
++    HANDLE file;
++    BYTE buffer[16];
++
++    swprintf( outside, ARRAY_SIZE(outside), L"%s\\outside.txt", work_dir );
++    swprintf( outside2, ARRAY_SIZE(outside2), L"%s\\outside2.txt", work_dir );
++
++    create_root();
++    context = start_provider( NULL, 0, 0 );
++
++    /* writing gets the rest of the data first */
++    file = open_file( L"dir\\a.txt", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    ok( get_file_state( L"dir\\a.txt" ) == PRJ_FILE_STATE_FULL, "got %#lx\n", get_file_state( L"dir\\a.txt" ));
++    SetFilePointer( file, 4, NULL, FILE_BEGIN );
++    ok( WriteFile( file, "test", 4, &size, NULL ), "got error %lu\n", GetLastError() );
++    SetFilePointer( file, 0, NULL, FILE_BEGIN );
++    ok( ReadFile( file, buffer, 9, &size, NULL ), "got error %lu\n", GetLastError() );
++    ok( buffer[0] == item_byte( find_item( L"dir\\a.txt" ), 0 ) && !memcmp( buffer + 4, "test", 4 ) &&
++        buffer[8] == item_byte( find_item( L"dir\\a.txt" ), 8 ), "got other data\n" );
++    ok( GetFileSize( file, NULL ) == 100, "got size %lu\n", GetFileSize( file, NULL ));
++    CloseHandle( file );
++
++    /* but not if nothing of it stays */
++    clear_log();
++    write_file( get_path( L"file1.txt" ), "new" );
++    ok( get_file_state( L"file1.txt" ) == PRJ_FILE_STATE_FULL, "got %#lx\n", get_file_state( L"file1.txt" ));
++    check_data( get_path( L"file1.txt" ), "new" );
++    ok( !count_fetch, "got %lu\n", count_fetch );
++
++    /* attributes */
++    ok( SetFileAttributesW( get_path( L"file3.txt" ), FILE_ATTRIBUTE_HIDDEN ), "got error %lu\n", GetLastError() );
++    ok( get_file_state( L"file3.txt" ) == (PRJ_FILE_STATE_PLACEHOLDER | PRJ_FILE_STATE_DIRTY_PLACEHOLDER), "got %#lx\n",
++        get_file_state( L"file3.txt" ));
++    ok( !count_fetch, "got %lu\n", count_fetch );
++    check_file( L"file3.txt" );
++    ok( get_file_state( L"file3.txt" ) == (PRJ_FILE_STATE_PLACEHOLDER | PRJ_FILE_STATE_DIRTY_PLACEHOLDER |
++                                      PRJ_FILE_STATE_HYDRATED_PLACEHOLDER), "got %#lx\n", get_file_state( L"file3.txt" ));
++    ok( GetFileAttributesW( get_path( L"file3.txt" )) & FILE_ATTRIBUTE_HIDDEN, "not hidden\n" );
++
++    /* deleting */
++    ok( DeleteFileW( get_path( L"file4.txt" )), "got error %lu\n", GetLastError() );
++    ok( get_file_state( L"file4.txt" ) == PRJ_FILE_STATE_TOMBSTONE, "got %#lx\n", get_file_state( L"file4.txt" ));
++    ok( GetFileAttributesW( get_path( L"file4.txt" )) == INVALID_FILE_ATTRIBUTES, "found a file\n" );
++    ok( GetLastError() == ERROR_FILE_NOT_FOUND, "got error %lu\n", GetLastError() );
++    ok( GetFileAttributesW( get_path( L"FILE4.txt" )) == INVALID_FILE_ATTRIBUTES, "found a file\n" );
++    ok( !DeleteFileW( get_path( L"file4.txt" )), "deleted a file\n" );
++    ok( GetLastError() == ERROR_FILE_NOT_FOUND, "got error %lu\n", GetLastError() );
++    check_list( L"file*", "file1.txt File2.TXT file3.txt file5.txt file6.txt file7.txt" );
++    ok( DeleteFileW( get_path( L"file1.txt" )), "got error %lu\n", GetLastError() );
++    ok( get_file_state( L"file1.txt" ) == PRJ_FILE_STATE_TOMBSTONE, "got %#lx\n", get_file_state( L"file1.txt" ));
++
++    /* and making them again */
++    write_file( get_path( L"FILE4.txt" ), "again" );
++    ok( get_file_state( L"file4.txt" ) == PRJ_FILE_STATE_FULL, "got %#lx\n", get_file_state( L"file4.txt" ));
++    check_data( get_path( L"file4.txt" ), "again" );
++    check_list( L"file*", "File2.TXT file3.txt FILE4.txt file5.txt file6.txt file7.txt" );
++    ok( CreateDirectoryW( get_path( L"file1.txt" ), NULL ), "got error %lu\n", GetLastError() );
++    ok( RemoveDirectoryW( get_path( L"file1.txt" )), "got error %lu\n", GetLastError() );
++
++    /* directories */
++    SetLastError( 0xdeadbeef );
++    ok( !RemoveDirectoryW( get_path( L"dir" )), "removed a directory\n" );
++    ok( GetLastError() == ERROR_DIR_NOT_EMPTY, "got error %lu\n", GetLastError() );
++    file = CreateFileW( get_path( L"dir" ), DELETE, 7, NULL, OPEN_EXISTING,
++                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE, 0 );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    CloseHandle( file );
++    ok( GetFileAttributesW( get_path( L"dir" )) != INVALID_FILE_ATTRIBUTES, "got error %lu\n", GetLastError() );
++    ok( RemoveDirectoryW( get_path( L"empty" )), "got error %lu\n", GetLastError() );
++    ok( get_file_state( L"empty" ) == PRJ_FILE_STATE_TOMBSTONE, "got %#lx\n", get_file_state( L"empty" ));
++    ok( DeleteFileW( get_path( L"dir\\sub\\deeper\\deepest.txt" )), "got error %lu\n", GetLastError() );
++    ok( RemoveDirectoryW( get_path( L"dir\\sub\\deeper" )), "got error %lu\n", GetLastError() );
++    ok( DeleteFileW( get_path( L"dir\\sub\\deep.txt" )), "got error %lu\n", GetLastError() );
++    ok( get_file_state( L"dir\\sub" ) == (PRJ_FILE_STATE_PLACEHOLDER | PRJ_FILE_STATE_DIRTY_PLACEHOLDER), "got %#lx\n",
++        get_file_state( L"dir\\sub" ));
++    check_list( L"dir\\sub\\*", "" );
++    ok( RemoveDirectoryW( get_path( L"dir\\sub" )), "got error %lu\n", GetLastError() );
++    ok( GetFileAttributesW( get_path( L"dir\\sub\\deep.txt" )) == INVALID_FILE_ATTRIBUTES, "found a file\n" );
++    ok( GetLastError() == ERROR_PATH_NOT_FOUND, "got error %lu\n", GetLastError() );
++
++    /* renaming */
++    clear_log();
++    ok( MoveFileW( get_path( L"file5.txt" ), get_path( L"dir\\moved.txt" )), "got error %lu\n", GetLastError() );
++    ok( get_file_state( L"file5.txt" ) == PRJ_FILE_STATE_TOMBSTONE, "got %#lx\n", get_file_state( L"file5.txt" ));
++    ok( !count_fetch, "got %lu\n", count_fetch );
++    log_calls = TRUE;
++    clear_log();
++    file = open_file( L"dir\\moved.txt", GENERIC_READ, OPEN_EXISTING );
++    ok( ReadFile( file, buffer, 9, &size, NULL ), "got error %lu\n", GetLastError() );
++    ok( size == 9 && buffer[8] == item_byte( find_item( L"file5.txt" ), 8 ), "got other data\n" );
++    CloseHandle( file );
++    check_log( "fetch L\"file5.txt\";" );
++    log_calls = FALSE;
++    ok( !MoveFileW( get_path( L"file6.txt" ), get_path( L"file7.txt" )), "renamed a file\n" );
++    ok( GetLastError() == ERROR_ALREADY_EXISTS, "got error %lu\n", GetLastError() );
++    ok( !MoveFileW( get_path( L"file6.txt" ), get_path( L"missing\\file7.txt" )), "renamed a file\n" );
++    ok( GetLastError() == ERROR_PATH_NOT_FOUND, "got error %lu\n", GetLastError() );
++    ok( MoveFileExW( get_path( L"file6.txt" ), get_path( L"file7.txt" ), MOVEFILE_REPLACE_EXISTING ), "got error %lu\n",
++        GetLastError() );
++    file = open_file( L"file7.txt", GENERIC_READ, OPEN_EXISTING );
++    ok( ReadFile( file, buffer, 9, &size, NULL ), "got error %lu\n", GetLastError() );
++    ok( size == 9 && buffer[8] == item_byte( find_item( L"file6.txt" ), 8 ), "got other data\n" );
++    CloseHandle( file );
++    ok( !MoveFileW( get_path( L"dir" ), get_path( L"dir2" )), "renamed a directory\n" );
++    ok( GetLastError() == ERROR_NOT_SUPPORTED, "got error %lu\n", GetLastError() );
++    ok( CreateDirectoryW( get_path( L"local" ), NULL ), "got error %lu\n", GetLastError() );
++    ok( MoveFileW( get_path( L"local" ), get_path( L"dir\\local" )), "got error %lu\n", GetLastError() );
++    ok( get_file_state( L"local" ) == PRJ_FILE_STATE_TOMBSTONE, "got %#lx\n", get_file_state( L"local" ));
++
++    /* to and from other places */
++    clear_log();
++    ok( MoveFileW( get_path( L"file7.txt" ), outside ), "got error %lu\n", GetLastError() );
++    ok( GetFileAttributesW( outside ) != INVALID_FILE_ATTRIBUTES, "got error %lu\n", GetLastError() );
++    ok( get_file_state( L"file7.txt" ) == PRJ_FILE_STATE_TOMBSTONE, "got %#lx\n", get_file_state( L"file7.txt" ));
++    ok( MoveFileW( get_path( L"hidden.txt" ), outside2 ), "got error %lu\n", GetLastError() );
++    file = CreateFileW( outside2, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0 );
++    ok( ReadFile( file, buffer, 9, &size, NULL ), "got error %lu\n", GetLastError() );
++    ok( size == 9 && buffer[8] == item_byte( find_item( L"hidden.txt" ), 8 ), "got other data\n" );
++    CloseHandle( file );
++    ok( MoveFileW( outside, get_path( L"dir\\back.txt" )), "got error %lu\n", GetLastError() );
++    ok( get_file_state( L"dir\\back.txt" ) == PRJ_FILE_STATE_FULL, "got %#lx\n", get_file_state( L"dir\\back.txt" ));
++    ok( !MoveFileW( outside2, get_path( L"readonly.txt" )), "renamed a file\n" );
++    ok( GetLastError() == ERROR_ALREADY_EXISTS, "got error %lu\n", GetLastError() );
++    ok( CopyFileW( get_path( L"File2.TXT" ), outside, FALSE ), "got error %lu\n", GetLastError() );
++    ok( DeleteFileW( outside ), "got error %lu\n", GetLastError() );
++    ok( DeleteFileW( outside2 ), "got error %lu\n", GetLastError() );
++
++    /* hard links */
++    ok( CreateHardLinkW( get_path( L"dir\\link.txt" ), get_path( L"zero.txt" ), NULL ), "got error %lu\n", GetLastError() );
++    ok( get_file_state( L"zero.txt" ) == PRJ_FILE_STATE_FULL, "got %#lx\n", get_file_state( L"zero.txt" ));
++
++    PrjStopVirtualizing( context );
++
++    /* all this is still there without the provider */
++    ok( get_file_state( L"empty" ) == PRJ_FILE_STATE_TOMBSTONE, "got %#lx\n", get_file_state( L"empty" ));
++    ok( GetFileAttributesW( get_path( L"empty" )) == INVALID_FILE_ATTRIBUTES, "found a file\n" );
++    ok( GetLastError() == ERROR_FILE_NOT_FOUND, "got error %lu\n", GetLastError() );
++    check_data( get_path( L"file4.txt" ), "again" );
++    context = start_provider( NULL, 0, 0 );
++    check_list( L"*", "dir File2.TXT file3.txt FILE4.txt prog.exe readonly.txt zero.txt zz-big" );
++    check_list( L"dir\\*", "a.txt b.bin back.txt c.txt link.txt local moved.txt" );
++    PrjStopVirtualizing( context );
++    delete_root();
++}
++
++static void test_update(void)
++{
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context;
++    PRJ_UPDATE_FAILURE_CAUSES reason;
++    PRJ_PLACEHOLDER_INFO info;
++    HRESULT hr;
++
++    create_root();
++    context = start_provider( NULL, 0, 0 );
++
++    /* the same version */
++    check_file( L"file1.txt" );
++    init_info( find_item( L"file1.txt" ), &info, 1 );
++    hr = PrjUpdateFileIfNeeded( context, L"file1.txt", &info, sizeof(info), 0, &reason );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( get_file_state( L"file1.txt" ) == (PRJ_FILE_STATE_PLACEHOLDER | PRJ_FILE_STATE_HYDRATED_PLACEHOLDER), "got %#lx\n",
++        get_file_state( L"file1.txt" ));
++    /* another one: the data is given up */
++    init_info( find_item( L"file1.txt" ), &info, 2 );
++    reason = 0xdeadbeef;
++    hr = PrjUpdateFileIfNeeded( context, L"file1.txt", &info, sizeof(info), 0, &reason );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !reason, "got %#x\n", reason );
++    ok( get_file_state( L"file1.txt" ) == PRJ_FILE_STATE_PLACEHOLDER, "got %#lx\n", get_file_state( L"file1.txt" ));
++    clear_log();
++    check_file( L"file1.txt" );
++    ok( count_fetch == 1, "got %lu\n", count_fetch );
++
++    hr = PrjUpdateFileIfNeeded( context, L"file5.txt", &info, sizeof(info), 0, &reason );
++    ok( hr == HR(ERROR_FILE_NOT_FOUND), "got %#lx\n", hr );
++    hr = PrjUpdateFileIfNeeded( context, L"missing\\file5.txt", &info, sizeof(info), 0, &reason );
++    ok( hr == HR(ERROR_PATH_NOT_FOUND), "got %#lx\n", hr );
++
++    /* changed attributes */
++    init_info( find_item( L"file3.txt" ), &info, 2 );
++    ok( SetFileAttributesW( get_path( L"file3.txt" ), FILE_ATTRIBUTE_HIDDEN ), "got error %lu\n", GetLastError() );
++    hr = PrjUpdateFileIfNeeded( context, L"file3.txt", &info, sizeof(info), 0, &reason );
++    ok( hr == HR(ERROR_FILE_SYSTEM_VIRTUALIZATION_INVALID_OPERATION), "got %#lx\n", hr );
++    ok( reason == PRJ_UPDATE_FAILURE_CAUSE_DIRTY_METADATA, "got %#x\n", reason );
++    hr = PrjUpdateFileIfNeeded( context, L"file3.txt", &info, sizeof(info), PRJ_UPDATE_ALLOW_DIRTY_METADATA, &reason );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( get_file_state( L"file3.txt" ) == PRJ_FILE_STATE_PLACEHOLDER, "got %#lx\n", get_file_state( L"file3.txt" ));
++    ok( !(GetFileAttributesW( get_path( L"file3.txt" )) & FILE_ATTRIBUTE_HIDDEN), "still hidden\n" );
++
++    /* changed data */
++    write_file( get_path( L"file3.txt" ), "changed" );
++    init_info( find_item( L"file3.txt" ), &info, 2 );
++    hr = PrjUpdateFileIfNeeded( context, L"file3.txt", &info, sizeof(info), PRJ_UPDATE_ALLOW_DIRTY_METADATA, &reason );
++    ok( hr == HR(ERROR_FILE_SYSTEM_VIRTUALIZATION_INVALID_OPERATION), "got %#lx\n", hr );
++    ok( reason == PRJ_UPDATE_FAILURE_CAUSE_DIRTY_DATA, "got %#x\n", reason );
++    hr = PrjUpdateFileIfNeeded( context, L"file3.txt", &info, sizeof(info), PRJ_UPDATE_ALLOW_DIRTY_DATA, &reason );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( get_file_state( L"file3.txt" ) == PRJ_FILE_STATE_PLACEHOLDER, "got %#lx\n", get_file_state( L"file3.txt" ));
++    check_file( L"file3.txt" );
++
++    /* a deleted file */
++    ok( DeleteFileW( get_path( L"file3.txt" )), "got error %lu\n", GetLastError() );
++    hr = PrjUpdateFileIfNeeded( context, L"file3.txt", &info, sizeof(info), 0, &reason );
++    ok( hr == HR(ERROR_FILE_SYSTEM_VIRTUALIZATION_INVALID_OPERATION), "got %#lx\n", hr );
++    ok( reason == PRJ_UPDATE_FAILURE_CAUSE_TOMBSTONE, "got %#x\n", reason );
++    hr = PrjUpdateFileIfNeeded( context, L"file3.txt", &info, sizeof(info), PRJ_UPDATE_ALLOW_TOMBSTONE, &reason );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_file( L"file3.txt" );
++
++    /* a read-only file */
++    check_file( L"readonly.txt" );
++    init_info( find_item( L"readonly.txt" ), &info, 2 );
++    hr = PrjUpdateFileIfNeeded( context, L"readonly.txt", &info, sizeof(info), 0, &reason );
++    ok( hr == HR(ERROR_FILE_SYSTEM_VIRTUALIZATION_INVALID_OPERATION), "got %#lx\n", hr );
++    ok( reason == PRJ_UPDATE_FAILURE_CAUSE_READ_ONLY, "got %#x\n", reason );
++    hr = PrjUpdateFileIfNeeded( context, L"readonly.txt", &info, sizeof(info), PRJ_UPDATE_ALLOW_READ_ONLY, &reason );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_file( L"readonly.txt" );
++    ok( GetFileAttributesW( get_path( L"readonly.txt" )) & FILE_ATTRIBUTE_READONLY, "not read-only\n" );
++    hr = PrjDeleteFile( context, L"readonly.txt", 0, &reason );
++    ok( hr == HR(ERROR_FILE_SYSTEM_VIRTUALIZATION_INVALID_OPERATION), "got %#lx\n", hr );
++    ok( reason == PRJ_UPDATE_FAILURE_CAUSE_READ_ONLY, "got %#x\n", reason );
++    hr = PrjDeleteFile( context, L"readonly.txt", PRJ_UPDATE_ALLOW_READ_ONLY, &reason );
++    ok( hr == S_OK, "got %#lx\n", hr );
++
++    /* deleted by the provider: it's only virtual again */
++    hr = PrjDeleteFile( context, L"file1.txt", 0, &reason );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = PrjDeleteFile( context, L"file1.txt", 0, NULL );
++    ok( hr == HR(ERROR_FILE_NOT_FOUND), "got %#lx\n", hr );
++    clear_log();
++    check_file( L"file1.txt" );
++    ok( count_find == 1, "got %lu\n", count_find );
++    write_file( get_path( L"file1.txt" ), "changed" );
++    hr = PrjDeleteFile( context, L"file1.txt", 0, &reason );
++    ok( hr == HR(ERROR_FILE_SYSTEM_VIRTUALIZATION_INVALID_OPERATION), "got %#lx\n", hr );
++    ok( reason == PRJ_UPDATE_FAILURE_CAUSE_DIRTY_DATA, "got %#x\n", reason );
++    hr = PrjDeleteFile( context, L"file1.txt", PRJ_UPDATE_ALLOW_DIRTY_DATA, &reason );
++    ok( hr == S_OK, "got %#lx\n", hr );
++
++    ok( GetFileAttributesW( get_path( L"dir\\a.txt" )) != INVALID_FILE_ATTRIBUTES, "got error %lu\n", GetLastError() );
++    hr = PrjDeleteFile( context, L"dir", PRJ_UPDATE_ALLOW_DIRTY_METADATA, &reason );
++    ok( hr == HR(ERROR_DIR_NOT_EMPTY), "got %#lx\n", hr );
++    ok( DeleteFileW( get_path( L"dir\\a.txt" )), "got error %lu\n", GetLastError() );
++    hr = PrjDeleteFile( context, L"dir\\a.txt", 0, &reason );
++    ok( hr == HR(ERROR_FILE_SYSTEM_VIRTUALIZATION_INVALID_OPERATION), "got %#lx\n", hr );
++    ok( reason == PRJ_UPDATE_FAILURE_CAUSE_TOMBSTONE, "got %#x\n", reason );
++    hr = PrjDeleteFile( context, L"dir", PRJ_UPDATE_ALLOW_DIRTY_METADATA | PRJ_UPDATE_ALLOW_TOMBSTONE, &reason );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_file( L"dir\\a.txt" );
++
++    PrjStopVirtualizing( context );
++    delete_root();
++}
++
++static void test_notifications(void)
++{
++    static const PRJ_NOTIFICATION_MAPPING all = { 0x1ffe, L"" };
++    static const PRJ_NOTIFICATION_MAPPING some[] =
++    {
++        { PRJ_NOTIFY_SUPPRESS_NOTIFICATIONS, L"dir\\sub" },
++        { PRJ_NOTIFY_PRE_DELETE | PRJ_NOTIFY_FILE_RENAMED, L"dir" },
++        { PRJ_NOTIFY_FILE_OPENED, L"" },
++    };
++    PRJ_STARTVIRTUALIZING_OPTIONS options = { 0 };
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context;
++    WCHAR outside[MAX_PATH];
++    DWORD size;
++    HANDLE file;
++    HRESULT hr;
++    char c;
++
++    swprintf( outside, ARRAY_SIZE(outside), L"%s\\outside.txt", work_dir );
++    create_root();
++    context = start_provider( &all, 1, 0 );
++    log_calls = TRUE;
++
++    file = open_file( L"file1.txt", GENERIC_READ, OPEN_EXISTING );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    check_log( "find L\"file1.txt\";opened L\"file1.txt\";" );
++    CloseHandle( file );
++    check_log( "closed L\"file1.txt\";" );
++
++    file = open_file( L"dir", GENERIC_READ, OPEN_EXISTING );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    CloseHandle( file );
++    check_log( "find L\"dir\";opened dir L\"dir\";closed dir L\"dir\";" );
++
++    file = open_file( L"file1.txt", GENERIC_WRITE, OPEN_EXISTING );
++    check_log( "pre_convert L\"file1.txt\";fetch L\"file1.txt\";opened L\"file1.txt\";" );
++    ok( WriteFile( file, "x", 1, &size, NULL ), "got error %lu\n", GetLastError() );
++    CloseHandle( file );
++    check_log( "closed_modified L\"file1.txt\";" );
++    file = open_file( L"file1.txt", GENERIC_WRITE, OPEN_EXISTING );
++    CloseHandle( file );
++    check_log( "opened L\"file1.txt\";closed L\"file1.txt\";" );
++
++    write_file( get_path( L"new.txt" ), "new" );
++    check_log( "find L\"new.txt\";created L\"new.txt\";closed_modified L\"new.txt\";" );
++    write_file( get_path( L"new.txt" ), "newer" );
++    check_log( "overwritten L\"new.txt\";closed_modified L\"new.txt\";" );
++    write_file( get_path( L"file3.txt" ), "new" );
++    check_log( "find L\"file3.txt\";pre_convert L\"file3.txt\";overwritten L\"file3.txt\";closed_modified L\"file3.txt\";" );
++    ok( CreateDirectoryW( get_path( L"new" ), NULL ), "got error %lu\n", GetLastError() );
++    check_log( "find L\"new\";created dir L\"new\";closed dir L\"new\";" );
++
++    ok( DeleteFileW( get_path( L"new.txt" )), "got error %lu\n", GetLastError() );
++    check_log( "opened L\"new.txt\";pre_delete L\"new.txt\";closed_deleted L\"new.txt\" 0;" );
++    ok( RemoveDirectoryW( get_path( L"new" )), "got error %lu\n", GetLastError() );
++    check_log( "opened dir L\"new\";pre_delete dir L\"new\";closed_deleted dir L\"new\" 0;" );
++    file = CreateFileW( get_path( L"temp" ), GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, 0 );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    ok( WriteFile( file, "x", 1, &size, NULL ), "got error %lu\n", GetLastError() );
++    CloseHandle( file );
++    check_log( "find L\"temp\";pre_delete L\"temp\";created L\"temp\";closed_deleted L\"temp\" 1;" );
++
++    ok( MoveFileW( get_path( L"file3.txt" ), get_path( L"dir\\new3.txt" )), "got error %lu\n", GetLastError() );
++    check_log( "opened L\"file3.txt\";find L\"dir\\\\new3.txt\";pre_rename L\"file3.txt\" L\"dir\\\\new3.txt\";"
++               "renamed L\"file3.txt\" L\"dir\\\\new3.txt\";closed L\"dir\\\\new3.txt\";" );
++    ok( MoveFileW( get_path( L"dir\\new3.txt" ), outside ), "got error %lu\n", GetLastError() );
++    check_log( "opened L\"dir\\\\new3.txt\";pre_rename L\"dir\\\\new3.txt\" L\"\";renamed L\"dir\\\\new3.txt\" L\"\";" );
++    ok( MoveFileW( outside, get_path( L"back.txt" )), "got error %lu\n", GetLastError() );
++    check_log( "find L\"back.txt\";pre_rename L\"\" L\"back.txt\";renamed L\"\" L\"back.txt\";" );
++    ok( CreateHardLinkW( get_path( L"link.txt" ), get_path( L"back.txt" ), NULL ), "got error %lu\n", GetLastError() );
++    check_log( "opened L\"back.txt\";find L\"link.txt\";pre_link L\"back.txt\" L\"link.txt\";"
++               "linked L\"back.txt\" L\"link.txt\";closed L\"back.txt\";" );
++
++    /* the provider can refuse some of it */
++    notify_result = HR(ERROR_ACCESS_DENIED);
++    notify_result_for = PRJ_NOTIFICATION_PRE_DELETE;
++    ok( !DeleteFileW( get_path( L"file1.txt" )), "deleted a file\n" );
++    ok( GetLastError() == ERROR_ACCESS_DENIED, "got error %lu\n", GetLastError() );
++    ok( GetFileAttributesW( get_path( L"file1.txt" )) != INVALID_FILE_ATTRIBUTES, "got error %lu\n", GetLastError() );
++    notify_result_for = PRJ_NOTIFICATION_PRE_RENAME;
++    ok( !MoveFileW( get_path( L"file1.txt" ), get_path( L"other.txt" )), "renamed a file\n" );
++    ok( GetLastError() == ERROR_ACCESS_DENIED, "got error %lu\n", GetLastError() );
++    notify_result_for = PRJ_NOTIFICATION_PRE_SET_HARDLINK;
++    ok( !CreateHardLinkW( get_path( L"other.txt" ), get_path( L"file1.txt" ), NULL ), "made a link\n" );
++    ok( GetLastError() == ERROR_ACCESS_DENIED, "got error %lu\n", GetLastError() );
++    notify_result_for = PRJ_NOTIFICATION_FILE_PRE_CONVERT_TO_FULL;
++    file = open_file( L"file4.txt", GENERIC_WRITE, OPEN_EXISTING );
++    ok( file == INVALID_HANDLE_VALUE, "opened a file\n" );
++    ok( GetLastError() == ERROR_ACCESS_DENIED, "got error %lu\n", GetLastError() );
++    file = open_file( L"file4.txt", GENERIC_WRITE, CREATE_ALWAYS );
++    ok( file == INVALID_HANDLE_VALUE, "opened a file\n" );
++    ok( GetLastError() == ERROR_ACCESS_DENIED, "got error %lu\n", GetLastError() );
++    notify_result_for = 0;
++    check_file( L"file4.txt" );
++
++    /* the rest for one file only */
++    Sleep( 100 );
++    clear_log();
++    new_mask = PRJ_NOTIFY_FILE_HANDLE_CLOSED_NO_MODIFICATION;
++    file = open_file( L"file4.txt", GENERIC_READ, OPEN_EXISTING );
++    new_mask = PRJ_NOTIFY_SUPPRESS_NOTIFICATIONS;
++    CloseHandle( file );
++    check_log( "opened L\"file4.txt\";closed L\"file4.txt\";" );
++    file = open_file( L"file4.txt", GENERIC_READ, OPEN_EXISTING );
++    CloseHandle( file );
++    Sleep( 50 );
++    check_log( "opened L\"file4.txt\";" );
++    new_mask = 0;
++    log_calls = FALSE;
++    PrjStopVirtualizing( context );
++
++    context = start_provider( some, ARRAY_SIZE(some), 0 );
++    log_calls = TRUE;
++    GetFileAttributesW( get_path( L"dir\\sub\\deep.txt" ));
++    GetFileAttributesW( get_path( L"dir\\a.txt" ));
++    GetFileAttributesW( get_path( L"dir\\b.bin" ));
++    GetFileAttributesW( get_path( L"file5.txt" ));
++    clear_log();
++    file = open_file( L"file5.txt", GENERIC_READ, OPEN_EXISTING );
++    ok( ReadFile( file, &c, 1, &size, NULL ), "got error %lu\n", GetLastError() );
++    CloseHandle( file );
++    file = open_file( L"dir\\a.txt", GENERIC_READ, OPEN_EXISTING );
++    CloseHandle( file );
++    ok( DeleteFileW( get_path( L"dir\\sub\\deep.txt" )), "got error %lu\n", GetLastError() );
++    ok( DeleteFileW( get_path( L"dir\\a.txt" )), "got error %lu\n", GetLastError() );
++    ok( MoveFileW( get_path( L"dir\\b.bin" ), get_path( L"dir\\sub\\deep.txt" )), "got error %lu\n", GetLastError() );
++    check_log( "opened L\"file5.txt\";fetch L\"file5.txt\";pre_delete L\"dir\\\\a.txt\";"
++               "renamed L\"dir\\\\b.bin\" L\"dir\\\\sub\\\\deep.txt\";" );
++    log_calls = FALSE;
++    PrjStopVirtualizing( context );
++
++    /* what is sent without a list */
++    hr = PrjStartVirtualizing( root, &callbacks, (void *)0xdeadbeef, &options, &context );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    log_calls = TRUE;
++    clear_log();
++    write_file( get_path( L"another.txt" ), "x" );
++    write_file( get_path( L"another.txt" ), "y" );
++    check_data( get_path( L"another.txt" ), "y" );
++    ok( DeleteFileW( get_path( L"another.txt" )), "got error %lu\n", GetLastError() );
++    check_log( "find L\"another.txt\";created L\"another.txt\";overwritten L\"another.txt\";opened L\"another.txt\";"
++               "opened L\"another.txt\";" );
++    log_calls = FALSE;
++    PrjStopVirtualizing( context );
++    delete_root();
++}
++
++static DWORD WINAPI open_thread( void *arg )
++{
++    HANDLE file = open_file( arg, GENERIC_READ, OPEN_EXISTING );
++
++    if (file == INVALID_HANDLE_VALUE) return GetLastError();
++    CloseHandle( file );
++    return 0;
++}
++
++static void test_commands(void)
++{
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context;
++    HANDLE thread, file;
++    UINT32 total;
++    DWORD ret;
++    HRESULT hr;
++
++    /* all calls get their result later */
++    create_root();
++    context = start_provider( NULL, 0, 0 );
++    use_async = TRUE;
++    check_list( L"*", ROOT_FILES );
++    check_list( L"dir\\*", "a.txt b.bin c.txt sub" );
++    check_file( L"dir\\sub\\deep.txt" );
++    check_file( L"dir\\b.bin" );
++    ok( GetFileAttributesW( get_path( L"missing" )) == INVALID_FILE_ATTRIBUTES, "found a file\n" );
++    ok( GetLastError() == ERROR_FILE_NOT_FOUND, "got error %lu\n", GetLastError() );
++    use_async = FALSE;
++    hr = PrjCompleteCommand( context, 0x12345678, S_OK, NULL );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !enum_running, "got %lu\n", enum_running );
++
++    /* a command that nobody waits for any more */
++    hang_event   = CreateEventW( NULL, TRUE, FALSE, NULL );
++    called_event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    count_cancel = 0;
++    thread = CreateThread( NULL, 0, open_thread, (void *)L"file1.txt", 0, NULL );
++    ok( !WaitForSingleObject( called_event, 5000 ), "not called\n" );
++    ok( WaitForSingleObject( thread, 100 ) == WAIT_TIMEOUT, "thread doesn't wait\n" );
++    TerminateThread( thread, 0 );
++    ok( !WaitForSingleObject( thread, 5000 ), "thread still runs\n" );
++    CloseHandle( thread );
++    ok( !WaitForSingleObject( called_event, 5000 ), "not cancelled\n" );
++    ok( count_cancel == 1, "got %lu\n", count_cancel );
++    ok( cancel_command == hang_command, "got %d and %d\n", cancel_command, hang_command );
++    SetEvent( hang_event );
++    check_file( L"file1.txt" );
++    CloseHandle( called_event );
++    CloseHandle( hang_event );
++    called_event = 0;
++
++    /* somebody waits while the provider goes away */
++    hang_event   = CreateEventW( NULL, TRUE, FALSE, NULL );
++    called_event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    thread = CreateThread( NULL, 0, open_thread, (void *)L"file3.txt", 0, NULL );
++    ok( !WaitForSingleObject( called_event, 5000 ), "not called\n" );
++    {
++        HANDLE event = hang_event;
++        find_result = HR(ERROR_OPERATION_ABORTED);
++        SetEvent( event );
++        PrjStopVirtualizing( context );
++        CloseHandle( event );
++        hang_event = 0;
++        find_result = S_OK;
++    }
++    ok( !WaitForSingleObject( thread, 5000 ), "thread still waits\n" );
++    CloseHandle( thread );
++    CloseHandle( called_event );
++    called_event = 0;
++
++    /* names that don't exist */
++    context = start_provider( NULL, 0, 0 );
++    GetFileAttributesW( get_path( L"missing" ));
++    GetFileAttributesW( get_path( L"missing" ));
++    ok( count_find == 2, "got %lu\n", count_find );
++    total = 0xdeadbeef;
++    hr = PrjClearNegativePathCache( context, &total );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !total, "got %u\n", total );
++    PrjStopVirtualizing( context );
++    context = start_provider( NULL, 0, PRJ_FLAG_USE_NEGATIVE_PATH_CACHE );
++    GetFileAttributesW( get_path( L"missing" ));
++    GetFileAttributesW( get_path( L"MISSING" ));
++    ret = GetFileAttributesW( get_path( L"missing" ));
++    ok( ret == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND, "got error %lu\n", GetLastError() );
++    GetFileAttributesW( get_path( L"dir\\missing" ));
++    ok( count_find == 2, "got %lu\n", count_find );
++    hr = PrjClearNegativePathCache( context, &total );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( total == 2, "got %u\n", total );
++    GetFileAttributesW( get_path( L"missing" ));
++    ok( count_find == 3, "got %lu\n", count_find );
++    write_file( get_path( L"missing" ), "x" );
++    check_data( get_path( L"missing" ), "x" );
++    hr = PrjClearNegativePathCache( context, NULL );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    PrjStopVirtualizing( context );
++
++    /* a thread of the provider can use its files as well */
++    context = start_provider( NULL, 0, 0 );
++    file = open_file( L"file4.txt", GENERIC_READ, OPEN_EXISTING );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    CloseHandle( file );
++    PrjStopVirtualizing( context );
++    delete_root();
++}
++
++static HANDLE run_child( const char *mode, const WCHAR *exe, PROCESS_INFORMATION *info )
++{
++    STARTUPINFOW si = { sizeof(si) };
++    WCHAR cmdline[MAX_PATH * 3];
++
++    swprintf( cmdline, ARRAY_SIZE(cmdline), L"\"%s\" projectedfslib %S \"%s\"", exe, mode, work_dir );
++    ok( CreateProcessW( exe, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, info ), "got error %lu\n", GetLastError() );
++    return info->hProcess;
++}
++
++static DWORD WINAPI child_thread( void *arg )
++{
++    unsigned int i;
++
++    for (i = 0; i < 20; i++)
++    {
++        check_file( L"dir\\b.bin" );
++        check_file( L"dir\\c.txt" );
++        check_file( L"dir\\sub\\deeper\\deepest.txt" );
++        check_list( L"dir\\*", "a.txt b.bin c.txt sub" );
++    }
++    return 0;
++}
++
++/* a program that knows nothing of the provider */
++static void child_consumer(void)
++{
++    HANDLE threads[4];
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(threads); i++) threads[i] = CreateThread( NULL, 0, child_thread, NULL, 0, NULL );
++    check_list( L"*", ROOT_FILES );
++    check_file( L"file1.txt" );
++    check_file( L"File2.TXT" );
++    WaitForMultipleObjects( ARRAY_SIZE(threads), threads, TRUE, INFINITE );
++    for (i = 0; i < ARRAY_SIZE(threads); i++) CloseHandle( threads[i] );
++}
++
++/* and one that is a provider until somebody ends it */
++static void child_provider( BOOL hang )
++{
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context;
++    HANDLE event = OpenEventW( EVENT_MODIFY_STATE, FALSE, L"projfs_test_ready" );
++
++    ok( event != NULL, "got error %lu\n", GetLastError() );
++    context = start_provider( NULL, 0, 0 );
++    if (hang)
++    {
++        hang_event   = CreateEventW( NULL, TRUE, FALSE, NULL );
++        called_event = event;
++    }
++    else SetEvent( event );
++    if (hang)
++    {
++        HANDLE ready = OpenEventW( EVENT_MODIFY_STATE, FALSE, L"projfs_test_started" );
++        SetEvent( ready );
++        CloseHandle( ready );
++    }
++    Sleep( 60000 );
++    PrjStopVirtualizing( context );
++}
++
++static void test_processes(void)
++{
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context;
++    PROCESS_INFORMATION info, info2;
++    HANDLE ready, started, thread;
++    DWORD ret;
++    HMODULE module;
++
++    create_root();
++    context = start_provider( NULL, 0, 0 );
++    run_child( "consumer", test_exe, &info );
++    run_child( "consumer", test_exe, &info2 );
++    wait_child_process( &info );
++    wait_child_process( &info2 );
++
++    /* a program that is a placeholder */
++    clear_log();
++    ok( get_file_state( L"prog.exe" ) == PRJ_FILE_STATE_PLACEHOLDER, "got %#lx\n", get_file_state( L"prog.exe" ));
++    run_child( "consumer", get_path( L"prog.exe" ), &info );
++    expect_pid   = info.dwProcessId;
++    expect_image = L"prog.exe";
++    wait_child_process( &info );
++    expect_pid   = 0;
++    ok( get_file_state( L"prog.exe" ) == (PRJ_FILE_STATE_PLACEHOLDER | PRJ_FILE_STATE_HYDRATED_PLACEHOLDER), "got %#lx\n",
++        get_file_state( L"prog.exe" ));
++    ok( count_fetch >= 1, "got %lu\n", count_fetch );
++    module = LoadLibraryExW( get_path( L"prog.exe" ), 0, LOAD_LIBRARY_AS_DATAFILE );
++    ok( module != NULL, "got error %lu\n", GetLastError() );
++    FreeLibrary( module );
++
++    PrjStopVirtualizing( context );
++    delete_root();
++
++    /* the provider in another process; it ends while somebody waits for it */
++    create_root();
++    ready   = CreateEventW( NULL, FALSE, FALSE, L"projfs_test_ready" );
++    started = CreateEventW( NULL, FALSE, FALSE, L"projfs_test_started" );
++    run_child( "provider", test_exe, &info );
++    ok( !WaitForSingleObject( ready, 10000 ), "child isn't ready\n" );
++    check_list( L"*", ROOT_FILES );
++    check_file( L"dir\\b.bin" );
++    ok( TerminateProcess( info.hProcess, 0 ), "got error %lu\n", GetLastError() );
++    ok( !WaitForSingleObject( info.hProcess, 5000 ), "child still runs\n" );
++    CloseHandle( info.hProcess );
++    CloseHandle( info.hThread );
++    ok( GetFileAttributesW( get_path( L"file1.txt" )) == INVALID_FILE_ATTRIBUTES, "found a file\n" );
++    ok( GetLastError() == ERROR_FILE_SYSTEM_VIRTUALIZATION_UNAVAILABLE, "got error %lu\n", GetLastError() );
++    check_file( L"dir\\b.bin" );
++
++    run_child( "hang", test_exe, &info );
++    ok( !WaitForSingleObject( started, 10000 ), "child isn't ready\n" );
++    thread = CreateThread( NULL, 0, open_thread, (void *)L"file1.txt", 0, NULL );
++    ok( !WaitForSingleObject( ready, 5000 ), "provider isn't called\n" );
++    ok( WaitForSingleObject( thread, 100 ) == WAIT_TIMEOUT, "thread doesn't wait\n" );
++    ok( TerminateProcess( info.hProcess, 0 ), "got error %lu\n", GetLastError() );
++    ok( !WaitForSingleObject( thread, 5000 ), "thread still waits\n" );
++    GetExitCodeThread( thread, &ret );
++    ok( ret == ERROR_FILE_SYSTEM_VIRTUALIZATION_UNAVAILABLE, "got error %lu\n", ret );
++    CloseHandle( thread );
++    CloseHandle( info.hProcess );
++    CloseHandle( info.hThread );
++    CloseHandle( ready );
++    CloseHandle( started );
++    delete_root();
++}
++
++static HRESULT CALLBACK link_find( const PRJ_CALLBACK_DATA *data )
++{
++    PRJ_EXTENDED_INFO extended = { PRJ_EXT_INFO_TYPE_SYMLINK };
++    PRJ_PLACEHOLDER_INFO info = {{ 0 }};
++
++    if (!wcsicmp( data->FilePathName, L"link" )) extended.Symlink.TargetName = L"target.txt";
++    else if (!wcsicmp( data->FilePathName, L"dirlink" ))
++    {
++        extended.Symlink.TargetName = L"dir";
++        info.FileBasicInfo.IsDirectory = TRUE;
++    }
++    else if (!wcsicmp( data->FilePathName, L"dir" ))
++    {
++        info.FileBasicInfo.IsDirectory = TRUE;
++        return PrjWritePlaceholderInfo( data->NamespaceVirtualizationContext, L"dir", &info, sizeof(info) );
++    }
++    else if (!wcsicmp( data->FilePathName, L"target.txt" ) || !wcsicmp( data->FilePathName, L"dir\\file.txt" ))
++    {
++        info.FileBasicInfo.FileSize = 4;
++        return PrjWritePlaceholderInfo2( data->NamespaceVirtualizationContext, data->FilePathName, &info, sizeof(info), NULL );
++    }
++    else return HR(ERROR_FILE_NOT_FOUND);
++    return PrjWritePlaceholderInfo2( data->NamespaceVirtualizationContext, data->FilePathName, &info, sizeof(info), &extended );
++}
++
++static HRESULT CALLBACK link_enum( const PRJ_CALLBACK_DATA *data, const GUID *id, const WCHAR *mask,
++                                   PRJ_DIR_ENTRY_BUFFER_HANDLE buffer )
++{
++    PRJ_EXTENDED_INFO extended = { PRJ_EXT_INFO_TYPE_SYMLINK };
++    PRJ_FILE_BASIC_INFO info = { 0 };
++    static BOOL done;
++    HRESULT hr;
++
++    if (data->Flags & PRJ_CB_DATA_FLAG_ENUM_RESTART_SCAN) done = FALSE;
++    if (done || data->FilePathName[0]) return S_OK;
++    done = TRUE;
++    extended.Symlink.TargetName = L"target.txt";
++    hr = PrjFillDirEntryBuffer2( buffer, L"link", &info, &extended );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    extended.InfoType = 2;
++    hr = PrjFillDirEntryBuffer2( buffer, L"link2", &info, &extended );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = PrjFillDirEntryBuffer( L"target.txt", NULL, buffer );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    return S_OK;
++}
++
++static HRESULT CALLBACK link_fetch( const PRJ_CALLBACK_DATA *data, UINT64 offset, UINT32 length )
++{
++    char *buffer = PrjAllocateAlignedBuffer( data->NamespaceVirtualizationContext, 4 );
++    HRESULT hr;
++
++    memcpy( buffer, data->FilePathName, 1 );
++    memcpy( buffer + 1, "abc", 3 );
++    hr = PrjWriteFileData( data->NamespaceVirtualizationContext, &data->DataStreamId, buffer, 0, 4 );
++    PrjFreeAlignedBuffer( buffer );
++    return hr;
++}
++
++static void test_symlinks(void)
++{
++    static const PRJ_CALLBACKS link_callbacks = { empty_start_enum, empty_start_enum, link_enum, link_find, link_fetch };
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT context;
++    WIN32_FIND_DATAW data;
++    HANDLE find;
++    DWORD attr;
++    HRESULT hr;
++
++    create_root();
++    hr = PrjStartVirtualizing( root, &link_callbacks, NULL, NULL, &context );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    find = FindFirstFileW( get_path( L"link" ), &data );
++    ok( find != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    ok( data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT, "got attributes %#lx\n", data.dwFileAttributes );
++    ok( data.dwReserved0 == IO_REPARSE_TAG_SYMLINK, "got tag %#lx\n", data.dwReserved0 );
++    FindClose( find );
++
++    check_data( get_path( L"link" ), "tabc" );
++    attr = GetFileAttributesW( get_path( L"link" ));
++    ok( attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT), "got attributes %#lx\n", attr );
++    check_data( get_path( L"dirlink\\file.txt" ), "dabc" );
++    attr = GetFileAttributesW( get_path( L"dirlink" ));
++    ok( attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) && (attr & FILE_ATTRIBUTE_DIRECTORY),
++        "got attributes %#lx\n", attr );
++    check_list( L"*", "dir dirlink link target.txt" );
++
++    /* nothing is made behind a link */
++    {
++        PRJ_PLACEHOLDER_INFO info = {{ 0 }};
++        hr = PrjWritePlaceholderInfo( context, L"dirlink\\new.txt", &info, sizeof(info) );
++        ok( FAILED(hr), "got %#lx\n", hr );
++    }
++    PrjStopVirtualizing( context );
++    delete_root();
++}
++
++START_TEST(projectedfslib)
++{
++    WCHAR temp[MAX_PATH];
++    char **argv;
++    int argc;
++
++    InitializeCriticalSection( &log_cs );
++    argc = winetest_get_mainargs( &argv );
++    GetModuleFileNameW( NULL, test_exe, ARRAY_SIZE(test_exe) );
++    {
++        WIN32_FILE_ATTRIBUTE_DATA data;
++        GetFileAttributesExW( test_exe, GetFileExInfoStandard, &data );
++        exe_size = data.nFileSizeLow;
++    }
++    if (argc >= 4)
++    {
++        MultiByteToWideChar( CP_ACP, 0, argv[3], -1, work_dir, ARRAY_SIZE(work_dir) );
++        swprintf( root, ARRAY_SIZE(root), L"%s\\root", work_dir );
++        if (!strcmp( argv[2], "consumer" )) child_consumer();
++        else if (!strcmp( argv[2], "provider" )) child_provider( FALSE );
++        else if (!strcmp( argv[2], "hang" )) child_provider( TRUE );
++        return;
++    }
++
++    GetTempPathW( ARRAY_SIZE(temp), temp );
++    GetTempFileNameW( temp, L"prj", 0, work_dir );
++    DeleteFileW( work_dir );
++    CreateDirectoryW( work_dir, NULL );
++    swprintf( root, ARRAY_SIZE(root), L"%s\\root", work_dir );
++
++    test_names();
++    test_root();
++    test_placeholders();
++    test_enumeration();
++    test_changes();
++    test_update();
++    test_notifications();
++    test_commands();
++    test_processes();
++    test_symlinks();
++
++    delete_tree( work_dir );
++    DeleteCriticalSection( &log_cs );
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 55202d91..8b143a7b 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -721,6 +721,7 @@ SOURCES = \
+ 	processsnapshot.h \
+ 	processthreadsapi.h \
+ 	profinfo.h \
++	projectedfslib.h \
+ 	proofofpossessioncookieinfo.idl \
+ 	propidl.idl \
+ 	propkey.h \
+@@ -1100,6 +1101,7 @@ SOURCES = \
+ 	wine/swdevice.h \
+ 	wine/test.h \
+ 	wine/unixlib.h \
++	wine/virtfs.h \
+ 	wine/virtdisk.h \
+ 	wine/vulkan.h \
+ 	wine/vulkan_driver.h \
+diff --git a/include/projectedfslib.h b/include/projectedfslib.h
+new file mode 100644
+index 00000000..5e436c66
+--- /dev/null
++++ b/include/projectedfslib.h
+@@ -0,0 +1,317 @@
++/*
++ * Projected file system
++ *
++ * Copyright (C) 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __PROJECTEDFSLIB_H
++#define __PROJECTEDFSLIB_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++DECLARE_HANDLE(PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT);
++DECLARE_HANDLE(PRJ_DIR_ENTRY_BUFFER_HANDLE);
++
++typedef enum PRJ_NOTIFY_TYPES
++{
++    PRJ_NOTIFY_NONE                               = 0x00000000,
++    PRJ_NOTIFY_SUPPRESS_NOTIFICATIONS             = 0x00000001,
++    PRJ_NOTIFY_FILE_OPENED                        = 0x00000002,
++    PRJ_NOTIFY_NEW_FILE_CREATED                   = 0x00000004,
++    PRJ_NOTIFY_FILE_OVERWRITTEN                   = 0x00000008,
++    PRJ_NOTIFY_PRE_DELETE                         = 0x00000010,
++    PRJ_NOTIFY_PRE_RENAME                         = 0x00000020,
++    PRJ_NOTIFY_PRE_SET_HARDLINK                   = 0x00000040,
++    PRJ_NOTIFY_FILE_RENAMED                       = 0x00000080,
++    PRJ_NOTIFY_HARDLINK_CREATED                   = 0x00000100,
++    PRJ_NOTIFY_FILE_HANDLE_CLOSED_NO_MODIFICATION = 0x00000200,
++    PRJ_NOTIFY_FILE_HANDLE_CLOSED_FILE_MODIFIED   = 0x00000400,
++    PRJ_NOTIFY_FILE_HANDLE_CLOSED_FILE_DELETED    = 0x00000800,
++    PRJ_NOTIFY_FILE_PRE_CONVERT_TO_FULL           = 0x00001000,
++    PRJ_NOTIFY_USE_EXISTING_MASK                  = 0xffffffff
++} PRJ_NOTIFY_TYPES;
++
++typedef enum PRJ_NOTIFICATION
++{
++    PRJ_NOTIFICATION_FILE_OPENED                        = 0x00000002,
++    PRJ_NOTIFICATION_NEW_FILE_CREATED                   = 0x00000004,
++    PRJ_NOTIFICATION_FILE_OVERWRITTEN                   = 0x00000008,
++    PRJ_NOTIFICATION_PRE_DELETE                         = 0x00000010,
++    PRJ_NOTIFICATION_PRE_RENAME                         = 0x00000020,
++    PRJ_NOTIFICATION_PRE_SET_HARDLINK                   = 0x00000040,
++    PRJ_NOTIFICATION_FILE_RENAMED                       = 0x00000080,
++    PRJ_NOTIFICATION_HARDLINK_CREATED                   = 0x00000100,
++    PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_NO_MODIFICATION = 0x00000200,
++    PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_FILE_MODIFIED   = 0x00000400,
++    PRJ_NOTIFICATION_FILE_HANDLE_CLOSED_FILE_DELETED    = 0x00000800,
++    PRJ_NOTIFICATION_FILE_PRE_CONVERT_TO_FULL           = 0x00001000
++} PRJ_NOTIFICATION;
++
++typedef enum PRJ_EXT_INFO_TYPE
++{
++    PRJ_EXT_INFO_TYPE_SYMLINK = 1
++} PRJ_EXT_INFO_TYPE;
++
++typedef struct PRJ_EXTENDED_INFO
++{
++    PRJ_EXT_INFO_TYPE InfoType;
++    ULONG             NextInfoOffset;
++    union
++    {
++        struct
++        {
++            PCWSTR    TargetName;
++        } Symlink;
++    } DUMMYUNIONNAME;
++} PRJ_EXTENDED_INFO;
++
++typedef struct PRJ_NOTIFICATION_MAPPING
++{
++    PRJ_NOTIFY_TYPES NotificationBitMask;
++    PCWSTR           NotificationRoot;
++} PRJ_NOTIFICATION_MAPPING;
++
++typedef enum PRJ_STARTVIRTUALIZING_FLAGS
++{
++    PRJ_FLAG_NONE                    = 0x00000000,
++    PRJ_FLAG_USE_NEGATIVE_PATH_CACHE = 0x00000001
++} PRJ_STARTVIRTUALIZING_FLAGS;
++
++typedef struct PRJ_STARTVIRTUALIZING_OPTIONS
++{
++    PRJ_STARTVIRTUALIZING_FLAGS Flags;
++    UINT32                      PoolThreadCount;
++    UINT32                      ConcurrentThreadCount;
++    PRJ_NOTIFICATION_MAPPING   *NotificationMappings;
++    UINT32                      NotificationMappingsCount;
++} PRJ_STARTVIRTUALIZING_OPTIONS;
++
++typedef struct PRJ_VIRTUALIZATION_INSTANCE_INFO
++{
++    GUID   InstanceID;
++    UINT32 WriteAlignment;
++} PRJ_VIRTUALIZATION_INSTANCE_INFO;
++
++typedef enum PRJ_PLACEHOLDER_ID
++{
++    PRJ_PLACEHOLDER_ID_LENGTH = 128
++} PRJ_PLACEHOLDER_ID;
++
++typedef struct PRJ_PLACEHOLDER_VERSION_INFO
++{
++    UINT8 ProviderID[PRJ_PLACEHOLDER_ID_LENGTH];
++    UINT8 ContentID[PRJ_PLACEHOLDER_ID_LENGTH];
++} PRJ_PLACEHOLDER_VERSION_INFO;
++
++typedef struct PRJ_FILE_BASIC_INFO
++{
++    BOOLEAN       IsDirectory;
++    INT64         FileSize;
++    LARGE_INTEGER CreationTime;
++    LARGE_INTEGER LastAccessTime;
++    LARGE_INTEGER LastWriteTime;
++    LARGE_INTEGER ChangeTime;
++    UINT32        FileAttributes;
++} PRJ_FILE_BASIC_INFO;
++
++typedef struct PRJ_PLACEHOLDER_INFO
++{
++    PRJ_FILE_BASIC_INFO FileBasicInfo;
++    struct
++    {
++        UINT32 EaBufferSize;
++        UINT32 OffsetToFirstEa;
++    } EaInformation;
++    struct
++    {
++        UINT32 SecurityBufferSize;
++        UINT32 OffsetToSecurityDescriptor;
++    } SecurityInformation;
++    struct
++    {
++        UINT32 StreamsInfoBufferSize;
++        UINT32 OffsetToFirstStreamInfo;
++    } StreamsInformation;
++    PRJ_PLACEHOLDER_VERSION_INFO VersionInfo;
++    UINT8 VariableData[ANYSIZE_ARRAY];
++} PRJ_PLACEHOLDER_INFO;
++
++typedef enum PRJ_UPDATE_TYPES
++{
++    PRJ_UPDATE_NONE                 = 0x00000000,
++    PRJ_UPDATE_ALLOW_DIRTY_METADATA = 0x00000001,
++    PRJ_UPDATE_ALLOW_DIRTY_DATA     = 0x00000002,
++    PRJ_UPDATE_ALLOW_TOMBSTONE      = 0x00000004,
++    PRJ_UPDATE_RESERVED1            = 0x00000008,
++    PRJ_UPDATE_RESERVED2            = 0x00000010,
++    PRJ_UPDATE_ALLOW_READ_ONLY      = 0x00000020,
++    PRJ_UPDATE_MAX_VAL              = (PRJ_UPDATE_ALLOW_READ_ONLY << 1)
++} PRJ_UPDATE_TYPES;
++
++typedef enum PRJ_UPDATE_FAILURE_CAUSES
++{
++    PRJ_UPDATE_FAILURE_CAUSE_NONE           = 0x00000000,
++    PRJ_UPDATE_FAILURE_CAUSE_DIRTY_METADATA = 0x00000001,
++    PRJ_UPDATE_FAILURE_CAUSE_DIRTY_DATA     = 0x00000002,
++    PRJ_UPDATE_FAILURE_CAUSE_TOMBSTONE      = 0x00000004,
++    PRJ_UPDATE_FAILURE_CAUSE_READ_ONLY      = 0x00000008
++} PRJ_UPDATE_FAILURE_CAUSES;
++
++typedef enum PRJ_FILE_STATE
++{
++    PRJ_FILE_STATE_PLACEHOLDER          = 0x00000001,
++    PRJ_FILE_STATE_HYDRATED_PLACEHOLDER = 0x00000002,
++    PRJ_FILE_STATE_DIRTY_PLACEHOLDER    = 0x00000004,
++    PRJ_FILE_STATE_FULL                 = 0x00000008,
++    PRJ_FILE_STATE_TOMBSTONE            = 0x00000010
++} PRJ_FILE_STATE;
++
++typedef enum PRJ_CALLBACK_DATA_FLAGS
++{
++    PRJ_CB_DATA_FLAG_ENUM_RESTART_SCAN        = 0x00000001,
++    PRJ_CB_DATA_FLAG_ENUM_RETURN_SINGLE_ENTRY = 0x00000002
++} PRJ_CALLBACK_DATA_FLAGS;
++
++typedef struct PRJ_CALLBACK_DATA
++{
++    UINT32                               Size;
++    PRJ_CALLBACK_DATA_FLAGS              Flags;
++    PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT NamespaceVirtualizationContext;
++    INT32                                CommandId;
++    GUID                                 FileId;
++    GUID                                 DataStreamId;
++    PCWSTR                               FilePathName;
++    PRJ_PLACEHOLDER_VERSION_INFO        *VersionInfo;
++    UINT32                               TriggeringProcessId;
++    PCWSTR                               TriggeringProcessImageFileName;
++    void                                *InstanceContext;
++} PRJ_CALLBACK_DATA;
++
++typedef union PRJ_NOTIFICATION_PARAMETERS
++{
++    struct
++    {
++        PRJ_NOTIFY_TYPES NotificationMask;
++    } PostCreate;
++    struct
++    {
++        PRJ_NOTIFY_TYPES NotificationMask;
++    } FileRenamed;
++    struct
++    {
++        BOOLEAN IsFileModified;
++    } FileDeletedOnHandleClose;
++} PRJ_NOTIFICATION_PARAMETERS;
++
++typedef enum PRJ_COMPLETE_COMMAND_TYPE
++{
++    PRJ_COMPLETE_COMMAND_TYPE_NOTIFICATION = 1,
++    PRJ_COMPLETE_COMMAND_TYPE_ENUMERATION  = 2
++} PRJ_COMPLETE_COMMAND_TYPE;
++
++typedef struct PRJ_COMPLETE_COMMAND_EXTENDED_PARAMETERS
++{
++    PRJ_COMPLETE_COMMAND_TYPE CommandType;
++    union
++    {
++        struct
++        {
++            PRJ_NOTIFY_TYPES NotificationMask;
++        } Notification;
++        struct
++        {
++            PRJ_DIR_ENTRY_BUFFER_HANDLE DirEntryBufferHandle;
++        } Enumeration;
++    } DUMMYUNIONNAME;
++} PRJ_COMPLETE_COMMAND_EXTENDED_PARAMETERS;
++
++typedef HRESULT (CALLBACK PRJ_START_DIRECTORY_ENUMERATION_CB)( const PRJ_CALLBACK_DATA *callbackData,
++                                                               const GUID *enumerationId );
++typedef HRESULT (CALLBACK PRJ_GET_DIRECTORY_ENUMERATION_CB)( const PRJ_CALLBACK_DATA *callbackData,
++                                                             const GUID *enumerationId, PCWSTR searchExpression,
++                                                             PRJ_DIR_ENTRY_BUFFER_HANDLE dirEntryBufferHandle );
++typedef HRESULT (CALLBACK PRJ_END_DIRECTORY_ENUMERATION_CB)( const PRJ_CALLBACK_DATA *callbackData,
++                                                             const GUID *enumerationId );
++typedef HRESULT (CALLBACK PRJ_GET_PLACEHOLDER_INFO_CB)( const PRJ_CALLBACK_DATA *callbackData );
++typedef HRESULT (CALLBACK PRJ_GET_FILE_DATA_CB)( const PRJ_CALLBACK_DATA *callbackData, UINT64 byteOffset,
++                                                 UINT32 length );
++typedef HRESULT (CALLBACK PRJ_QUERY_FILE_NAME_CB)( const PRJ_CALLBACK_DATA *callbackData );
++typedef HRESULT (CALLBACK PRJ_NOTIFICATION_CB)( const PRJ_CALLBACK_DATA *callbackData, BOOLEAN isDirectory,
++                                                PRJ_NOTIFICATION notification, PCWSTR destinationFileName,
++                                                PRJ_NOTIFICATION_PARAMETERS *operationParameters );
++typedef void (CALLBACK PRJ_CANCEL_COMMAND_CB)( const PRJ_CALLBACK_DATA *callbackData );
++
++typedef struct PRJ_CALLBACKS
++{
++    PRJ_START_DIRECTORY_ENUMERATION_CB *StartDirectoryEnumerationCallback;
++    PRJ_END_DIRECTORY_ENUMERATION_CB   *EndDirectoryEnumerationCallback;
++    PRJ_GET_DIRECTORY_ENUMERATION_CB   *GetDirectoryEnumerationCallback;
++    PRJ_GET_PLACEHOLDER_INFO_CB        *GetPlaceholderInfoCallback;
++    PRJ_GET_FILE_DATA_CB               *GetFileDataCallback;
++    PRJ_QUERY_FILE_NAME_CB             *QueryFileNameCallback;
++    PRJ_NOTIFICATION_CB                *NotificationCallback;
++    PRJ_CANCEL_COMMAND_CB              *CancelCommandCallback;
++} PRJ_CALLBACKS;
++
++HRESULT WINAPI PrjStartVirtualizing( PCWSTR virtualizationRootPath, const PRJ_CALLBACKS *callbacks,
++                                     const void *instanceContext, const PRJ_STARTVIRTUALIZING_OPTIONS *options,
++                                     PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT *namespaceVirtualizationContext );
++void    WINAPI PrjStopVirtualizing( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT namespaceVirtualizationContext );
++HRESULT WINAPI PrjClearNegativePathCache( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT namespaceVirtualizationContext,
++                                          UINT32 *totalEntryNumber );
++HRESULT WINAPI PrjGetVirtualizationInstanceInfo( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT namespaceVirtualizationContext,
++                                                 PRJ_VIRTUALIZATION_INSTANCE_INFO *virtualizationInstanceInfo );
++HRESULT WINAPI PrjMarkDirectoryAsPlaceholder( PCWSTR rootPathName, PCWSTR targetPathName,
++                                              const PRJ_PLACEHOLDER_VERSION_INFO *versionInfo,
++                                              const GUID *virtualizationInstanceID );
++HRESULT WINAPI PrjWritePlaceholderInfo( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT namespaceVirtualizationContext,
++                                        PCWSTR destinationFileName, const PRJ_PLACEHOLDER_INFO *placeholderInfo,
++                                        UINT32 placeholderInfoSize );
++HRESULT WINAPI PrjWritePlaceholderInfo2( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT namespaceVirtualizationContext,
++                                         PCWSTR destinationFileName, const PRJ_PLACEHOLDER_INFO *placeholderInfo,
++                                         UINT32 placeholderInfoSize, const PRJ_EXTENDED_INFO *ExtendedInfo );
++HRESULT WINAPI PrjUpdateFileIfNeeded( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT namespaceVirtualizationContext,
++                                      PCWSTR destinationFileName, const PRJ_PLACEHOLDER_INFO *placeholderInfo,
++                                      UINT32 placeholderInfoSize, PRJ_UPDATE_TYPES updateFlags,
++                                      PRJ_UPDATE_FAILURE_CAUSES *failureReason );
++HRESULT WINAPI PrjDeleteFile( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT namespaceVirtualizationContext,
++                              PCWSTR destinationFileName, PRJ_UPDATE_TYPES updateFlags,
++                              PRJ_UPDATE_FAILURE_CAUSES *failureReason );
++HRESULT WINAPI PrjWriteFileData( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT namespaceVirtualizationContext,
++                                 const GUID *dataStreamId, void *buffer, UINT64 byteOffset, UINT32 length );
++HRESULT WINAPI PrjGetOnDiskFileState( PCWSTR destinationFileName, PRJ_FILE_STATE *fileState );
++void *  WINAPI PrjAllocateAlignedBuffer( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT namespaceVirtualizationContext,
++                                         size_t size );
++void    WINAPI PrjFreeAlignedBuffer( void *buffer );
++HRESULT WINAPI PrjCompleteCommand( PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT namespaceVirtualizationContext,
++                                   INT32 commandId, HRESULT completionResult,
++                                   PRJ_COMPLETE_COMMAND_EXTENDED_PARAMETERS *extendedParameters );
++HRESULT WINAPI PrjFillDirEntryBuffer( PCWSTR fileName, PRJ_FILE_BASIC_INFO *fileBasicInfo,
++                                      PRJ_DIR_ENTRY_BUFFER_HANDLE dirEntryBufferHandle );
++HRESULT WINAPI PrjFillDirEntryBuffer2( PRJ_DIR_ENTRY_BUFFER_HANDLE dirEntryBufferHandle, PCWSTR fileName,
++                                       PRJ_FILE_BASIC_INFO *fileBasicInfo, PRJ_EXTENDED_INFO *extendedInfo );
++BOOLEAN WINAPI PrjFileNameMatch( PCWSTR fileNameToCheck, PCWSTR pattern );
++int     WINAPI PrjFileNameCompare( PCWSTR fileName1, PCWSTR fileName2 );
++BOOLEAN WINAPI PrjDoesNameContainWildCards( PCWSTR fileName );
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif  /* __PROJECTEDFSLIB_H */
+-- 
+2.43.0
+

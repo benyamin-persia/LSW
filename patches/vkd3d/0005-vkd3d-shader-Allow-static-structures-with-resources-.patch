@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 21:34:10 +0000
+Subject: [PATCH] vkd3d-shader: Allow static structures with resources and
+ numbers that have an initializer.
+
+They only have to fail without one, because a resource can't be set to zero.
+ReShade declares every sampler this way for shader model 3.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ libs/vkd3d/libs/vkd3d-shader/hlsl.y | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/libs/vkd3d/libs/vkd3d-shader/hlsl.y b/libs/vkd3d/libs/vkd3d-shader/hlsl.y
+index 1bf69ce8..c1750e25 100644
+--- a/libs/vkd3d/libs/vkd3d-shader/hlsl.y
++++ b/libs/vkd3d/libs/vkd3d-shader/hlsl.y
+@@ -2792,11 +2792,12 @@ static void declare_var(struct hlsl_ctx *ctx, struct parse_variable_def *v)
+         }
+     }
+ 
+-    if ((var->storage_modifiers & HLSL_STORAGE_STATIC) && type_has_numeric_components(var->data_type)
+-            && type_has_object_components(var->data_type))
++    /* These can't be initialized to zero, but they can have an initializer. */
++    if ((var->storage_modifiers & HLSL_STORAGE_STATIC) && !v->initializer.args_count
++            && type_has_numeric_components(var->data_type) && type_has_object_components(var->data_type))
+     {
+         hlsl_error(ctx, &var->loc, VKD3D_SHADER_ERROR_HLSL_INVALID_TYPE,
+-                "Static variables cannot have both numeric and resource components.");
++                "Static variables with both numeric and resource components need an initializer.");
+     }
+ 
+     hlsl_add_var(ctx, var);
+-- 
+2.43.0
+

@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 21:57:01 +0000
+Subject: [PATCH] sc: Add the commands for privileges and service SIDs.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ programs/sc/Makefile.in |  2 +-
+ programs/sc/sc.c        | 60 ++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 58 insertions(+), 4 deletions(-)
+
+diff --git a/programs/sc/Makefile.in b/programs/sc/Makefile.in
+index fdc07428..eaacf019 100644
+--- a/programs/sc/Makefile.in
++++ b/programs/sc/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = sc.exe
+-IMPORTS   = advapi32
++IMPORTS   = advapi32 ntdll
+ 
+ EXTRADLLFLAGS = -mconsole -municode
+ 
+diff --git a/programs/sc/sc.c b/programs/sc/sc.c
+index 39e917d3..cead43bd 100644
+--- a/programs/sc/sc.c
++++ b/programs/sc/sc.c
+@@ -20,9 +20,12 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <wchar.h>
++#include <ntstatus.h>
++#define WIN32_NO_STATUS
+ #include <windows.h>
+ #include <winsvc.h>
+ #include <sddl.h>
++#include <winternl.h>
+ 
+ #include "wine/debug.h"
+ 
+@@ -470,6 +473,7 @@ static DWORD print_config2( const WCHAR *name, SC_HANDLE service, DWORD level )
+     };
+     SERVICE_FAILURE_ACTIONSW *fa;
+     void *info = query_config2( service, level );
++    const WCHAR *str;
+     DWORD i;
+ 
+     if (!info) return failed( L"QueryServiceConfig2" );
+@@ -501,6 +505,11 @@ static DWORD print_config2( const WCHAR *name, SC_HANDLE service, DWORD level )
+                 ((SERVICE_SID_INFO *)info)->dwServiceSidType == SERVICE_SID_TYPE_UNRESTRICTED ? L"UNRESTRICTED" :
+                 L"RESTRICTED" );
+         break;
++    case SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO:
++        str = ((SERVICE_REQUIRED_PRIVILEGES_INFOW *)info)->pmszRequiredPrivileges;
++        output( L"        PRIVILEGES       : %s\r\n", str ? str : L"" );
++        while (str && *str && *(str += wcslen( str ) + 1)) output( L"                         : %s\r\n", str );
++        break;
+     }
+     free( info );
+     return ERROR_SUCCESS;
+@@ -529,6 +538,46 @@ static DWORD set_sid_type( SC_HANDLE service, const WCHAR *type )
+     return succeeded( L"ChangeServiceConfig2" );
+ }
+ 
++/* the names are separated by slashes */
++static DWORD set_privileges( SC_HANDLE service, const WCHAR *names )
++{
++    SERVICE_REQUIRED_PRIVILEGES_INFOW info;
++    WCHAR *p;
++    BOOL ret;
++
++    if (!(info.pmszRequiredPrivileges = calloc( wcslen( names ) + 2, sizeof(WCHAR) ))) return ERROR_OUTOFMEMORY;
++    wcscpy( info.pmszRequiredPrivileges, names );
++    for (p = info.pmszRequiredPrivileges; *p; p++) if (*p == '/') *p = 0;
++    ret = ChangeServiceConfig2W( service, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &info );
++    free( info.pmszRequiredPrivileges );
++    return ret ? succeeded( L"ChangeServiceConfig2" ) : failed( L"ChangeServiceConfig2" );
++}
++
++/* the service doesn't have to exist */
++static DWORD print_sid( const WCHAR *name )
++{
++    BYTE sid[SECURITY_MAX_SID_SIZE];
++    ULONG size = sizeof(sid);
++    SID_NAME_USE use;
++    WCHAR *str, account[MAX_PATH], domain[MAX_PATH];
++    DWORD account_len = ARRAY_SIZE(account), domain_len = ARRAY_SIZE(domain);
++    UNICODE_STRING service;
++    NTSTATUS status;
++    BOOL active;
++
++    RtlInitUnicodeString( &service, name );
++    if ((status = RtlCreateServiceSid( &service, sid, &size )))
++    {
++        SetLastError( RtlNtStatusToDosError( status ));
++        return failed( L"RtlCreateServiceSid" );
++    }
++    if (!ConvertSidToStringSidW( sid, &str )) return failed( L"ConvertSidToStringSid" );
++    active = LookupAccountSidW( NULL, sid, account, &account_len, domain, &domain_len, &use );
++    output( L"\r\nNAME: %s\r\nSERVICE SID: %s\r\nSTATUS: %s\r\n", name, str, active ? L"Active" : L"Inactive" );
++    LocalFree( str );
++    return ERROR_SUCCESS;
++}
++
+ static DWORD print_security( SC_HANDLE service )
+ {
+     SECURITY_INFORMATION info = DACL_SECURITY_INFORMATION;
+@@ -701,11 +750,13 @@ commands[] =
+     { L"failure",      SERVICE_CHANGE_CONFIG | SERVICE_START, 1 },
+     { L"failureflag",  SERVICE_CHANGE_CONFIG, 1 },
+     { L"sidtype",      SERVICE_CHANGE_CONFIG, 1 },
++    { L"privs",        SERVICE_CHANGE_CONFIG, 1 },
+     { L"qc",           SERVICE_QUERY_CONFIG, 0 },
+     { L"qdescription", SERVICE_QUERY_CONFIG, 0 },
+     { L"qfailure",     SERVICE_QUERY_CONFIG, 0 },
+     { L"qfailureflag", SERVICE_QUERY_CONFIG, 0 },
+     { L"qsidtype",     SERVICE_QUERY_CONFIG, 0 },
++    { L"qprivs",       SERVICE_QUERY_CONFIG, 0 },
+     { L"sdshow",       READ_CONTROL, 0 },
+     { L"sdset",        WRITE_DAC, 1 },
+     { L"enumdepend",   SERVICE_ENUMERATE_DEPENDENTS, 0 },
+@@ -722,9 +773,9 @@ static int usage(void)
+             L"          query, queryex  [type= driver|service|all] [state= inactive|all] [group= name]\r\n"
+             L"        Commands:\r\n"
+             L"          query, queryex, start, stop, pause, continue, interrogate, control,\r\n"
+-            L"          create, config, description, failure, failureflag, sidtype, sdset, delete,\r\n"
+-            L"          qc, qdescription, qfailure, qfailureflag, qsidtype, sdshow, enumdepend,\r\n"
+-            L"          getdisplayname, getkeyname\r\n\r\n"
++            L"          create, config, description, failure, failureflag, sidtype, privs, sdset, delete,\r\n"
++            L"          qc, qdescription, qfailure, qfailureflag, qsidtype, qprivs, sdshow, enumdepend,\r\n"
++            L"          getdisplayname, getkeyname, showsid\r\n\r\n"
+             L"        Options of create and config:\r\n"
+             L"          type= <own|share|interact|kernel|filesys|rec|adapt>\r\n"
+             L"          start= <boot|system|auto|demand|disabled|delayed-auto>\r\n"
+@@ -747,11 +798,13 @@ static DWORD run_command( const WCHAR *command, const WCHAR *name, SC_HANDLE ser
+     if (!wcsicmp( command, L"description" )) return set_description( service, argv[0] );
+     if (!wcsicmp( command, L"failure" )) return set_failure( service, argc, argv );
+     if (!wcsicmp( command, L"sidtype" )) return set_sid_type( service, argv[0] );
++    if (!wcsicmp( command, L"privs" )) return set_privileges( service, argv[0] );
+     if (!wcsicmp( command, L"qc" )) return print_config( name, service );
+     if (!wcsicmp( command, L"qdescription" )) return print_config2( name, service, SERVICE_CONFIG_DESCRIPTION );
+     if (!wcsicmp( command, L"qfailure" )) return print_config2( name, service, SERVICE_CONFIG_FAILURE_ACTIONS );
+     if (!wcsicmp( command, L"qfailureflag" )) return print_config2( name, service, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG );
+     if (!wcsicmp( command, L"qsidtype" )) return print_config2( name, service, SERVICE_CONFIG_SERVICE_SID_INFO );
++    if (!wcsicmp( command, L"qprivs" )) return print_config2( name, service, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO );
+     if (!wcsicmp( command, L"sdshow" )) return print_security( service );
+     if (!wcsicmp( command, L"sdset" )) return set_security( service, argv[0] );
+     if (!wcsicmp( command, L"enumdepend" )) return print_dependents( name, service );
+@@ -812,6 +865,7 @@ int __cdecl wmain( int argc, WCHAR *argv[] )
+     command = argv[0];
+     argc--;
+     argv++;
++    if (!wcsicmp( command, L"showsid" )) return argc ? print_sid( argv[0] ) : usage();
+ 
+     if (!wcsicmp( command, L"create" )) access |= SC_MANAGER_CREATE_SERVICE;
+     if (!wcsicmp( command, L"sdshow" )) access |= READ_CONTROL;
+-- 
+2.43.0
+

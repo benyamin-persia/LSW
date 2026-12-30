@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 21:57:01 +0000
+Subject: [PATCH] conhost: Start the program in the console for pipes and a
+ signal handle.
+
+Programs that don't use CreatePseudoConsole() run "conhost.exe --headless
+--width .. --height .. --signal .. -- program" with pipes. The program got the
+pipes instead of the console.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/kernelbase/kernelbase.h |  7 ----
+ include/wine/condrv.h        |  8 ++++
+ programs/conhost/conhost.c   | 79 ++++++++++++++++++++++++++++++++----
+ 3 files changed, 80 insertions(+), 14 deletions(-)
+
+diff --git a/dlls/kernelbase/kernelbase.h b/dlls/kernelbase/kernelbase.h
+index 4a1970f1..64e12a72 100644
+--- a/dlls/kernelbase/kernelbase.h
++++ b/dlls/kernelbase/kernelbase.h
+@@ -24,13 +24,6 @@
+ #include "windef.h"
+ #include "winbase.h"
+ 
+-struct pseudo_console
+-{
+-    HANDLE signal;
+-    HANDLE reference;
+-    HANDLE process;
+-};
+-
+ extern BOOL get_device_volume_name( const WCHAR *device, DWORD len, WCHAR *volume, DWORD size );
+ extern BOOL get_device_volume_path( const WCHAR *device, DWORD len, WCHAR *path, DWORD size );
+ extern WCHAR *file_name_AtoW( LPCSTR name, BOOL alloc );
+diff --git a/include/wine/condrv.h b/include/wine/condrv.h
+index 27ec9ba9..5e68f675 100644
+--- a/include/wine/condrv.h
++++ b/include/wine/condrv.h
+@@ -234,6 +234,14 @@ struct condrv_tty_size
+ #define CONSOLE_HANDLE_SHELL            LongToHandle(-3)
+ #define CONSOLE_HANDLE_SHELL_NO_WINDOW  LongToHandle(-4)
+ 
++/* what a HPCON points to */
++struct pseudo_console
++{
++    HANDLE signal;
++    HANDLE reference;
++    HANDLE process;
++};
++
+ /* messages in the signal pipe of a pseudo console, the same as on Windows */
+ #define CONDRV_SIGNAL_SHOW_WINDOW  1  /* unsigned short show */
+ #define CONDRV_SIGNAL_CLEAR        2  /* unsigned short keep_cursor_row */
+diff --git a/programs/conhost/conhost.c b/programs/conhost/conhost.c
+index dde7d697..1e2d770e 100644
+--- a/programs/conhost/conhost.c
++++ b/programs/conhost/conhost.c
+@@ -4749,6 +4749,54 @@ static int run_command( const WCHAR *command, BOOL headless )
+     return ret;
+ }
+ 
++static HANDLE open_console_device( HANDLE root, const WCHAR *name, ACCESS_MASK access )
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING string;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    HANDLE handle;
++
++    RtlInitUnicodeString( &string, name );
++    InitializeObjectAttributes( &attr, &string, 0, root, NULL );
++    status = NtCreateFile( &handle, access | FILE_WRITE_PROPERTIES | FILE_READ_PROPERTIES | SYNCHRONIZE, &attr, &io,
++                           NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OPEN,
++                           FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0 );
++    if (status) ERR( "failed to open %s: %#lx\n", debugstr_w(name), status );
++    return status ? NULL : handle;
++}
++
++/* start a program in this console, for those that don't use CreatePseudoConsole() but do its work */
++static HANDLE start_client( struct console *console, const WCHAR *command )
++{
++    STARTUPINFOEXW si = {{ sizeof(si) }};
++    struct pseudo_console pty = { 0 };
++    PROCESS_INFORMATION info;
++    WCHAR *cmdline;
++    SIZE_T size;
++    BOOL ret;
++
++    if (!(console->server = open_console_device( NULL, L"\\Device\\ConDrv\\Server", 0 ))) return NULL;
++    if (!(pty.reference = open_console_device( console->server, L"Reference", FILE_READ_DATA | FILE_WRITE_DATA )))
++        return NULL;
++
++    InitializeProcThreadAttributeList( NULL, 1, 0, &size );
++    if (!(cmdline = wcsdup( *command ? command : L"cmd.exe" )) || !(si.lpAttributeList = malloc( size ))) return NULL;
++    InitializeProcThreadAttributeList( si.lpAttributeList, 1, 0, &size );
++    UpdateProcThreadAttribute( si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, &pty, sizeof(HPCON), NULL, NULL );
++    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;  /* not our own, but those of the console */
++    ret = CreateProcessW( NULL, cmdline, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL,
++                          &si.StartupInfo, &info );
++    if (!ret) ERR( "failed to start %s: %lu\n", debugstr_w(cmdline), GetLastError() );
++    DeleteProcThreadAttributeList( si.lpAttributeList );
++    free( si.lpAttributeList );
++    free( cmdline );
++    NtClose( pty.reference );
++    if (!ret) return NULL;
++    CloseHandle( info.hThread );
++    return info.hProcess;
++}
++
+ /* get the part of the command line after some arguments */
+ static const WCHAR *skip_arguments( const WCHAR *cmdline, int count )
+ {
+@@ -4765,7 +4813,9 @@ static const WCHAR *skip_arguments( const WCHAR *cmdline, int count )
+ 
+ int __cdecl wmain(int argc, WCHAR *argv[])
+ {
+-    int headless = 0, inherit_cursor = 0, i, width = 0, height = 0, ret;
++    int headless = 0, inherit_cursor = 0, i, width = -1, height = -1, ret;
++    const WCHAR *command = NULL;
++    HANDLE client = NULL;
+     WCHAR *end;
+ 
+     static struct console console;
+@@ -4799,14 +4849,14 @@ int __cdecl wmain(int argc, WCHAR *argv[])
+         {
+             if (++i == argc) return 1;
+             width = wcstol( argv[i], &end, 0 );
+-            if ((!width && !console.is_unix) || width > 0xffff || *end) return 1;
++            if (width < 0 || width > 0xffff || *end) return 1;
+             continue;
+         }
+         if (!wcscmp( argv[i], L"--height" ))
+         {
+             if (++i == argc) return 1;
+             height = wcstol( argv[i], &end, 0 );
+-            if ((!height && !console.is_unix) || height > 0xffff || *end) return 1;
++            if (height < 0 || height > 0xffff || *end) return 1;
+             continue;
+         }
+         if (!wcscmp( argv[i], L"--signal" ))
+@@ -4854,15 +4904,22 @@ int __cdecl wmain(int argc, WCHAR *argv[])
+         FIXME( "ignoring option %s\n", debugstr_w(argv[i]) );
+     }
+ 
+-    if (!console.server) return run_command( skip_arguments( GetCommandLineW(), i ), headless );
+-    if (i < argc)
++    if (!console.server)
++    {
++        command = skip_arguments( GetCommandLineW(), i );
++        if (!headless || (!console.signal && width == -1 && height == -1)) return run_command( command, headless );
++        /* 0 is for the default size */
++        if (width <= 0) width = 80;
++        if (height <= 0) height = 25;
++    }
++    else if (i < argc)
+     {
+         FIXME( "unknown option %s\n", debugstr_w(argv[i]) );
+         return 1;
+     }
+ 
+-    if (!width)  width = 80;
+-    if (!height) height = 150;
++    if (width <= 0)  width = 80;
++    if (height <= 0) height = 150;
+     console.tty_width  = width;
+     console.tty_height = height;
+ 
+@@ -4903,10 +4960,18 @@ int __cdecl wmain(int argc, WCHAR *argv[])
+         set_console_title( &console, si.lpTitle, wcslen( si.lpTitle ) * sizeof(WCHAR) );
+         LeaveCriticalSection( &console_section );
+     }
++    if (command && !(client = start_client( &console, command ))) return 1;
+     if (console.signal) CloseHandle( CreateThread( NULL, 0, pty_signals, &console, 0, NULL ));
+ 
+     ret = main_loop( &console );
+     teardown( &console );
+ 
++    if (client)
++    {
++        DWORD code;
++        if (!WaitForSingleObject( client, 1000 ) && GetExitCodeProcess( client, &code )) ret = code;
++        CloseHandle( client );
++    }
++
+     return ret;
+ }
+-- 
+2.43.0
+

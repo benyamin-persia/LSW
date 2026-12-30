@@ -1,0 +1,4881 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 21:12:54 +0000
+Subject: [PATCH] ntdll, server: Let programs provide what is in a directory.
+
+This is what projected file systems (projectedfslib.dll) and cloud files
+(cldapi.dll) need. A program that misses a file, or data of a file, leaves a
+command in the server and waits; the provider gets it from there and fills
+the file. The server itself never waits, and as soon as a provider is gone
+everybody gets an error.
+
+Which files are complete is in extended attributes. Where these don't exist,
+or have no more space, it is in files in the prefix directory.
+
+While there are no such directories this costs nothing: a number in the shared
+user data says so.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/Makefile.in         |    1 +
+ dlls/ntdll/unix/file.c         |  203 +++-
+ dlls/ntdll/unix/socket.c       |    2 +
+ dlls/ntdll/unix/sync.c         |    1 +
+ dlls/ntdll/unix/unix_private.h |   27 +
+ dlls/ntdll/unix/virtfile.c     | 1971 ++++++++++++++++++++++++++++++++
+ include/wine/virtfs.h          |  427 +++++++
+ server/Makefile.in             |    1 +
+ server/async.c                 |    4 +-
+ server/change.c                |   34 +-
+ server/fd.c                    |   71 +-
+ server/file.h                  |   20 +
+ server/mapping.c               |    6 +-
+ server/protocol.def            |   12 +
+ server/virtfs.c                | 1453 +++++++++++++++++++++++
+ 15 files changed, 4208 insertions(+), 25 deletions(-)
+ create mode 100644 dlls/ntdll/unix/virtfile.c
+ create mode 100644 include/wine/virtfs.h
+ create mode 100644 server/virtfs.c
+
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+index 3821ba9c..adad8f6d 100644
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -76,6 +76,7 @@ SOURCES = \
+ 	unix/system.c \
+ 	unix/tape.c \
+ 	unix/thread.c \
++	unix/virtfile.c \
+ 	unix/virtual.c \
+ 	unwind.c \
+ 	version.c \
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 49723968..a19c40a5 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -124,6 +124,7 @@
+ #include "wine/list.h"
+ #include "wine/debug.h"
+ #include "wine/file_filter.h"
++#include "wine/virtfs.h"
+ #include "unix_private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(file);
+@@ -226,6 +227,7 @@ struct dir_data_names
+         const char *unix_name;       /* Unix file name in host encoding */
+         const struct directory_file_entry *pipe;  /* information about a named pipe */
+     };
++    const struct virtfs_entry *entry;  /* information about a file that isn't on disk */
+ };
+ 
+ struct dir_data
+@@ -237,6 +239,7 @@ struct dir_data
+     struct dir_data_names  *names;   /* directory file names */
+     struct dir_data_buffer *buffer;  /* head of data buffers list */
+     BOOL                    pipes;   /* the directory of the named pipes */
++    char                   *virtual; /* files that aren't on disk */
+     UNICODE_STRING          mask;    /* the mask used when creating the cache entry */
+ };
+ 
+@@ -571,6 +574,7 @@ static BOOL add_dir_data_names( struct dir_data *data, const WCHAR *long_name,
+ 
+     if (!(names[data->count].long_name = add_dir_data_nameW( data, long_name ))) return FALSE;
+     if (!(names[data->count].unix_name = add_dir_data_nameA( data, unix_name ))) return FALSE;
++    names[data->count].entry = NULL;
+     data->count++;
+     return TRUE;
+ }
+@@ -588,6 +592,7 @@ static void free_dir_data( struct dir_data *data )
+         free( buffer );
+     }
+     free( data->names );
++    free( data->virtual );
+     free( data->mask.Buffer );
+     free( data );
+ }
+@@ -1759,7 +1764,7 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
+ }
+ 
+ 
+-static int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set )
++int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set )
+ {
+     /* we only store the HIDDEN and SYSTEM attributes */
+     attr &= XATTR_ATTRIBS_MASK;
+@@ -1775,6 +1780,12 @@ static int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set )
+     else return xattr_fremove( fd, SAMBA_XATTR_DOS_ATTRIB );
+ }
+ 
++/* what new files get */
++mode_t get_start_umask(void)
++{
++    return start_umask;
++}
++
+ static unsigned int server_get_unix_name( HANDLE handle, BOOL link, char **unix_name );
+ 
+ /* return TRUE if this is a file owned by Wine which applications should not try to mess with. */
+@@ -2838,6 +2849,23 @@ static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, I
+         attributes = FILE_ATTRIBUTE_NORMAL;
+         reparse_tag = 0;
+     }
++    else if (names->entry)
++    {
++        memset( &st, 0, sizeof(st) );
++        if (names->entry->attributes & FILE_ATTRIBUTE_DIRECTORY) st.st_mode = S_IFDIR | 0777;
++        else
++        {
++            st.st_mode = S_IFREG | ((names->entry->attributes & FILE_ATTRIBUTE_READONLY) ? 0444 : 0666);
++            st.st_size = names->entry->size;
++        }
++        attributes = get_file_attributes( &st ) | (names->entry->attributes & XATTR_ATTRIBS_MASK);
++        reparse_tag = 0;
++        if (names->entry->target_len)
++        {
++            attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
++            reparse_tag = IO_REPARSE_TAG_SYMLINK;
++        }
++    }
+     else if (get_file_info( names->unix_name, &st, &attributes, &reparse_tag ) == -1)
+     {
+         TRACE( "file no longer exists %s\n", debugstr_a(names->unix_name) );
+@@ -2874,6 +2902,13 @@ static NTSTATUS get_dir_data_entry( struct dir_data *dir_data, void *info_ptr, I
+             info->dir.EndOfFile.QuadPart = names->pipe->instances;
+             info->dir.AllocationSize.QuadPart = (int)names->pipe->max_instances;
+         }
++        else if (names->entry)
++        {
++            info->dir.CreationTime.QuadPart   = names->entry->creation;
++            info->dir.LastAccessTime.QuadPart = names->entry->access;
++            info->dir.LastWriteTime.QuadPart  = names->entry->write;
++            info->dir.ChangeTime.QuadPart     = names->entry->change;
++        }
+     }
+ 
+     switch (class)
+@@ -3199,12 +3234,63 @@ static NTSTATUS read_named_pipe_data( struct dir_data *data, HANDLE handle, cons
+ }
+ 
+ 
++/***********************************************************************
++ *           add_virtual_entries
++ *
++ * Add the files that only a provider has, and hide those that are there because others have been deleted.
++ */
++static NTSTATUS add_virtual_entries( struct dir_data *data, char *entries, unsigned int size,
++                                     const UNICODE_STRING *mask )
++{
++    char unix_name[MAX_DIR_ENTRY_LEN * 3 + 1];
++    const struct virtfs_entry *entry;
++    unsigned int i, j, first, count = data->count, pos = 0;
++    WCHAR name[MAX_DIR_ENTRY_LEN + 1];
++    int len;
++
++    data->virtual = entries;
++    for (first = 0; first < count; first++)
++        if (strcmp( data->names[first].unix_name, "." ) && strcmp( data->names[first].unix_name, ".." )) break;
++    if (first < count) qsort( data->names + first, count - first, sizeof(*data->names), name_compare );
++
++    while ((entry = virtfs_next_entry( entries, size, &pos, unix_name, sizeof(unix_name) )))
++    {
++        unsigned int min = first, max = count;
++
++        if ((len = entry->name_len / sizeof(WCHAR)) > MAX_DIR_ENTRY_LEN) continue;
++        memcpy( name, entry + 1, len * sizeof(WCHAR) );
++        name[len] = 0;
++        while (min < max)
++        {
++            int res = wcsicmp( name, data->names[(min + max) / 2].long_name );
++            if (!res) break;
++            if (res < 0) max = (min + max) / 2;
++            else min = (min + max) / 2 + 1;
++        }
++        if (min < max) continue;  /* what is on disk hides it */
++        i = data->count;
++        if (!append_entry( data, unix_name, NULL, mask )) return STATUS_NO_MEMORY;
++        if (data->count > i) data->names[i].entry = entry;
++    }
++
++    for (i = j = first; i < data->count; i++)
++    {
++        if (!data->names[i].entry && virtfs_is_hidden_name( AT_FDCWD, data->names[i].unix_name )) continue;
++        if (i != j) data->names[j] = data->names[i];
++        j++;
++    }
++    data->count = j;
++    return STATUS_SUCCESS;
++}
++
++
+ /***********************************************************************
+  *           init_cached_dir_data
+  *
+  * Initialize the cached directory contents.
+  */
+-static NTSTATUS init_cached_dir_data( HANDLE handle, struct dir_data **data_ret, int fd, const UNICODE_STRING *mask )
++static NTSTATUS init_cached_dir_data( HANDLE handle, struct dir_data **data_ret, int fd, const UNICODE_STRING *mask,
++                                      char **entries, unsigned int entries_size )
+ {
+     struct dir_data *data;
+     struct stat st;
+@@ -3215,6 +3301,11 @@ static NTSTATUS init_cached_dir_data( HANDLE handle, struct dir_data **data_ret,
+ 
+     if (fd == -1) status = read_named_pipe_data( data, handle, mask );
+     else status = read_directory_data( data, fd, mask );
++    if (!status && entries)
++    {
++        status = add_virtual_entries( data, *entries, entries_size, mask );
++        *entries = NULL;
++    }
+     if (status)
+     {
+         free_dir_data( data );
+@@ -3275,9 +3366,11 @@ static BOOLEAN ustring_equal( const UNICODE_STRING *a, const UNICODE_STRING *b )
+  *
+  * Retrieve the cached directory data, or initialize it if necessary.
+  * The directory of the named pipes has no file descriptor.
++ * If there can be files that aren't on disk, entries has to have them already.
+  */
+ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_ret, int fd,
+-                                         const UNICODE_STRING *mask, BOOLEAN restart_scan )
++                                         const UNICODE_STRING *mask, BOOLEAN restart_scan, BOOL need_entries,
++                                         char **entries, unsigned int entries_size )
+ {
+     unsigned int i;
+     int entry = -1, free_entries[16];
+@@ -3319,6 +3412,10 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
+         dir_data_cache_size = size;
+     }
+ 
++    if (need_entries && !entries &&
++        (!dir_data_cache[entry] || (restart_scan && mask && !ustring_equal( &dir_data_cache[entry]->mask, mask ))))
++        return STATUS_MORE_PROCESSING_REQUIRED;
++
+     fresh_handle = !dir_data_cache[entry];
+ 
+     /* programs that wait for a pipe look again with the same handle */
+@@ -3333,7 +3430,7 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
+ 
+     if (!dir_data_cache[entry])
+     {
+-        status = init_cached_dir_data( handle, &dir_data_cache[entry], fd, mask );
++        status = init_cached_dir_data( handle, &dir_data_cache[entry], fd, mask, entries, entries_size );
+         if (status == STATUS_NO_SUCH_FILE && !fresh_handle) status = STATUS_NO_MORE_FILES;
+     }
+ 
+@@ -3378,7 +3475,7 @@ static unsigned int query_named_pipe_directory( HANDLE handle, IO_STATUS_BLOCK *
+     if (mask && !mask->Length) mask = NULL;
+ 
+     mutex_lock( &dir_mutex );
+-    if (!(status = get_cached_dir_data( handle, &data, -1, mask, restart_scan )))
++    if (!(status = get_cached_dir_data( handle, &data, -1, mask, restart_scan, FALSE, NULL, 0 )))
+         status = get_dir_data_entries( data, buffer, io, length, info_class, single_entry );
+     mutex_unlock( &dir_mutex );
+ 
+@@ -3400,7 +3497,9 @@ NTSTATUS query_directory_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc_
+     int cwd, fd, needs_close;
+     enum server_fd_type type;
+     struct dir_data *data;
+-    unsigned int status;
++    unsigned int status, options, entries_size = 0;
++    char *entries = NULL;
++    BOOL need_entries;
+ 
+     TRACE("(%p %p %p %p %p %p 0x%08x 0x%08x 0x%08x %s 0x%08x\n",
+           handle, event, apc_routine, apc_context, io, buffer,
+@@ -3440,7 +3539,7 @@ NTSTATUS query_directory_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc_
+     }
+     if (!buffer) return STATUS_ACCESS_VIOLATION;
+ 
+-    if ((status = server_get_unix_fd( handle, FILE_LIST_DIRECTORY, &fd, &needs_close, &type, NULL )))
++    if ((status = server_get_unix_fd( handle, FILE_LIST_DIRECTORY, &fd, &needs_close, &type, &options )))
+     {
+         if (status == STATUS_BAD_DEVICE_TYPE)
+         {
+@@ -3460,22 +3559,40 @@ NTSTATUS query_directory_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc_
+ 
+     io->Information = 0;
+     if (mask && mask->Length == 0) mask = NULL;
++    need_entries = (options & FD_OPTION_VIRTUAL) && virtfs_has_entries( fd );
+ 
++again:
+     mutex_lock( &dir_mutex );
+ 
+     cwd = open( ".", O_RDONLY );
+     if (fchdir( fd ) != -1)
+     {
+-        if (!(status = get_cached_dir_data( handle, &data, fd, mask, restart_scan )))
++        if (!(status = get_cached_dir_data( handle, &data, fd, mask, restart_scan, need_entries,
++                                            entries ? &entries : NULL, entries_size )))
+             status = get_dir_data_entries( data, buffer, io, length, info_class, single_entry );
+         if (cwd == -1 || fchdir( cwd ) == -1) chdir( "/" );
+     }
+     else status = errno_to_status( errno );
+ 
++    if (status == STATUS_MORE_PROCESSING_REQUIRED)
++    {
++        /* others mustn't wait while the provider thinks about it */
++        mutex_unlock( &dir_mutex );
++        if (cwd != -1) close( cwd );
++        if (!(status = virtfs_get_entries( fd, mask, &entries, &entries_size )))
++        {
++            if (entries || (entries = malloc( 1 ))) goto again;
++            status = STATUS_NO_MEMORY;
++        }
++        if (needs_close) close( fd );
++        return io->Status = status;
++    }
++
+     if (status != STATUS_NO_SUCH_FILE) io->Status = status;
+ 
+     mutex_unlock( &dir_mutex );
+ 
++    free( entries );
+     if (needs_close) close( fd );
+     if (cwd != -1) close( cwd );
+     TRACE( "=> %x (%ld)\n", status, io->Information );
+@@ -3708,8 +3825,7 @@ static BOOL find_known_file_in_dir( int root_fd, const char *path, const WCHAR *
+  * The file found is appended to unix_name at pos.
+  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
+  */
+-static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
+-                                  BOOLEAN check_case )
++NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length, BOOLEAN check_case )
+ {
+     WCHAR buffer[MAX_DIR_ENTRY_LEN];
+     BOOLEAN is_name_8_dot_3;
+@@ -4449,7 +4565,8 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+         char *p;
+         unix_name[pos + 1 + ret] = 0;
+         for (p = unix_name + pos ; *p; p++) if (*p == '\\') *p = '/';
+-        if (!fstatat( root_fd, unix_name, &st, 0 ))
++        if (!fstatat( root_fd, unix_name, &st, 0 ) &&
++            !((st.st_mode & S_ISVTX) && virtfs_is_active() && virtfs_is_hidden_name( root_fd, unix_name )))
+         {
+             if (disposition == FILE_CREATE) return STATUS_OBJECT_NAME_COLLISION;
+             return STATUS_SUCCESS;
+@@ -4458,7 +4575,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+ 
+     if (!name_len)  /* empty name -> drive root doesn't exist */
+         return STATUS_OBJECT_PATH_NOT_FOUND;
+-    if (is_unix && (disposition == FILE_OPEN || disposition == FILE_OVERWRITE))
++    if (is_unix && (disposition == FILE_OPEN || disposition == FILE_OVERWRITE) && !virtfs_is_active())
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+     /* now do it component by component */
+@@ -4467,6 +4584,8 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+     {
+         const WCHAR *end, *next;
+         WCHAR *reparse_name;
++        BOOL deleted = FALSE;
++        NTSTATUS find_status = STATUS_SUCCESS;
+ 
+         end = name;
+         while (end < name + name_len && *end != '\\') end++;
+@@ -4484,7 +4603,12 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+             unix_name = *buffer = new_name;
+         }
+ 
++    again:
+         status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix );
++        if (!status && virtfs_is_active())
++            status = virtfs_check_name( root_fd, unix_name, pos, name, end - name,
++                                        !name_len && disposition != FILE_OPEN && disposition != FILE_OVERWRITE,
++                                        &deleted );
+ 
+         /* try to resolve it as a reparse point */
+         if (status == STATUS_OBJECT_NAME_NOT_FOUND && (reparse_name = malloc( (end - name + 1) * sizeof(WCHAR) )))
+@@ -4513,6 +4637,19 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+             free( reparse_name );
+         }
+ 
++        /* it may be known somewhere else */
++        if (status == STATUS_OBJECT_NAME_NOT_FOUND && !deleted && virtfs_is_active())
++        {
++            find_status = virtfs_find_name( root_fd, unix_name, name, end - name );
++            if (find_status != STATUS_OBJECT_NAME_NOT_FOUND)
++            {
++                /* if this has failed somebody else can still have got it at the same time */
++                deleted = TRUE;  /* only once */
++                goto again;
++            }
++        }
++        else if (status == STATUS_OBJECT_NAME_NOT_FOUND && find_status) status = find_status;
++
+         /* if this is the last element, not finding it is not necessarily fatal */
+         if (!name_len)
+         {
+@@ -6201,8 +6338,15 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+     if (status == STATUS_SUCCESS)
+     {
+         name_hidden = is_hidden_file( unix_name );
+-        status = open_unix_file( handle, unix_name, access, &new_attr, attributes,
+-                                 sharing, disposition, options, ea_buffer, ea_length );
++        if (!created && virtfs_is_active()) status = virtfs_pre_open( unix_name, disposition );
++        if (!status) status = open_unix_file( handle, unix_name, access, &new_attr, attributes,
++                                              sharing, disposition, options, ea_buffer, ea_length );
++        if (!status && virtfs_is_active() &&
++            (status = virtfs_post_open( *handle, access, disposition, options, created )))
++        {
++            NtClose( *handle );
++            *handle = 0;
++        }
+     }
+     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
+ 
+@@ -7147,8 +7291,10 @@ static BOOL use_requested_case( HANDLE handle, const UNICODE_STRING *nt_name, ch
+ 
+ static unsigned int set_fd_name( HANDLE handle, const OBJECT_ATTRIBUTES *attr, const char *unix_name, unsigned int flags )
+ {
++    struct virtfs_rename *virt = NULL;
+     unsigned int status;
+ 
++    if (virtfs_is_active() && (status = virtfs_pre_rename( handle, unix_name, FALSE, &virt ))) return status;
+     SERVER_START_REQ( set_fd_name_info )
+     {
+         req->handle   = wine_server_obj_handle( handle );
+@@ -7161,6 +7307,7 @@ static unsigned int set_fd_name( HANDLE handle, const OBJECT_ATTRIBUTES *attr, c
+         status = wine_server_call( req );
+     }
+     SERVER_END_REQ;
++    if (virt) virtfs_post_rename( virt, status );
+     return status;
+ }
+ 
+@@ -7203,6 +7350,8 @@ NTSTATUS set_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+                 status = fd_set_file_info( fd, handle, info->FileAttributes,
+                                            unix_name && is_hidden_file( unix_name ) );
+ 
++            if (status == STATUS_SUCCESS && virtfs_is_active()) virtfs_changed_info( fd );
++
+             if (needs_close) close( fd );
+             free( unix_name );
+         }
+@@ -7234,6 +7383,8 @@ NTSTATUS set_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+         {
+             const FILE_END_OF_FILE_INFORMATION *info = ptr;
+ 
++            if (virtfs_is_active() && (status = virtfs_prepare_handle( handle, TRUE ))) break;
++
+             SERVER_START_REQ( set_fd_eof_info )
+             {
+                 req->handle   = wine_server_obj_handle( handle );
+@@ -7381,6 +7532,8 @@ NTSTATUS set_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+         {
+             FILE_DISPOSITION_INFORMATION *info = ptr;
+ 
++            if (info->DoDeleteFile && virtfs_is_active() && (status = virtfs_pre_delete( handle ))) break;
++
+             SERVER_START_REQ( set_fd_disp_info )
+             {
+                 req->handle   = wine_server_obj_handle( handle );
+@@ -7397,6 +7550,9 @@ NTSTATUS set_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+         {
+             FILE_DISPOSITION_INFORMATION_EX *info = ptr;
+ 
++            if ((info->Flags & FILE_DISPOSITION_DELETE) && virtfs_is_active() &&
++                (status = virtfs_pre_delete( handle ))) break;
++
+             /* the server always does what FILE_DISPOSITION_FORCE_IMAGE_SECTION_CHECK asks for */
+             SERVER_START_REQ( set_fd_disp_info )
+             {
+@@ -7474,7 +7630,11 @@ NTSTATUS set_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+             status = get_nt_and_unix_names( &attr, &nt_name, &unix_name, FILE_OPEN_IF, TRUE );
+             if (status == STATUS_SUCCESS || status == STATUS_NO_SUCH_FILE)
+             {
+-                SERVER_START_REQ( set_fd_name_info )
++                struct virtfs_rename *virt = NULL;
++
++                status = STATUS_SUCCESS;
++                if (virtfs_is_active()) status = virtfs_pre_rename( handle, unix_name, TRUE, &virt );
++                if (!status) SERVER_START_REQ( set_fd_name_info )
+                 {
+                     req->handle   = wine_server_obj_handle( handle );
+                     req->rootdir  = wine_server_obj_handle( attr.RootDirectory );
+@@ -7486,7 +7646,7 @@ NTSTATUS set_information_file( HANDLE handle, IO_STATUS_BLOCK *io,
+                     status  = wine_server_call( req );
+                 }
+                 SERVER_END_REQ;
+-
++                if (virt) virtfs_post_rename( virt, status );
+             }
+             else if (status == STATUS_BAD_DEVICE_TYPE) status = STATUS_NOT_SAME_DEVICE;
+             free( unix_name );
+@@ -8980,6 +9140,8 @@ NTSTATUS read_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_
+ 
+     if (type == FD_TYPE_FILE)
+     {
++        if ((options & FD_OPTION_VIRTUAL) && length && (status = virtfs_prepare_data( unix_handle, FALSE ))) goto done;
++
+         if (async_read && (!offset || offset->QuadPart < 0))
+         {
+             status = STATUS_INVALID_PARAMETER;
+@@ -9204,6 +9366,8 @@ NTSTATUS read_file_scatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+         goto error;
+     }
+ 
++    if ((options & FD_OPTION_VIRTUAL) && (status = virtfs_prepare_data( unix_handle, FALSE ))) goto error;
++
+     while (length)
+     {
+         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
+@@ -9294,6 +9458,8 @@ NTSTATUS write_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+ 
+     if (type == FD_TYPE_FILE)
+     {
++        if ((options & FD_OPTION_VIRTUAL) && length && (status = virtfs_prepare_data( unix_handle, TRUE ))) goto done;
++
+         if (async_write &&
+             (!offset || (offset->QuadPart < 0 && offset->QuadPart != FILE_WRITE_TO_END_OF_FILE)))
+         {
+@@ -9510,6 +9676,8 @@ NTSTATUS write_file_gather( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+         goto done;
+     }
+ 
++    if ((options & FD_OPTION_VIRTUAL) && (status = virtfs_prepare_data( unix_handle, TRUE ))) goto done;
++
+     while (length)
+     {
+         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
+@@ -9811,6 +9979,9 @@ NTSTATUS fs_control_file( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void
+ 
+     if (!io) return STATUS_INVALID_PARAMETER;
+ 
++    if (code >> 16 == VIRTFS_DEVICE_TYPE)
++        return virtfs_fsctl( handle, io, code, in_buffer, in_size, out_buffer, out_size );
++
+     status = server_get_unix_fd( handle, 0, &fd, &needs_close, &type, &options );
+     if (status && status != STATUS_BAD_DEVICE_TYPE)
+         return status;
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index 8a43d313..39bb5761 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -2067,6 +2067,8 @@ static NTSTATUS sock_transmit( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc,
+             FIXME( "unsupported file type %#x\n", file_type );
+             return STATUS_NOT_IMPLEMENTED;
+         }
++        if (virtfs_is_active() && (status = virtfs_prepare_handle( ULongToHandle( params->file ), FALSE )))
++            return status;
+     }
+ 
+     buffer_size = params->buffer_size ? params->buffer_size : 65536;
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index bc8497ea..ca61cc89 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -4006,6 +4006,7 @@ NTSTATUS WINAPI NtCreateSection( HANDLE *handle, ACCESS_MASK access, const OBJEC
+     }
+ 
+     if ((ret = filter_create_section( file, protect ))) return ret;
++    if (file && virtfs_is_active() && (ret = virtfs_prepare_handle( file, !!(file_access & FILE_WRITE_DATA) ))) return ret;
+     if ((ret = alloc_object_attributes( attr, &objattr, &len ))) return ret;
+ 
+     for (;;)
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index a0a20020..141b8ff8 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -536,6 +536,33 @@ extern NTSTATUS notify_change_directory_file( HANDLE handle, HANDLE event, PIO_A
+                                               IO_STATUS_BLOCK *iosb, void *buffer, ULONG buffer_size,
+                                               ULONG filter, BOOLEAN subtree );
+ 
++/* files that come from a program, see virtfile.c */
++struct virtfs_entry;
++struct virtfs_rename;
++extern BOOL virtfs_is_active(void);
++extern NTSTATUS virtfs_check_name( int root_fd, char *unix_name, int pos, const WCHAR *name, int len, BOOL create,
++                                   BOOL *deleted );
++extern NTSTATUS virtfs_find_name( int root_fd, const char *dir, const WCHAR *name, int len );
++extern BOOL virtfs_is_hidden_name( int dir_fd, const char *name );
++extern BOOL virtfs_has_entries( int fd );
++extern NTSTATUS virtfs_get_entries( int fd, const UNICODE_STRING *mask, char **data, unsigned int *size );
++extern const struct virtfs_entry *virtfs_next_entry( const char *data, unsigned int size, unsigned int *pos,
++                                                     char *unix_name, unsigned int unix_size );
++extern NTSTATUS virtfs_pre_open( const char *unix_name, ULONG disposition );
++extern NTSTATUS virtfs_post_open( HANDLE handle, ACCESS_MASK access, ULONG disposition, ULONG options, BOOL created );
++extern NTSTATUS virtfs_prepare_data( int fd, BOOL write );
++extern NTSTATUS virtfs_prepare_handle( HANDLE handle, BOOL write );
++extern void virtfs_changed_info( int fd );
++extern NTSTATUS virtfs_pre_delete( HANDLE handle );
++extern NTSTATUS virtfs_pre_rename( HANDLE handle, const char *unix_name, BOOL link, struct virtfs_rename **ret );
++extern void virtfs_post_rename( struct virtfs_rename *op, NTSTATUS status );
++extern NTSTATUS virtfs_fsctl( HANDLE handle, IO_STATUS_BLOCK *io, ULONG code, void *in_buffer, ULONG in_size,
++                              void *out_buffer, ULONG out_size );
++extern NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
++                                  BOOLEAN check_case );
++extern int fd_set_dos_attrib( int fd, UINT attr, BOOL force_set );
++extern mode_t get_start_umask(void);
++
+ struct file_filter_op;
+ extern NTSTATUS open_target_directory( HANDLE *handle, HANDLE root, UNICODE_STRING *name, UNICODE_STRING *new_name );
+ extern void init_file_filters( const UNICODE_STRING *image );
+diff --git a/dlls/ntdll/unix/virtfile.c b/dlls/ntdll/unix/virtfile.c
+new file mode 100644
+index 00000000..7e4f2cef
+--- /dev/null
++++ b/dlls/ntdll/unix/virtfile.c
+@@ -0,0 +1,1971 @@
++/*
++ * Files and directories whose contents come from a program
++ *
++ * Copyright (C) 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++/*
++ * There are two halves here. One is for the programs that use such files: they ask the provider for a file
++ * that isn't there, for the data of a file, or for the names in a directory, and wait for it. The other one
++ * is what the providers do with the files on disk; projectedfslib.dll and cldapi.dll get there with
++ * NtFsControlFile() on the handle of their directory.
++ *
++ * What is on disk has its state in extended attributes, see wine/virtfs.h. Whoever changes the state or the
++ * data has a lock on the file, and looks at the state again as soon as it has the lock. Data for a file that
++ * has changed in the meantime gets dropped.
++ *
++ * A provider only gives names relative to its directory. They are looked up one by one without following
++ * links, so nothing outside can be reached.
++ */
++
++#include "config.h"
++
++#include <assert.h>
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdarg.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <unistd.h>
++#ifdef HAVE_SYS_SYSCALL_H
++#include <sys/syscall.h>
++#endif
++#ifdef HAVE_SYS_XATTR_H
++#include <sys/xattr.h>
++#endif
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "ddk/ntifs.h"
++#include "wine/server.h"
++#include "wine/debug.h"
++#define VIRTFS_NEED_ATTRIBUTES
++#include "wine/virtfs.h"
++#include "unix_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(virtfs);
++
++#define SECS_1601_TO_1970   ((369 * 365 + 89) * (ULONGLONG)86400)
++#define MAX_DIR_ENTRY_LEN   255
++#define XATTR_REPARSE       "user.WINEREPARSE"
++
++/* providers of projected files aren't asked for more than this in one go */
++#define MAX_FETCH_SIZE      0x40000000
++
++#define PROJECTED_TIMEOUT   300000  /* in milliseconds */
++#define CLOUD_TIMEOUT       60000
++
++/* where a file is */
++struct location
++{
++    struct virtfs_root root;
++    char              *path;   /* real Unix path */
++    const char        *name;   /* the part below the root, or an empty string */
++};
++
++/* a file whose state nobody else can change */
++struct locked_file
++{
++    int                  fd;
++    struct stat          st;
++    struct virtfs_state  state;      /* all 0 if it has none */
++    BOOL                 readonly;   /* somebody has to make it read-only again */
++};
++
++static pthread_mutex_t roots_mutex = PTHREAD_MUTEX_INITIALIZER;
++static char *root_list;
++static unsigned int root_list_size, root_list_allocated, root_generation;
++
++
++/* extended attributes */
++
++static int get_prefix_fd(void)
++{
++    static int prefix_fd = -1;
++    int fd = __atomic_load_n( &prefix_fd, __ATOMIC_ACQUIRE );
++
++    if (fd == -1 && (fd = open( config_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) != -1)
++    {
++        int old = InterlockedCompareExchange( (LONG *)&prefix_fd, fd, -1 );
++        if (old != -1)
++        {
++            close( fd );
++            fd = old;
++        }
++    }
++    return fd;
++}
++
++static int get_xattr( int fd, const char *name, void *data, size_t size )
++{
++    return virtfs_getxattr( get_prefix_fd, fd, name, data, size );
++}
++
++static int set_xattr( int fd, const char *name, const void *data, size_t size )
++{
++    return virtfs_setxattr( get_prefix_fd, fd, name, data, size );
++}
++
++static void remove_xattr( int fd, const char *name )
++{
++    virtfs_removexattr( get_prefix_fd, fd, name );
++}
++
++
++/***********************************************************************
++ *           virtfs_is_active
++ */
++BOOL virtfs_is_active(void)
++{
++    return !!__atomic_load_n( (const unsigned int *)((const char *)user_shared_data + VIRTFS_SHARED_OFFSET),
++                              __ATOMIC_RELAXED );
++}
++
++
++/* requests to the server */
++
++static unsigned int server_control( enum virtfs_code code, HANDLE handle, const void *in, unsigned int in_size,
++                                    const void *data, unsigned int data_size, void *out, unsigned int out_size,
++                                    HANDLE *ret_handle, unsigned int *ret_size )
++{
++    unsigned int status;
++
++    SERVER_START_REQ( virtfs_control )
++    {
++        req->code   = code;
++        req->handle = wine_server_obj_handle( handle );
++        if (in_size) wine_server_add_data( req, in, in_size );
++        if (data_size) wine_server_add_data( req, data, data_size );
++        if (out_size) wine_server_set_reply( req, out, out_size );
++        status = wine_server_call( req );
++        if (ret_handle) *ret_handle = wine_server_ptr_handle( reply->handle );
++        if (ret_size) *ret_size = reply->total;
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++/* get the list of roots, if it has changed */
++static BOOL update_roots(void)
++{
++    unsigned int status, size, generation;
++
++    generation = __atomic_load_n( (const unsigned int *)((const char *)user_shared_data + VIRTFS_SHARED_OFFSET),
++                                  __ATOMIC_SEQ_CST );
++    if (generation == root_generation) return TRUE;
++    for (;;)
++    {
++        status = server_control( VIRTFS_GET_ROOTS, 0, NULL, 0, NULL, 0,
++                                 root_list, root_list_allocated, NULL, &size );
++        if (status != STATUS_BUFFER_OVERFLOW) break;
++        free( root_list );
++        root_list_size = root_list_allocated = 0;
++        root_generation = 0;
++        size += 1024;
++        if (!(root_list = malloc( size ))) return FALSE;
++        root_list_allocated = size;
++    }
++    if (status) return FALSE;
++    root_list_size  = size;
++    root_generation = generation;
++    return TRUE;
++}
++
++/* find the root that a file is below of; takes ownership of the path if there is one */
++static BOOL find_root( char *path, struct location *loc )
++{
++    const struct virtfs_root *root, *best = NULL;
++    unsigned int pos, len = strlen( path );
++    BOOL ret = FALSE;
++
++    mutex_lock( &roots_mutex );
++    if (update_roots())
++    {
++        for (pos = 0; pos < root_list_size; pos += sizeof(*root) + ((root->path_len + 7) & ~7))
++        {
++            root = (const struct virtfs_root *)(root_list + pos);
++            if (root->path_len > len || memcmp( root + 1, path, root->path_len )) continue;
++            if (path[root->path_len] && path[root->path_len] != '/') continue;
++            if (!best || best->path_len < root->path_len) best = root;
++        }
++        if (best)
++        {
++            loc->root = *best;
++            loc->path = path;
++            loc->name = path + best->path_len;
++            if (*loc->name) loc->name++;
++            ret = TRUE;
++        }
++    }
++    mutex_unlock( &roots_mutex );
++    return ret;
++}
++
++/* get the real path of an open file, with some space left behind it */
++static char *get_fd_path( int fd, unsigned int extra )
++{
++    char name[32], *path;
++    unsigned int size = 512;
++    ssize_t ret;
++
++    snprintf( name, sizeof(name), "/proc/self/fd/%d", fd );
++    for (;;)
++    {
++        if (!(path = malloc( size + extra ))) return NULL;
++        if ((ret = readlink( name, path, size )) == -1 || path[0] != '/') break;
++        if (ret < size)
++        {
++            path[ret] = 0;
++            return path;
++        }
++        free( path );
++        size *= 2;
++    }
++    free( path );
++    return NULL;
++}
++
++static BOOL get_fd_location( int fd, struct location *loc )
++{
++    char *path = get_fd_path( fd, 0 );
++
++    if (!path) return FALSE;
++    if (find_root( path, loc )) return TRUE;
++    free( path );
++    return FALSE;
++}
++
++/* the same for a name that may not exist */
++static BOOL get_path_location( const char *unix_name, struct location *loc )
++{
++    const char *end = unix_name + strlen( unix_name ), *base;
++    char *dir, *path;
++    int fd, len;
++
++    while (end > unix_name && end[-1] == '/') end--;
++    for (base = end; base > unix_name && base[-1] != '/'; base--) /* nothing */;
++    len = end - base;
++    if (!(dir = malloc( base - unix_name + 2 ))) return FALSE;
++    memcpy( dir, unix_name, base - unix_name );
++    dir[base - unix_name] = 0;
++    if (!dir[0]) strcpy( dir, "." );
++    fd = open( dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC );
++    free( dir );
++    if (fd == -1) return FALSE;
++    path = get_fd_path( fd, len + 2 );
++    close( fd );
++    if (!path) return FALSE;
++    if (len)
++    {
++        if (path[1]) strcat( path, "/" );
++        strncat( path, base, len );
++    }
++    if (find_root( path, loc )) return TRUE;
++    free( path );
++    return FALSE;
++}
++
++/* change a name below a root into what the provider knows; the result has space for another name */
++static WCHAR *get_provider_name( const char *name, const WCHAR *file, unsigned int file_len, unsigned int *ret_len )
++{
++    unsigned int len = strlen( name ), i;
++    WCHAR *ret;
++
++    if (!(ret = malloc( (len + file_len + 2) * sizeof(WCHAR) ))) return NULL;
++    len = len ? ntdll_umbstowcs( name, len, ret, len ) : 0;
++    for (i = 0; i < len; i++) if (ret[i] == '/') ret[i] = '\\';
++    if (len && ret[len - 1] == '?') len--;  /* reparse point */
++    if (file_len)
++    {
++        if (len) ret[len++] = '\\';
++        memcpy( ret + len, file, file_len * sizeof(WCHAR) );
++        len += file_len;
++    }
++    ret[len] = 0;
++    *ret_len = len * sizeof(WCHAR);
++    return ret;
++}
++
++
++/* the state of files */
++
++static BOOL is_directory_state( const struct virtfs_state *state )
++{
++    return (state->flags & (VIRTFS_STATE_ROOT | VIRTFS_STATE_PLACEHOLDER)) != 0;
++}
++
++/* Get the state of a file, all 0 if it has none. A file that has another size than its state was written
++ * by a program that knows nothing of all this, and what is in it now is all that there is. */
++static BOOL get_state( int fd, const struct stat *st, struct virtfs_state *state )
++{
++    if (!(st->st_mode & S_ISVTX)) goto none;
++    if (!S_ISREG( st->st_mode ) && !S_ISDIR( st->st_mode )) goto none;
++    if (get_xattr( fd, VIRTFS_XATTR, state, sizeof(*state) ) != sizeof(*state)) goto none;
++    if (state->magic != VIRTFS_STATE_MAGIC) goto none;
++    if (S_ISREG( st->st_mode ) && !(state->flags & VIRTFS_STATE_HYDRATED) && st->st_size != state->size) goto none;
++    return TRUE;
++
++none:
++    memset( state, 0, sizeof(*state) );
++    return FALSE;
++}
++
++static BOOL get_fd_state( int fd, struct virtfs_state *state )
++{
++    struct stat st;
++
++    if (fstat( fd, &st ) == -1)
++    {
++        memset( state, 0, sizeof(*state) );
++        return FALSE;
++    }
++    return get_state( fd, &st, state );
++}
++
++/* open a file that no program has to see for its state */
++static int open_item_at( int dir_fd, const char *name, struct stat *st )
++{
++    int fd = openat( dir_fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC );
++
++    if (fd != -1 && fstat( fd, st ) == -1)
++    {
++        close( fd );
++        fd = -1;
++    }
++    return fd;
++}
++
++static BOOL is_tombstone( int dir_fd, const char *name )
++{
++    struct virtfs_state state;
++    struct stat st;
++    BOOL ret = FALSE;
++    int fd;
++
++    if (fstatat( dir_fd, name, &st, AT_SYMLINK_NOFOLLOW ) == -1) return FALSE;
++    if (!S_ISREG( st.st_mode ) || !(st.st_mode & S_ISVTX) || st.st_size) return FALSE;
++    if ((fd = open_item_at( dir_fd, name, &st )) == -1) return FALSE;
++    if (get_state( fd, &st, &state )) ret = !!(state.flags & VIRTFS_STATE_TOMBSTONE);
++    close( fd );
++    return ret;
++}
++
++/***********************************************************************
++ *           virtfs_is_hidden_name
++ *
++ * Is this a file in the current directory that programs shouldn't see?
++ */
++BOOL virtfs_is_hidden_name( int dir_fd, const char *name )
++{
++    if (!strncmp( name, VIRTFS_TEMP_PREFIX, sizeof(VIRTFS_TEMP_PREFIX) - 1 )) return TRUE;
++    return is_tombstone( dir_fd, name );
++}
++
++/* Get a lock and the state of a file. The descriptors of programs are shared with other processes, and the
++ * lock would be as well, so this needs another one. */
++static unsigned int lock_state( int fd, struct locked_file *file )
++{
++    char name[32];
++    int flags;
++
++    file->readonly = FALSE;
++    if (fstat( fd, &file->st ) == -1) return errno_to_status( errno );
++    flags = S_ISDIR( file->st.st_mode ) ? O_RDONLY | O_DIRECTORY : O_RDWR;
++    snprintf( name, sizeof(name), "/proc/self/fd/%d", fd );
++    if ((file->fd = open( name, flags | O_NONBLOCK | O_NOCTTY | O_CLOEXEC )) == -1)
++    {
++        if (errno != EACCES || fchmod( fd, file->st.st_mode | S_IWUSR | S_IRUSR ))
++            return errno_to_status( errno );
++        file->readonly = TRUE;
++        if ((file->fd = open( name, flags | O_NONBLOCK | O_NOCTTY | O_CLOEXEC )) == -1)
++        {
++            unsigned int status = errno_to_status( errno );
++            fchmod( fd, file->st.st_mode );
++            return status;
++        }
++    }
++    while (flock( file->fd, LOCK_EX ) == -1) if (errno != EINTR) break;
++    if (!file->readonly) fstat( file->fd, &file->st );
++    else
++    {
++        mode_t mode = file->st.st_mode;
++        fstat( file->fd, &file->st );
++        file->st.st_mode = (file->st.st_mode & ~0777) | (mode & 0777);
++    }
++    get_state( file->fd, &file->st, &file->state );
++    return STATUS_SUCCESS;
++}
++
++static void unlock_state( struct locked_file *file )
++{
++    if (file->readonly) fchmod( file->fd, file->st.st_mode );
++    close( file->fd );
++}
++
++static unsigned int store_state( struct locked_file *file )
++{
++    if (set_xattr( file->fd, VIRTFS_XATTR, &file->state, sizeof(file->state) ) == -1)
++    {
++        WARN( "can't store the state, errno %d\n", errno );
++        return errno_to_status( errno );
++    }
++    return STATUS_SUCCESS;
++}
++
++static void restore_file_time( int fd, const struct stat *st )
++{
++    struct timespec tv[2];
++
++    tv[0].tv_sec  = 0;
++    tv[0].tv_nsec = UTIME_OMIT;
++    tv[1] = st->st_mtim;
++    futimens( fd, tv );
++}
++
++/* now it's a file like any other one */
++static void remove_state( struct locked_file *file )
++{
++    if (!file->state.magic && !(file->st.st_mode & S_ISVTX)) return;
++    remove_xattr( file->fd, VIRTFS_XATTR );
++    remove_xattr( file->fd, VIRTFS_XATTR_VERSION );
++    remove_xattr( file->fd, VIRTFS_XATTR_NAME );
++    remove_xattr( file->fd, VIRTFS_XATTR_RANGES );
++    remove_xattr( file->fd, VIRTFS_XATTR_IDENTITY );
++    memset( &file->state, 0, sizeof(file->state) );
++    file->st.st_mode &= ~S_ISVTX;
++    fchmod( file->fd, file->st.st_mode );
++    file->readonly = FALSE;
++}
++
++/* the name that the provider knows a file by: it can have been renamed since */
++static WCHAR *get_original_name( int fd, const struct location *loc, unsigned int *len )
++{
++    char buffer[4096];
++    int size;
++
++    if ((size = get_xattr( fd, VIRTFS_XATTR_NAME, buffer, sizeof(buffer) - 1 )) > 0)
++    {
++        buffer[size] = 0;
++        return get_provider_name( buffer, NULL, 0, len );
++    }
++    return get_provider_name( loc->name, NULL, 0, len );
++}
++
++
++/* commands for the provider */
++
++static unsigned int get_timeout_status( const struct location *loc )
++{
++    return loc->root.kind == VIRTFS_CLOUD ? STATUS_CLOUD_FILE_REQUEST_TIMEOUT :
++                                            STATUS_FILE_SYSTEM_VIRTUALIZATION_BUSY;
++}
++
++/* wait for the answer; the data has to be freed */
++static unsigned int wait_command( HANDLE command, const struct location *loc, char **data, unsigned int *size )
++{
++    const unsigned int limit = loc->root.kind == VIRTFS_CLOUD ? CLOUD_TIMEOUT : PROJECTED_TIMEOUT;
++    struct virtfs_result result;
++    unsigned int status, ret, pos = 0, total, wait = limit;
++    LARGE_INTEGER timeout;
++    char *buffer = NULL;
++
++    for (;;)
++    {
++        timeout.QuadPart = (LONGLONG)wait * -10000;
++        ret = server_wait_for_object( command, FALSE, &timeout );
++        if (ret && ret != STATUS_TIMEOUT) return ret;
++        if ((status = server_control( VIRTFS_GET_RESULT, command, &pos, sizeof(pos), NULL, 0,
++                                      &result, sizeof(result), NULL, NULL ))) return status;
++        if (result.status != STATUS_PENDING) break;
++        if (result.idle >= limit)
++        {
++            WARN( "no answer for %u seconds\n", result.idle / 1000 );
++            ret = VIRTFS_CMD_TIMEOUT;
++            server_control( VIRTFS_CANCEL, command, &ret, sizeof(ret), NULL, 0, NULL, 0, NULL, NULL );
++            return get_timeout_status( loc );
++        }
++        wait = limit - result.idle + 1;
++    }
++
++    if (data && !result.status && (total = result.total))
++    {
++        if (!(buffer = malloc( total + sizeof(result) ))) return STATUS_NO_MEMORY;
++        while (pos < total)
++        {
++            char *ptr = buffer + pos;
++            unsigned int len;
++
++            status = server_control( VIRTFS_GET_RESULT, command, &pos, sizeof(pos), NULL, 0, ptr,
++                                     sizeof(result) + min( total - pos, 0x400000 ), NULL, &len );
++            if (status || len <= sizeof(result))
++            {
++                free( buffer );
++                return status ? status : STATUS_INTERNAL_ERROR;
++            }
++            len -= sizeof(result);
++            memmove( ptr, ptr + sizeof(result), len );
++            pos += len;
++        }
++        *data = buffer;
++        *size = total;
++    }
++    return result.status;
++}
++
++/* names are in bytes, as everywhere in commands */
++static unsigned int run_command( const struct location *loc, HANDLE file, struct virtfs_command *cmd,
++                                 const WCHAR *name, unsigned int name_len,
++                                 const WCHAR *name2, unsigned int name2_len, char **data, unsigned int *size )
++{
++    struct virtfs_post *post;
++    unsigned int status;
++    HANDLE command = 0;
++
++    if (data) *data = NULL;
++    if (size) *size = 0;
++    if (!(post = malloc( sizeof(*post) + name_len + name2_len ))) return STATUS_NO_MEMORY;
++    cmd->name_len  = name_len;
++    cmd->name2_len = name2_len;
++    post->root     = loc->root.id;
++    post->reserved = 0;
++    post->cmd      = *cmd;
++    memcpy( post + 1, name, name_len );
++    if (name2_len) memcpy( (char *)(post + 1) + name_len, name2, name2_len );
++    status = server_control( VIRTFS_POST, file, post, sizeof(*post) + name_len + name2_len,
++                             NULL, 0, NULL, 0, &command, NULL );
++    free( post );
++    if (!status && command)
++    {
++        status = wait_command( command, loc, data, size );
++        NtClose( command );
++    }
++    TRACE( "command %u for %s returns %#x\n", cmd->type, debugstr_wn( name, name_len / sizeof(WCHAR) ), status );
++    return status;
++}
++
++static unsigned int notify_provider( const struct location *loc, HANDLE file, unsigned int notify,
++                                     unsigned int flags, const WCHAR *name, unsigned int name_len,
++                                     const WCHAR *name2, unsigned int name2_len )
++{
++    const unsigned int close_mask = VIRTFS_NOTIFY_CLOSED | VIRTFS_NOTIFY_CLOSED_MODIFIED |
++                                    VIRTFS_NOTIFY_CLOSED_DELETED;
++    struct virtfs_command cmd = { 0 };
++    unsigned int wanted = loc->root.notify;
++
++    /* the server remembers here that it has to tell something later */
++    if (wanted & close_mask) wanted |= VIRTFS_NOTIFY_OPENED | VIRTFS_NOTIFY_CREATED | VIRTFS_NOTIFY_OVERWRITTEN |
++                                       VIRTFS_NOTIFY_RENAMED;
++    if (!loc->root.pid || !(wanted & notify)) return STATUS_SUCCESS;
++    cmd.type   = VIRTFS_CMD_NOTIFY;
++    cmd.notify = notify;
++    cmd.flags  = flags;
++    return run_command( loc, file, &cmd, name, name_len, name2, name2_len, NULL, NULL );
++}
++
++
++/***********************************************************************
++ *           virtfs_check_name
++ *
++ * Called for the result of find_file_in_dir(): deleted files are only there to be found here.
++ */
++NTSTATUS virtfs_check_name( int root_fd, char *unix_name, int pos, const WCHAR *name, int len, BOOL create,
++                            BOOL *deleted )
++{
++    char new_name[MAX_DIR_ENTRY_LEN + 1], *path;
++    int ret;
++
++    if (!is_tombstone( root_fd, unix_name )) return STATUS_SUCCESS;
++
++    TRACE( "%s has been deleted\n", debugstr_a(unix_name) );
++    /* the server only looks for one with exactly the same name */
++    if (create && (ret = ntdll_wcstoumbs( name, len, new_name, sizeof(new_name) - 1, TRUE )) > 0)
++    {
++        new_name[ret] = 0;
++        if (strcmp( unix_name + pos + 1, new_name ) && (path = malloc( pos + ret + 2 )))
++        {
++            memcpy( path, unix_name, pos + 1 );
++            strcpy( path + pos + 1, new_name );
++            renameat( root_fd, unix_name, root_fd, path );
++            free( path );
++        }
++    }
++    unix_name[pos] = 0;
++    *deleted = TRUE;
++    return STATUS_OBJECT_NAME_NOT_FOUND;
++}
++
++/***********************************************************************
++ *           virtfs_find_name
++ *
++ * Ask the provider for a file that isn't there. If this succeeds it's worth to look again.
++ */
++NTSTATUS virtfs_find_name( int root_fd, const char *dir, const WCHAR *name, int len )
++{
++    unsigned int status = STATUS_OBJECT_NAME_NOT_FOUND, name_len;
++    struct virtfs_command cmd = { 0 };
++    struct virtfs_state state;
++    struct location loc;
++    struct stat st;
++    WCHAR *full;
++    int fd;
++
++    if (!dir[0]) dir = "/";
++    if (fstatat( root_fd, dir, &st, 0 ) || !S_ISDIR( st.st_mode ) || !(st.st_mode & S_ISVTX)) return status;
++    if ((fd = openat( root_fd, dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return status;
++    if (get_state( fd, &st, &state ) && is_directory_state( &state ) && state.kind == VIRTFS_PROJECTED &&
++        get_fd_location( fd, &loc ))
++    {
++        cmd.type = VIRTFS_CMD_FIND;
++        if ((full = get_provider_name( loc.name, name, len, &name_len )))
++        {
++            status = run_command( &loc, 0, &cmd, full, name_len, NULL, 0, NULL, NULL );
++            free( full );
++        }
++        else status = STATUS_NO_MEMORY;
++        free( loc.path );
++
++        switch (status)
++        {
++        case STATUS_NO_SUCH_FILE:
++        case STATUS_NOT_FOUND:
++        case STATUS_OBJECT_PATH_NOT_FOUND:
++            status = STATUS_OBJECT_NAME_NOT_FOUND;
++            break;
++        }
++    }
++    close( fd );
++    return status;
++}
++
++
++/* Make sure that a part of a file is there. The descriptor can be one that is only good for writing. */
++static unsigned int fetch_data( int fd, const struct location *loc )
++{
++    struct virtfs_command cmd = { 0 };
++    unsigned int status, name_len, path_len;
++    struct virtfs_state state;
++    struct locked_file file;
++    WCHAR *name, *path;
++    struct stat st;
++    UINT64 pos;
++
++    if (fstat( fd, &st ) == -1) return errno_to_status( errno );
++    if (!get_state( fd, &st, &state ) || (state.flags & VIRTFS_STATE_HYDRATED)) return STATUS_SUCCESS;
++
++    if (!(name = get_original_name( fd, loc, &name_len ))) return STATUS_NO_MEMORY;
++    if (!(path = get_provider_name( loc->name, NULL, 0, &path_len )))
++    {
++        free( name );
++        return STATUS_NO_MEMORY;
++    }
++    if (path_len == name_len && !memcmp( path, name, path_len )) path_len = 0;
++
++    cmd.type = VIRTFS_CMD_FETCH;
++    cmd.dev  = st.st_dev;
++    cmd.ino  = st.st_ino;
++    status   = STATUS_SUCCESS;
++    for (pos = 0; !status && pos < state.size; pos += MAX_FETCH_SIZE)
++    {
++        cmd.offset = pos;
++        cmd.length = min( state.size - pos, MAX_FETCH_SIZE );
++        status = run_command( loc, 0, &cmd, name, name_len, path, path_len, NULL, NULL );
++    }
++    free( name );
++    free( path );
++    if (status) return status;
++
++    if ((status = lock_state( fd, &file ))) return status;
++    if ((file.state.flags & VIRTFS_STATE_PLACEHOLDER) && !(file.state.flags & VIRTFS_STATE_HYDRATED))
++    {
++        file.state.flags |= VIRTFS_STATE_HYDRATED;
++        status = store_state( &file );
++    }
++    unlock_state( &file );
++    return status;
++}
++
++/* the program is going to change the data, or has done so */
++static unsigned int make_full_file( int fd, const struct location *loc, BOOL need_data )
++{
++    unsigned int status;
++    struct locked_file file;
++
++    if (need_data && (status = fetch_data( fd, loc ))) return status;
++    if ((status = lock_state( fd, &file ))) return status;
++    remove_state( &file );
++    unlock_state( &file );
++    return STATUS_SUCCESS;
++}
++
++static unsigned int convert_file( int fd, const struct location *loc )
++{
++    unsigned int status, len;
++    WCHAR *name;
++
++    if ((loc->root.notify & VIRTFS_NOTIFY_PRE_CONVERT) && (name = get_provider_name( loc->name, NULL, 0, &len )))
++    {
++        status = notify_provider( loc, 0, VIRTFS_NOTIFY_PRE_CONVERT, 0, name, len, NULL, 0 );
++        free( name );
++        if (status) return status;
++    }
++    return make_full_file( fd, loc, TRUE );
++}
++
++/***********************************************************************
++ *           virtfs_prepare_data
++ *
++ * Called before the data of a file is read or written.
++ */
++NTSTATUS virtfs_prepare_data( int fd, BOOL write )
++{
++    struct virtfs_state state;
++    struct location loc;
++    unsigned int status;
++
++    if (!get_fd_state( fd, &state )) return STATUS_SUCCESS;
++    if (!write && (state.flags & VIRTFS_STATE_HYDRATED)) return STATUS_SUCCESS;
++    if (!(state.flags & VIRTFS_STATE_PLACEHOLDER)) return STATUS_SUCCESS;
++    if (!get_fd_location( fd, &loc ))
++        return (state.flags & VIRTFS_STATE_HYDRATED) ? STATUS_SUCCESS :
++               STATUS_FILE_SYSTEM_VIRTUALIZATION_UNAVAILABLE;
++    status = write ? convert_file( fd, &loc ) : fetch_data( fd, &loc );
++    free( loc.path );
++    return status;
++}
++
++/***********************************************************************
++ *           virtfs_prepare_handle
++ */
++NTSTATUS virtfs_prepare_handle( HANDLE handle, BOOL write )
++{
++    unsigned int status = STATUS_SUCCESS, options;
++    enum server_fd_type type;
++    int fd, needs_close;
++
++    if (server_get_unix_fd( handle, 0, &fd, &needs_close, &type, &options )) return STATUS_SUCCESS;
++    if (type == FD_TYPE_FILE && (options & FD_OPTION_VIRTUAL)) status = virtfs_prepare_data( fd, write );
++    if (needs_close) close( fd );
++    return status;
++}
++
++/***********************************************************************
++ *           virtfs_changed_info
++ *
++ * The attributes or times of a file are no longer those that the provider has given it.
++ */
++void virtfs_changed_info( int fd )
++{
++    struct locked_file file;
++    struct virtfs_state state;
++
++    if (!get_fd_state( fd, &state ) || (state.flags & VIRTFS_STATE_DIRTY)) return;
++    if (lock_state( fd, &file )) return;
++    if (file.state.magic)
++    {
++        file.state.flags |= VIRTFS_STATE_DIRTY;
++        store_state( &file );
++    }
++    unlock_state( &file );
++}
++
++
++/* directories */
++
++/* get the first or next entry, if there is one */
++static const struct virtfs_entry *next_entry( const char *data, unsigned int size, unsigned int *pos )
++{
++    const struct virtfs_entry *entry = (const struct virtfs_entry *)(data + *pos);
++    unsigned int left = size - *pos;
++
++    if (left < sizeof(*entry) || entry->name_len > left - sizeof(*entry) ||
++        entry->target_len > left - sizeof(*entry) - entry->name_len) return NULL;
++    *pos += min( (sizeof(*entry) + entry->name_len + entry->target_len + 7) & ~7, left );
++    return entry;
++}
++
++/***********************************************************************
++ *           virtfs_has_entries
++ *
++ * Can there be more in this directory than on disk?
++ */
++BOOL virtfs_has_entries( int fd )
++{
++    struct virtfs_state state;
++
++    return get_fd_state( fd, &state ) && state.kind == VIRTFS_PROJECTED && is_directory_state( &state );
++}
++
++/***********************************************************************
++ *           virtfs_get_entries
++ *
++ * Ask the provider for its files. They are in a buffer that has to be freed.
++ */
++NTSTATUS virtfs_get_entries( int fd, const UNICODE_STRING *mask, char **data, unsigned int *size )
++{
++    struct virtfs_command cmd = { 0 };
++    struct location loc;
++    unsigned int status, len;
++    WCHAR *name;
++
++    *data = NULL;
++    *size = 0;
++    if (!get_fd_location( fd, &loc )) return STATUS_SUCCESS;
++    cmd.type = VIRTFS_CMD_ENUM;
++    if ((name = get_provider_name( loc.name, NULL, 0, &len )))
++    {
++        status = run_command( &loc, 0, &cmd, name, len, mask ? mask->Buffer : NULL, mask ? mask->Length : 0,
++                              data, size );
++        free( name );
++    }
++    else status = STATUS_NO_MEMORY;
++    free( loc.path );
++    return status;
++}
++
++/***********************************************************************
++ *           virtfs_next_entry
++ *
++ * Get the name of the next entry that can be a file.
++ */
++const struct virtfs_entry *virtfs_next_entry( const char *data, unsigned int size, unsigned int *pos,
++                                              char *unix_name, unsigned int unix_size )
++{
++    const struct virtfs_entry *entry;
++    const WCHAR *name;
++    int i, len, ret;
++
++    while ((entry = next_entry( data, size, pos )))
++    {
++        name = (const WCHAR *)(entry + 1);
++        len  = entry->name_len / sizeof(WCHAR);
++        for (i = 0; i < len; i++) if (!name[i] || name[i] == '\\' || name[i] == '/') break;
++        if (!len || i < len || (name[0] == '.' && (len == 1 || (len == 2 && name[1] == '.')))) continue;
++        if ((ret = ntdll_wcstoumbs( name, len, unix_name, unix_size - 1, TRUE )) <= 0) continue;
++        unix_name[ret] = 0;
++        return entry;
++    }
++    return NULL;
++}
++
++/* A directory can only be deleted when it's empty for its provider as well. */
++static unsigned int check_empty_dir( int fd )
++{
++    const struct virtfs_entry *entry;
++    char path[MAX_DIR_ENTRY_LEN * 3 + 3], name[MAX_DIR_ENTRY_LEN * 3 + 1];
++    unsigned int status, size, pos = 0;
++    char *data;
++
++    if (!virtfs_has_entries( fd )) return STATUS_SUCCESS;
++    if ((status = virtfs_get_entries( fd, NULL, &data, &size ))) return status;
++    while (!status && (entry = virtfs_next_entry( data, size, &pos, name, sizeof(name) )))
++    {
++        strcpy( path, "." );
++        if (find_file_in_dir( fd, path, 1, (const WCHAR *)(entry + 1), entry->name_len / sizeof(WCHAR), FALSE ) ||
++            !is_tombstone( fd, path )) status = STATUS_DIRECTORY_NOT_EMPTY;
++    }
++    free( data );
++    return status;
++}
++
++
++/***********************************************************************
++ *           virtfs_pre_open
++ *
++ * Called before the server opens a file that exists already.
++ */
++NTSTATUS virtfs_pre_open( const char *unix_name, ULONG disposition )
++{
++    unsigned int status = STATUS_SUCCESS, len;
++    struct virtfs_state state;
++    struct location loc;
++    struct stat st;
++    WCHAR *name;
++    int fd;
++
++    if (disposition != FILE_OVERWRITE && disposition != FILE_OVERWRITE_IF && disposition != FILE_SUPERSEDE)
++        return STATUS_SUCCESS;
++
++    /* the provider can refuse it, and afterwards the data would be lost */
++    if (stat( unix_name, &st ) || !S_ISREG( st.st_mode ) || !(st.st_mode & S_ISVTX)) return STATUS_SUCCESS;
++    if ((fd = open( unix_name, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC )) == -1) return STATUS_SUCCESS;
++    if (get_state( fd, &st, &state ) && state.kind == VIRTFS_PROJECTED && get_fd_location( fd, &loc ))
++    {
++        if ((loc.root.notify & VIRTFS_NOTIFY_PRE_CONVERT) &&
++            (name = get_provider_name( loc.name, NULL, 0, &len )))
++        {
++            status = notify_provider( &loc, 0, VIRTFS_NOTIFY_PRE_CONVERT, 0, name, len, NULL, 0 );
++            free( name );
++        }
++        free( loc.path );
++    }
++    close( fd );
++    return status;
++}
++
++/* the contents of a directory have changed, so it's no longer as the provider has made it */
++static void set_parent_dirty( const struct location *loc )
++{
++    char *path, *end;
++    int fd;
++
++    if (!*loc->name || !(path = strdup( loc->path ))) return;
++    if ((end = strrchr( path, '/' ))) *end = 0;
++    if ((fd = open( path, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) != -1)
++    {
++        virtfs_changed_info( fd );
++        close( fd );
++    }
++    free( path );
++}
++
++/***********************************************************************
++ *           virtfs_post_open
++ *
++ * Called when a file has been opened. If this fails the handle is closed again.
++ */
++NTSTATUS virtfs_post_open( HANDLE handle, ACCESS_MASK access, ULONG disposition, ULONG options, BOOL created )
++{
++    const ACCESS_MASK write_access = FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL;
++    unsigned int status = STATUS_SUCCESS, fd_options, notify = VIRTFS_NOTIFY_OPENED, len;
++    enum server_fd_type type;
++    struct virtfs_state state;
++    struct location loc;
++    int fd, needs_close;
++    WCHAR *name;
++
++    if (server_get_unix_fd( handle, 0, &fd, &needs_close, &type, &fd_options )) return STATUS_SUCCESS;
++    if (!(fd_options & FD_OPTION_VIRTUAL) || (type != FD_TYPE_FILE && type != FD_TYPE_DIR) ||
++        !get_fd_location( fd, &loc ))
++    {
++        if (needs_close) close( fd );
++        return STATUS_SUCCESS;
++    }
++
++    if (created) notify = VIRTFS_NOTIFY_CREATED;
++    else if (type == FD_TYPE_FILE && (disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF ||
++                                      disposition == FILE_SUPERSEDE)) notify = VIRTFS_NOTIFY_OVERWRITTEN;
++
++    if (created) set_parent_dirty( &loc );
++    else if (type == FD_TYPE_FILE && get_fd_state( fd, &state ) && state.kind == VIRTFS_PROJECTED)
++    {
++        if (notify == VIRTFS_NOTIFY_OVERWRITTEN) status = make_full_file( fd, &loc, FALSE );
++        else if (access & write_access) status = convert_file( fd, &loc );
++    }
++    else if (type == FD_TYPE_FILE && notify == VIRTFS_NOTIFY_OVERWRITTEN)
++    {
++        /* it has another size than its state */
++        status = make_full_file( fd, &loc, FALSE );
++    }
++
++    if (!status && (name = get_provider_name( loc.name, NULL, 0, &len )))
++    {
++        unsigned int flags = type == FD_TYPE_DIR ? VIRTFS_CMD_DIRECTORY : 0;
++
++        if (options & FILE_DELETE_ON_CLOSE)
++        {
++            if (type == FD_TYPE_DIR && (status = check_empty_dir( fd )) == STATUS_DIRECTORY_NOT_EMPTY)
++            {
++                /* the same as when there are files on disk: nothing happens in the end */
++                SERVER_START_REQ( set_fd_disp_info )
++                {
++                    req->handle = wine_server_obj_handle( handle );
++                    req->flags  = FILE_DISPOSITION_ON_CLOSE | FILE_DISPOSITION_DO_NOT_DELETE;
++                    wine_server_call( req );
++                }
++                SERVER_END_REQ;
++                status = STATUS_SUCCESS;
++            }
++            else if (!status) status = notify_provider( &loc, handle, VIRTFS_NOTIFY_PRE_DELETE, flags,
++                                                        name, len, NULL, 0 );
++        }
++        if (!status) status = notify_provider( &loc, handle, notify, flags, name, len, NULL, 0 );
++        free( name );
++    }
++    free( loc.path );
++    if (needs_close) close( fd );
++    return status;
++}
++
++/***********************************************************************
++ *           virtfs_pre_delete
++ *
++ * Called before a program marks a file as deleted.
++ */
++NTSTATUS virtfs_pre_delete( HANDLE handle )
++{
++    unsigned int status = STATUS_SUCCESS, options, len;
++    enum server_fd_type type;
++    struct location loc;
++    int fd, needs_close;
++    WCHAR *name;
++
++    if (server_get_unix_fd( handle, 0, &fd, &needs_close, &type, &options )) return STATUS_SUCCESS;
++    if ((options & FD_OPTION_VIRTUAL) && (type == FD_TYPE_FILE || type == FD_TYPE_DIR) &&
++        get_fd_location( fd, &loc ))
++    {
++        if (type == FD_TYPE_DIR) status = check_empty_dir( fd );
++        if (!status && (name = get_provider_name( loc.name, NULL, 0, &len )))
++        {
++            status = notify_provider( &loc, handle, VIRTFS_NOTIFY_PRE_DELETE,
++                                      type == FD_TYPE_DIR ? VIRTFS_CMD_DIRECTORY : 0, name, len, NULL, 0 );
++            free( name );
++        }
++        free( loc.path );
++    }
++    if (needs_close) close( fd );
++    return status;
++}
++
++
++struct virtfs_rename
++{
++    HANDLE           handle;
++    BOOL             link;
++    BOOL             is_dir;
++    BOOL             has_source, has_target;
++    struct location  source, target;
++};
++
++static BOOL is_same_root( const struct virtfs_rename *op )
++{
++    return op->has_source && op->has_target && op->source.root.id == op->target.root.id;
++}
++
++static unsigned int notify_rename( const struct virtfs_rename *op, unsigned int notify )
++{
++    unsigned int status = STATUS_SUCCESS, source_len = 0, target_len = 0;
++    unsigned int flags = op->is_dir ? VIRTFS_CMD_DIRECTORY : 0;
++    WCHAR *source = NULL, *target = NULL;
++
++    if (op->has_source && !(source = get_provider_name( op->source.name, NULL, 0, &source_len )))
++        return STATUS_NO_MEMORY;
++    if (op->has_target && !(target = get_provider_name( op->target.name, NULL, 0, &target_len )))
++    {
++        free( source );
++        return STATUS_NO_MEMORY;
++    }
++    if (is_same_root( op ))
++        status = notify_provider( &op->source, op->handle, notify, flags, source, source_len, target, target_len );
++    else
++    {
++        if (op->has_source)
++            status = notify_provider( &op->source, op->handle, notify, flags | VIRTFS_CMD_TO_OUTSIDE,
++                                      source, source_len, NULL, 0 );
++        if (!status && op->has_target)
++            status = notify_provider( &op->target, op->handle, notify, flags | VIRTFS_CMD_FROM_OUTSIDE,
++                                      NULL, 0, target, target_len );
++    }
++    free( source );
++    free( target );
++    return status;
++}
++
++/* files can only stay without data where their provider is responsible for them */
++static unsigned int make_full_tree( int fd, unsigned int depth )
++{
++    unsigned int status = STATUS_SUCCESS;
++    struct virtfs_state state;
++    struct location loc;
++    struct dirent *de;
++    struct stat st;
++    int file_fd;
++    DIR *dir;
++
++    if (depth > 128) return STATUS_NAME_TOO_LONG;
++    if ((fd = openat( fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return errno_to_status( errno );
++    if (!(dir = fdopendir( fd )))
++    {
++        close( fd );
++        return STATUS_NO_MEMORY;
++    }
++    while (!status && (de = readdir( dir )))
++    {
++        if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
++        if (fstatat( fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW )) continue;
++        if (!S_ISDIR( st.st_mode ) && !(S_ISREG( st.st_mode ) && (st.st_mode & S_ISVTX))) continue;
++        if ((file_fd = open_item_at( fd, de->d_name, &st )) == -1) continue;
++        if (S_ISDIR( st.st_mode )) status = make_full_tree( file_fd, depth + 1 );
++        else if (get_state( file_fd, &st, &state ) && get_fd_location( file_fd, &loc ))
++        {
++            status = make_full_file( file_fd, &loc, TRUE );
++            free( loc.path );
++        }
++        close( file_fd );
++    }
++    closedir( dir );
++    return status;
++}
++
++/***********************************************************************
++ *           virtfs_pre_rename
++ *
++ * Called before a file gets another name, or one more.
++ */
++NTSTATUS virtfs_pre_rename( HANDLE handle, const char *unix_name, BOOL link, struct virtfs_rename **ret )
++{
++    unsigned int status = STATUS_SUCCESS, options;
++    enum server_fd_type type;
++    struct virtfs_state state;
++    struct virtfs_rename *op;
++    int fd, needs_close;
++
++    *ret = NULL;
++    if (server_get_unix_fd( handle, 0, &fd, &needs_close, &type, &options )) return STATUS_SUCCESS;
++    if ((type != FD_TYPE_FILE && type != FD_TYPE_DIR) || !(op = calloc( 1, sizeof(*op) ))) goto done;
++    op->handle = handle;
++    op->link   = link;
++    op->is_dir = type == FD_TYPE_DIR;
++    if (options & FD_OPTION_VIRTUAL) op->has_source = get_fd_location( fd, &op->source );
++    op->has_target = get_path_location( unix_name, &op->target );
++    if (!op->has_source && !op->has_target)
++    {
++        free( op );
++        goto done;
++    }
++
++    if (op->has_source) get_fd_state( fd, &state );
++    else memset( &state, 0, sizeof(state) );
++
++    /* what is below a virtual directory is only known by its name */
++    if (op->is_dir && state.kind == VIRTFS_PROJECTED && (state.flags & VIRTFS_STATE_PLACEHOLDER) &&
++        !(state.flags & VIRTFS_STATE_ROOT)) status = STATUS_NOT_SUPPORTED;
++
++    if (!status) status = notify_rename( op, link ? VIRTFS_NOTIFY_PRE_LINK : VIRTFS_NOTIFY_PRE_RENAME );
++
++    if (!status && op->has_source)
++    {
++        if (op->is_dir)
++        {
++            if (!is_same_root( op ) && *op->source.name) status = make_full_tree( fd, 0 );
++        }
++        else if (state.magic)
++        {
++            if (link || !is_same_root( op )) status = make_full_file( fd, &op->source, TRUE );
++            else
++            {
++                struct locked_file file;
++                char dummy;
++
++                if (!(status = lock_state( fd, &file )))
++                {
++                    if (file.state.magic && get_xattr( file.fd, VIRTFS_XATTR_NAME, &dummy, 0 ) == -1 &&
++                        set_xattr( file.fd, VIRTFS_XATTR_NAME, op->source.name, strlen( op->source.name ) ) == -1)
++                        status = errno_to_status( errno );
++                    unlock_state( &file );
++                }
++            }
++        }
++    }
++    if (!status) *ret = op;
++    else
++    {
++        free( op->source.path );
++        free( op->target.path );
++        free( op );
++    }
++done:
++    if (needs_close) close( fd );
++    return status;
++}
++
++/***********************************************************************
++ *           virtfs_post_rename
++ */
++void virtfs_post_rename( struct virtfs_rename *op, NTSTATUS status )
++{
++    if (!status)
++    {
++        notify_rename( op, op->link ? VIRTFS_NOTIFY_LINKED : VIRTFS_NOTIFY_RENAMED );
++        if (op->has_target) set_parent_dirty( &op->target );
++    }
++    free( op->source.path );
++    free( op->target.path );
++    free( op );
++}
++
++
++/* the half of the providers */
++
++static BOOL is_valid_name( const WCHAR *name, int len )
++{
++    static const WCHAR tempW[] = {'.','l','s','w','v','i','r','t','-'};
++    static const WCHAR invalidW[] = {'/','\\',':','*','?','"','<','>','|',0};
++    int i;
++
++    if (!len || len > MAX_DIR_ENTRY_LEN) return FALSE;
++    if (name[0] == '.' && (len == 1 || (len == 2 && name[1] == '.'))) return FALSE;
++    if (len >= ARRAY_SIZE(tempW) && !memcmp( name, tempW, sizeof(tempW) )) return FALSE;
++    for (i = 0; i < len; i++) if (name[i] < 32 || wcschr( invalidW, name[i] )) return FALSE;
++    return TRUE;
++}
++
++/* Find a file below a directory: returns the directory that it's in, and its name there. If the last part of
++ * the name doesn't exist that is STATUS_OBJECT_NAME_NOT_FOUND, and the name is the one that it would get.
++ * An empty name is the directory itself. */
++static unsigned int find_item( int root_fd, const WCHAR *name, unsigned int size, int *dir_fd, char *path )
++{
++    unsigned int status, len = size / sizeof(WCHAR), part;
++    WCHAR reparse[MAX_DIR_ENTRY_LEN + 1];
++    int fd, next, ret;
++
++    *dir_fd = -1;
++    while (len && name[len - 1] == '\\') len--;
++    if ((fd = openat( root_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1) return errno_to_status( errno );
++    if (!len)
++    {
++        strcpy( path, "." );
++        *dir_fd = fd;
++        return STATUS_SUCCESS;
++    }
++
++    for (;;)
++    {
++        for (part = 0; part < len; part++) if (name[part] == '\\') break;
++        if (!is_valid_name( name, part ))
++        {
++            close( fd );
++            return STATUS_OBJECT_NAME_INVALID;
++        }
++        strcpy( path, "." );
++        status = find_file_in_dir( fd, path, 1, name, part, FALSE );
++        if (status == STATUS_OBJECT_NAME_NOT_FOUND)
++        {
++            memcpy( reparse, name, part * sizeof(WCHAR) );
++            reparse[part] = '?';
++            strcpy( path, "." );
++            if (!find_file_in_dir( fd, path, 1, reparse, part + 1, FALSE ))
++                status = part == len ? STATUS_SUCCESS : STATUS_REPARSE_POINT_ENCOUNTERED;
++        }
++        if (part == len) break;
++
++        if (status)
++        {
++            close( fd );
++            return status == STATUS_OBJECT_NAME_NOT_FOUND ? STATUS_OBJECT_PATH_NOT_FOUND : status;
++        }
++        next = openat( fd, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
++        if (next == -1)
++        {
++            struct stat st;
++
++            if (!fstatat( fd, path, &st, AT_SYMLINK_NOFOLLOW ) && S_ISLNK( st.st_mode ))
++                status = STATUS_REPARSE_POINT_ENCOUNTERED;
++            else status = STATUS_OBJECT_PATH_NOT_FOUND;
++            close( fd );
++            return status;
++        }
++        close( fd );
++        fd = next;
++        name += part + 1;
++        len  -= part + 1;
++    }
++
++    if (status == STATUS_OBJECT_NAME_NOT_FOUND)
++    {
++        ret = ntdll_wcstoumbs( name, len, path + 2, MAX_DIR_ENTRY_LEN + 1, TRUE );
++        if (ret <= 0 || ret > MAX_DIR_ENTRY_LEN) status = STATUS_OBJECT_NAME_INVALID;
++        else
++        {
++            path[0] = '.';
++            path[1] = '/';
++            path[ret + 2] = 0;
++        }
++    }
++    if (status && status != STATUS_OBJECT_NAME_NOT_FOUND) close( fd );
++    else *dir_fd = fd;
++    return status;
++}
++
++/* open a file that is on disk */
++static unsigned int open_item( int root_fd, const WCHAR *name, unsigned int size, int *fd, struct stat *st )
++{
++    char path[MAX_DIR_ENTRY_LEN * 3 + 4];
++    unsigned int status;
++    int dir_fd;
++
++    if ((status = find_item( root_fd, name, size, &dir_fd, path )))
++    {
++        if (dir_fd != -1) close( dir_fd );
++        return status;
++    }
++    if ((*fd = open_item_at( dir_fd, path, st )) == -1)
++        status = errno == ELOOP ? STATUS_REPARSE_POINT_ENCOUNTERED : errno_to_status( errno );
++    close( dir_fd );
++    return status;
++}
++
++static void set_item_times( int fd, const struct virtfs_item *item )
++{
++    struct timespec tv[2];
++
++    memset( tv, 0, sizeof(tv) );
++    tv[0].tv_nsec = tv[1].tv_nsec = UTIME_OMIT;
++    if (item->access > 0)
++    {
++        tv[0].tv_sec  = item->access / 10000000 - SECS_1601_TO_1970;
++        tv[0].tv_nsec = (item->access % 10000000) * 100;
++    }
++    if (item->write > 0)
++    {
++        tv[1].tv_sec  = item->write / 10000000 - SECS_1601_TO_1970;
++        tv[1].tv_nsec = (item->write % 10000000) * 100;
++    }
++    futimens( fd, tv );
++}
++
++static mode_t get_item_mode( const struct virtfs_item *item, const char *name )
++{
++    mode_t mode = (item->attributes & FILE_ATTRIBUTE_DIRECTORY) ? 0777 : 0666;
++    size_t len = strlen( name );
++
++    mode &= ~get_start_umask();
++    mode |= S_IRUSR | S_IWUSR;
++    if (item->attributes & FILE_ATTRIBUTE_DIRECTORY) mode |= S_IXUSR;
++    else
++    {
++        if (item->attributes & FILE_ATTRIBUTE_READONLY) mode &= ~0222;
++        /* the server does this for new files as well */
++        if (len > 4 && (!strcasecmp( name + len - 4, ".exe" ) || !strcasecmp( name + len - 4, ".com" )))
++            mode |= (mode & 0444) >> 2;
++    }
++    return mode | S_ISVTX;
++}
++
++static BOOL get_item_version( const struct virtfs_item *item, unsigned char *version )
++{
++    memset( version, 0, VIRTFS_VERSION_SIZE );
++    if (item->version_len > VIRTFS_VERSION_SIZE) return FALSE;
++    if (item->version_len) memcpy( version, wine_server_get_ptr( item->version ), item->version_len );
++    return TRUE;
++}
++
++static BOOL is_same_version( int fd, const unsigned char *version )
++{
++    unsigned char current[VIRTFS_VERSION_SIZE];
++    int len = get_xattr( fd, VIRTFS_XATTR_VERSION, current, sizeof(current) );
++
++    if (len < 0) len = 0;
++    memset( current + len, 0, sizeof(current) - len );
++    return !memcmp( current, version, sizeof(current) );
++}
++
++/* zeros at the end don't need space */
++static int set_version( int fd, const unsigned char *version )
++{
++    int len = VIRTFS_VERSION_SIZE;
++
++    while (len && !version[len - 1]) len--;
++    if (len) return set_xattr( fd, VIRTFS_XATTR_VERSION, version, len );
++    remove_xattr( fd, VIRTFS_XATTR_VERSION );
++    return 0;
++}
++
++/* symbolic links are files with their data in an attribute, and with another name */
++static int set_symlink_target( int fd, const WCHAR *target, unsigned int len )
++{
++    static const WCHAR prefixW[] = {'\\','?','?','\\'};
++    static const WCHAR uncW[] = {'\\','?','?','\\','U','N','C'};
++    const WCHAR *prefix = NULL;
++    unsigned int prefix_len = 0, size;
++    REPARSE_DATA_BUFFER *buffer;
++    WCHAR *path;
++    int ret;
++
++    len /= sizeof(WCHAR);
++    while (len && !target[len - 1]) len--;
++    if (len >= 4 && target[0] == '\\' && (target[1] == '\\' || target[1] == '?') && target[2] == '?' && target[3] == '\\')
++    {
++        prefix = prefixW;
++        prefix_len = ARRAY_SIZE(prefixW);
++        target += 4;
++        len    -= 4;
++    }
++    else if (len >= 2 && target[0] == '\\' && target[1] == '\\')
++    {
++        prefix = uncW;
++        prefix_len = ARRAY_SIZE(uncW);
++        target++;
++        len--;
++    }
++    else if (len >= 2 && target[1] == ':')
++    {
++        prefix = prefixW;
++        prefix_len = ARRAY_SIZE(prefixW);
++    }
++
++    size = offsetof( REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer[2 * len + prefix_len] );
++    if (!len || size > MAXIMUM_REPARSE_DATA_BUFFER_SIZE || !(buffer = calloc( 1, size )))
++    {
++        errno = EINVAL;
++        return -1;
++    }
++    path = buffer->SymbolicLinkReparseBuffer.PathBuffer;
++    buffer->ReparseTag = IO_REPARSE_TAG_SYMLINK;
++    buffer->ReparseDataLength = size - offsetof( REPARSE_DATA_BUFFER, GenericReparseBuffer );
++    buffer->SymbolicLinkReparseBuffer.SubstituteNameLength = (prefix_len + len) * sizeof(WCHAR);
++    buffer->SymbolicLinkReparseBuffer.PrintNameOffset = (prefix_len + len) * sizeof(WCHAR);
++    buffer->SymbolicLinkReparseBuffer.PrintNameLength = len * sizeof(WCHAR);
++    if (prefix_len) memcpy( path, prefix, prefix_len * sizeof(WCHAR) );
++    else buffer->SymbolicLinkReparseBuffer.Flags = 1;  /* SYMLINK_FLAG_RELATIVE */
++    memcpy( path + prefix_len, target, len * sizeof(WCHAR) );
++    memcpy( path + prefix_len + len, target, len * sizeof(WCHAR) );
++#if defined(HAVE_SYS_XATTR_H) && !defined(XATTR_ADDITIONAL_OPTIONS)
++    ret = fsetxattr( fd, XATTR_REPARSE, buffer, size, 0 );  /* others have to see it as well */
++#else
++    errno = ENOTSUP;
++    ret = -1;
++#endif
++    free( buffer );
++    return ret;
++}
++
++/* rename a file if nothing has the new name yet */
++static int rename_new( int dir_fd, const char *from, const char *to )
++{
++    struct stat st;
++
++#ifdef __NR_renameat2
++    if (!syscall( __NR_renameat2, dir_fd, from, dir_fd, to, 1 /* RENAME_NOREPLACE */ )) return 0;
++    if (errno != ENOSYS && errno != EINVAL) return -1;
++#endif
++    if (!fstatat( dir_fd, to, &st, AT_SYMLINK_NOFOLLOW ))
++    {
++        errno = EEXIST;
++        return -1;
++    }
++    return renameat( dir_fd, from, dir_fd, to );
++}
++
++/* nothing of a file that is going away has to stay in the prefix */
++static void forget_item( int fd )
++{
++    static const char *const names[] = { VIRTFS_XATTR, VIRTFS_XATTR_VERSION, VIRTFS_XATTR_NAME,
++                                         VIRTFS_XATTR_RANGES, VIRTFS_XATTR_IDENTITY };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(names); i++) virtfs_remove_stored( get_prefix_fd, fd, names[i] );
++}
++
++/* Make a new file or directory at a name that doesn't exist. It appears there when it's complete. */
++static unsigned int create_item( int dir_fd, const char *path, const struct virtfs_item *item,
++                                 struct virtfs_state *state, const unsigned char *version )
++{
++    static int counter;
++    BOOL is_dir = !!(item->attributes & FILE_ATTRIBUTE_DIRECTORY), is_temp = TRUE, need_name = FALSE;
++    char temp[64], name[32], target[MAX_DIR_ENTRY_LEN * 3 + 5];
++    unsigned int status = STATUS_SUCCESS;
++    mode_t mode = get_item_mode( item, path );
++    struct stat st;
++    int fd = -1, ret;
++
++again:
++    snprintf( temp, sizeof(temp), "%s%x-%x-%x", VIRTFS_TEMP_PREFIX, getpid(),
++              (int)GetCurrentThreadId(), (int)InterlockedIncrement( &counter ) );
++    if (is_dir)
++    {
++        if (mkdirat( dir_fd, temp, 0700 ) == -1) return errno_to_status( errno );
++        fd = open_item_at( dir_fd, temp, &st );
++    }
++    else
++    {
++#ifdef O_TMPFILE
++        if (!need_name && (fd = openat( dir_fd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600 )) != -1) is_temp = FALSE;
++        else
++#endif
++        fd = openat( dir_fd, temp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600 );
++        if (fd == -1) return errno_to_status( errno );
++    }
++    if (fd == -1 || (!is_dir && item->size && ftruncate( fd, item->size ) == -1)) goto failed;
++
++    snprintf( target, sizeof(target), "%s%s", path, item->target_len ? "?" : "" );
++    if (item->target_len)
++    {
++        if (set_symlink_target( fd, wine_server_get_ptr( item->target ), item->target_len ) == -1) goto failed;
++        state->flags |= VIRTFS_STATE_HYDRATED;
++    }
++    if (set_xattr( fd, VIRTFS_XATTR, state, sizeof(*state) ) == -1 || set_version( fd, version ) == -1) goto failed;
++    fd_set_dos_attrib( fd, item->attributes, path[2] == '.' );
++    if (fchmod( fd, mode ) == -1) goto failed;
++    set_item_times( fd, item );
++
++    if (is_temp) ret = rename_new( dir_fd, temp, target );
++    else
++    {
++        snprintf( name, sizeof(name), "/proc/self/fd/%d", fd );
++        ret = linkat( AT_FDCWD, name, dir_fd, target, AT_SYMLINK_FOLLOW );
++        if (ret == -1 && errno != EEXIST)
++        {
++            /* not everywhere a file can get its name later */
++            forget_item( fd );
++            close( fd );
++            is_temp = need_name = TRUE;
++            goto again;
++        }
++    }
++    if (ret != -1)
++    {
++        close( fd );
++        return STATUS_SUCCESS;
++    }
++
++failed:
++    status = errno_to_status( errno );
++    if (fd != -1) forget_item( fd );
++    if (is_temp) unlinkat( dir_fd, temp, is_dir ? AT_REMOVEDIR : 0 );
++    if (fd != -1) close( fd );
++    return status;
++}
++
++/* where the files of this handle belong to */
++static unsigned int get_root_state( int fd, struct virtfs_state *state )
++{
++    if (!get_fd_state( fd, state ) || !(state->flags & VIRTFS_STATE_ROOT)) return STATUS_IO_REPARSE_TAG_MISMATCH;
++    return STATUS_SUCCESS;
++}
++
++static unsigned int provider_create( int root_fd, const struct virtfs_item *item )
++{
++    char path[MAX_DIR_ENTRY_LEN * 3 + 4];
++    unsigned char version[VIRTFS_VERSION_SIZE];
++    struct virtfs_state state;
++    unsigned int status;
++    int dir_fd;
++
++    if ((status = get_root_state( root_fd, &state ))) return status;
++    if (!get_item_version( item, version )) return STATUS_INVALID_PARAMETER;
++    status = find_item( root_fd, wine_server_get_ptr( item->name ), item->name_len, &dir_fd, path );
++    if (status == STATUS_OBJECT_NAME_NOT_FOUND)
++    {
++        state.flags = VIRTFS_STATE_PLACEHOLDER;
++        state.size  = (item->attributes & FILE_ATTRIBUTE_DIRECTORY) || item->target_len ? 0 : item->size;
++        status = create_item( dir_fd, path, item, &state, version );
++    }
++    else if (!status) status = STATUS_OBJECT_NAME_COLLISION;
++    if (dir_fd != -1) close( dir_fd );
++    TRACE( "%s returns %#x\n", debugstr_wn( wine_server_get_ptr( item->name ), item->name_len / sizeof(WCHAR) ), status );
++    return status;
++}
++
++/* which permission of the provider would be needed to give up this file? */
++static unsigned int get_missing_flags( const struct virtfs_state *state, const struct stat *st, BOOL is_reparse,
++                                       unsigned int flags )
++{
++    unsigned int needed = 0;
++
++    if (state->flags & VIRTFS_STATE_TOMBSTONE) needed = VIRTFS_ITEM_ALLOW_TOMBSTONE;
++    else
++    {
++        if (!state->magic) needed |= VIRTFS_ITEM_ALLOW_FULL;
++        if (state->flags & VIRTFS_STATE_DIRTY) needed |= VIRTFS_ITEM_ALLOW_DIRTY;
++        if (S_ISREG( st->st_mode ) && !(st->st_mode & 0222)) needed |= VIRTFS_ITEM_ALLOW_READONLY;
++    }
++    return needed & ~flags;
++}
++
++static void fill_info( struct virtfs_info *info, int fd, const struct virtfs_state *state )
++{
++    info->exists = 1;
++    info->flags  = state->flags;
++    info->guid   = state->guid;
++    get_xattr( fd, VIRTFS_XATTR_VERSION, info->version, sizeof(info->version) );
++}
++
++static unsigned int provider_update( int root_fd, const struct virtfs_item *item, struct virtfs_info *info )
++{
++    const WCHAR *name = wine_server_get_ptr( item->name );
++    unsigned char version[VIRTFS_VERSION_SIZE];
++    char path[MAX_DIR_ENTRY_LEN * 3 + 4];
++    struct virtfs_state state;
++    struct locked_file file;
++    unsigned int status;
++    int dir_fd, fd = -1;
++    BOOL is_dir = !!(item->attributes & FILE_ATTRIBUTE_DIRECTORY);
++
++    memset( info, 0, sizeof(*info) );
++    if ((status = get_root_state( root_fd, &state ))) return status;
++    if (!get_item_version( item, version )) return STATUS_INVALID_PARAMETER;
++    if ((status = find_item( root_fd, name, item->name_len, &dir_fd, path )))
++    {
++        if (dir_fd != -1) close( dir_fd );
++        return status;
++    }
++    if ((fd = open_item_at( dir_fd, path, &file.st )) == -1) status = errno_to_status( errno );
++    else if (!(status = lock_state( fd, &file )))
++    {
++        BOOL is_reparse = path[strlen( path ) - 1] == '?';
++
++        fill_info( info, fd, &file.state );
++        if (file.state.magic && is_same_version( fd, version )) goto done;
++        if ((info->failure = get_missing_flags( &file.state, &file.st, is_reparse, item->flags )))
++        {
++            status = STATUS_FILE_SYSTEM_VIRTUALIZATION_INVALID_OPERATION;
++            goto done;
++        }
++
++        state.flags = VIRTFS_STATE_PLACEHOLDER;
++        state.size  = is_dir || item->target_len ? 0 : item->size;
++        if ((file.state.flags & VIRTFS_STATE_TOMBSTONE) || is_reparse || item->target_len ||
++            is_dir != !!S_ISDIR( file.st.st_mode ))
++        {
++            /* it can't become what it should be, so make a new one */
++            if (unlinkat( dir_fd, path, S_ISDIR( file.st.st_mode ) ? AT_REMOVEDIR : 0 ) == -1)
++                status = errno == ENOTEMPTY || errno == EEXIST ? STATUS_DIRECTORY_NOT_EMPTY : errno_to_status( errno );
++            else
++            {
++                forget_item( fd );
++                if (is_reparse) path[strlen( path ) - 1] = 0;
++                file.readonly = FALSE;
++                status = create_item( dir_fd, path, item, &state, version );
++            }
++        }
++        else
++        {
++            mode_t mode = get_item_mode( item, path );
++
++            /* first the state says that there is no data, so nothing of the old one is left if this gets lost */
++            remove_xattr( file.fd, VIRTFS_XATTR_RANGES );
++            remove_xattr( file.fd, VIRTFS_XATTR_NAME );
++            file.state = state;
++            file.readonly = FALSE;
++            fchmod( file.fd, mode | S_IWUSR );
++            if (!(status = store_state( &file )))
++            {
++                if (!is_dir && (ftruncate( file.fd, 0 ) == -1 || ftruncate( file.fd, item->size ) == -1))
++                    status = errno_to_status( errno );
++                set_version( file.fd, version );
++                fd_set_dos_attrib( file.fd, item->attributes, path[2] == '.' );
++                set_item_times( file.fd, item );
++            }
++            fchmod( file.fd, mode );
++        }
++    done:
++        unlock_state( &file );
++    }
++    if (fd != -1) close( fd );
++    close( dir_fd );
++    TRACE( "%s returns %#x\n", debugstr_wn( name, item->name_len / sizeof(WCHAR) ), status );
++    return status;
++}
++
++static unsigned int provider_delete( int root_fd, const struct virtfs_item *item, struct virtfs_info *info )
++{
++    const WCHAR *name = wine_server_get_ptr( item->name );
++    char path[MAX_DIR_ENTRY_LEN * 3 + 4];
++    struct virtfs_state state;
++    struct locked_file file;
++    unsigned int status;
++    int dir_fd, fd = -1;
++
++    memset( info, 0, sizeof(*info) );
++    if ((status = get_root_state( root_fd, &state ))) return status;
++    if ((status = find_item( root_fd, name, item->name_len, &dir_fd, path )))
++    {
++        if (dir_fd != -1) close( dir_fd );
++        return status;
++    }
++    if (!strcmp( path, "." )) status = STATUS_INVALID_PARAMETER;
++    else if ((fd = open_item_at( dir_fd, path, &file.st )) == -1) status = errno_to_status( errno );
++    else if (!(status = lock_state( fd, &file )))
++    {
++        BOOL is_dir = S_ISDIR( file.st.st_mode );
++
++        fill_info( info, fd, &file.state );
++        if ((info->failure = get_missing_flags( &file.state, &file.st, FALSE, item->flags )))
++            status = STATUS_FILE_SYSTEM_VIRTUALIZATION_INVALID_OPERATION;
++        else
++        {
++            if (is_dir && (item->flags & VIRTFS_ITEM_ALLOW_TOMBSTONE))
++            {
++                struct dirent *de;
++                DIR *dir;
++                int copy = openat( fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC );
++
++                if (copy != -1 && (dir = fdopendir( copy )))
++                {
++                    BOOL empty = TRUE;
++
++                    while (empty && (de = readdir( dir )))
++                        if (strcmp( de->d_name, "." ) && strcmp( de->d_name, ".." ))
++                            empty = virtfs_is_hidden_name( copy, de->d_name );
++                    rewinddir( dir );
++                    while (empty && (de = readdir( dir )))
++                        if (strcmp( de->d_name, "." ) && strcmp( de->d_name, ".." ))
++                            unlinkat( copy, de->d_name, 0 );
++                    closedir( dir );
++                }
++            }
++            if (unlinkat( dir_fd, path, is_dir ? AT_REMOVEDIR : 0 ) == -1)
++                status = errno == ENOTEMPTY || errno == EEXIST ? STATUS_DIRECTORY_NOT_EMPTY : errno_to_status( errno );
++            else forget_item( fd );
++        }
++        unlock_state( &file );
++    }
++    if (fd != -1) close( fd );
++    close( dir_fd );
++    TRACE( "%s returns %#x\n", debugstr_wn( name, item->name_len / sizeof(WCHAR) ), status );
++    return status;
++}
++
++static unsigned int provider_query( int root_fd, const struct virtfs_item *item, struct virtfs_info *info )
++{
++    struct virtfs_state state;
++    unsigned int status;
++    struct stat st;
++    int fd;
++
++    memset( info, 0, sizeof(*info) );
++    if ((status = open_item( root_fd, wine_server_get_ptr( item->name ), item->name_len, &fd, &st ))) return status;
++    get_state( fd, &st, &state );
++    fill_info( info, fd, &state );
++    close( fd );
++    return STATUS_SUCCESS;
++}
++
++/* write data; larger parts that are only zeros don't get space on disk */
++static unsigned int write_data( int fd, const char *buffer, unsigned int length, UINT64 offset )
++{
++    const unsigned int block_size = 0x10000;
++    unsigned int len, pos = 0;
++    ssize_t ret;
++
++    while (pos < length)
++    {
++        for (len = 0; length - pos - len >= block_size; len += block_size)
++            if (buffer[pos + len] || memcmp( buffer + pos + len, buffer + pos + len + 1, block_size - 1 )) break;
++#ifdef FALLOC_FL_PUNCH_HOLE
++        if (len && !fallocate( fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset + pos, len ))
++        {
++            pos += len;
++            continue;
++        }
++#endif
++        len = min( length - pos, max( len, block_size ));
++        while (len)
++        {
++            if ((ret = pwrite( fd, buffer + pos, len, offset + pos )) <= 0)
++            {
++                if (ret == -1 && errno == EINTR) continue;
++                if (ret == -1 && errno == EFAULT) return STATUS_ACCESS_VIOLATION;
++                return ret == -1 ? errno_to_status( errno ) : STATUS_DISK_FULL;
++            }
++            pos += ret;
++            len -= ret;
++        }
++    }
++    return STATUS_SUCCESS;
++}
++
++static unsigned int provider_write( int root_fd, const struct virtfs_data *data, unsigned int size )
++{
++    struct locked_file file;
++    struct stat st;
++    unsigned int status;
++    int fd;
++
++    if (data->name_len > size - sizeof(*data)) return STATUS_INVALID_PARAMETER;
++    if (!virtual_check_buffer_for_read( wine_server_get_ptr( data->buffer ), data->length ))
++        return STATUS_ACCESS_VIOLATION;
++    if ((status = open_item( root_fd, (const WCHAR *)(data + 1), data->name_len, &fd, &st ))) return status;
++    if (st.st_dev != data->dev || st.st_ino != data->ino || !S_ISREG( st.st_mode )) status = STATUS_FILE_DELETED;
++    else if (!(status = lock_state( fd, &file )))
++    {
++        if ((file.state.flags & VIRTFS_STATE_PLACEHOLDER) && !(file.state.flags & VIRTFS_STATE_HYDRATED))
++        {
++            if (data->offset > file.st.st_size || data->length > file.st.st_size - data->offset)
++                status = STATUS_INVALID_PARAMETER;
++            else
++            {
++                status = write_data( file.fd, wine_server_get_ptr( data->buffer ), data->length, data->offset );
++                restore_file_time( file.fd, &file.st );
++            }
++        }
++        /* otherwise it has all its data now, or a program has written something else */
++        unlock_state( &file );
++    }
++    close( fd );
++    return status;
++}
++
++static unsigned int provider_mark( HANDLE handle, int fd, const struct virtfs_mark *mark )
++{
++    struct locked_file file;
++    unsigned int status;
++
++    if (mark->version_len > VIRTFS_VERSION_SIZE) return STATUS_INVALID_PARAMETER;
++    if ((status = lock_state( fd, &file ))) return status;
++    if (!S_ISDIR( file.st.st_mode )) status = STATUS_NOT_A_DIRECTORY;
++    else if (file.state.magic) status = STATUS_REPARSE_POINT_ENCOUNTERED;
++    else
++    {
++        unsigned char version[VIRTFS_VERSION_SIZE] = { 0 };
++        struct location loc;
++        struct stat st;
++
++        if (mark->flags & VIRTFS_STATE_ROOT)
++        {
++            char *path = get_fd_path( fd, 0 );
++
++            /* one can't be in another one */
++            if (!path) status = STATUS_NO_MEMORY;
++            else if (!virtfs_is_active() || !find_root( path, &loc )) free( path );
++            else
++            {
++                if (*loc.name) status = STATUS_FILE_SYSTEM_VIRTUALIZATION_INVALID_OPERATION;
++                free( loc.path );
++            }
++        }
++        if (!status)
++        {
++            memset( &file.state, 0, sizeof(file.state) );
++            file.state.magic = VIRTFS_STATE_MAGIC;
++            file.state.kind  = mark->kind;
++            file.state.flags = mark->flags;
++            file.state.guid  = mark->guid;
++            memcpy( version, mark->version, mark->version_len );
++            if (!(status = store_state( &file )))
++            {
++                set_version( file.fd, version );
++                file.st.st_mode |= S_ISVTX;
++                /* there are file systems that don't store it */
++                if (fchmod( file.fd, file.st.st_mode ) == -1) status = errno_to_status( errno );
++                else if (fstat( file.fd, &st ) == -1 || !(st.st_mode & S_ISVTX)) status = STATUS_NOT_SUPPORTED;
++                if (status) remove_state( &file );
++            }
++        }
++        if (!status && (mark->flags & VIRTFS_STATE_ROOT))
++        {
++            struct virtfs_connect params = { mark->kind, 0, mark->guid };
++
++            status = server_control( VIRTFS_ADD_ROOT, handle, &params, sizeof(params), NULL, 0, NULL, 0, NULL, NULL );
++            if (status) remove_state( &file );
++        }
++    }
++    unlock_state( &file );
++    return status;
++}
++
++static unsigned int provider_connect( HANDLE handle, int fd, const struct virtfs_connect *params, unsigned int size,
++                                      HANDLE *ret )
++{
++    struct virtfs_connect connect = *params;
++    struct virtfs_state state;
++    unsigned int status;
++
++    if ((status = get_root_state( fd, &state ))) return status;
++    if (state.kind != params->kind) return STATUS_IO_REPARSE_TAG_MISMATCH;
++    connect.guid = state.guid;
++    return server_control( VIRTFS_CONNECT, handle, &connect, sizeof(connect), params + 1, size - sizeof(*params),
++                           NULL, 0, ret, NULL );
++}
++
++
++/***********************************************************************
++ *           virtfs_fsctl
++ *
++ * What projectedfslib.dll and cldapi.dll need.
++ */
++NTSTATUS virtfs_fsctl( HANDLE handle, IO_STATUS_BLOCK *io, ULONG code, void *in_buffer, ULONG in_size,
++                       void *out_buffer, ULONG out_size )
++{
++    unsigned int status = STATUS_SUCCESS, total = 0, min_in = 0, min_out = 0;
++    enum server_fd_type type;
++    int fd, needs_close;
++    HANDLE ret;
++
++    switch (code)
++    {
++    case FSCTL_VIRTFS_MARK:        min_in = sizeof(struct virtfs_mark); break;
++    case FSCTL_VIRTFS_CONNECT:     min_in = sizeof(struct virtfs_connect); min_out = sizeof(ULONG); break;
++    case FSCTL_VIRTFS_GET_COMMAND: min_out = sizeof(struct virtfs_command); break;
++    case FSCTL_VIRTFS_COMPLETE:    min_in = sizeof(struct virtfs_complete); break;
++    case FSCTL_VIRTFS_CREATE:      min_in = sizeof(struct virtfs_item); break;
++    case FSCTL_VIRTFS_WRITE:       min_in = sizeof(struct virtfs_data); break;
++    case FSCTL_VIRTFS_UPDATE:
++    case FSCTL_VIRTFS_DELETE:
++    case FSCTL_VIRTFS_QUERY:       min_in = sizeof(struct virtfs_item); min_out = sizeof(struct virtfs_info); break;
++    case FSCTL_VIRTFS_CLEAR_CACHE: min_out = sizeof(ULONG); break;
++    default:                       return io->Status = STATUS_INVALID_DEVICE_REQUEST;
++    }
++    if (in_size < min_in || out_size < min_out) return io->Status = STATUS_INVALID_PARAMETER;
++    if ((min_in && !virtual_check_buffer_for_read( in_buffer, in_size )) ||
++        (min_out && !virtual_check_buffer_for_write( out_buffer, out_size )))
++        return io->Status = STATUS_ACCESS_VIOLATION;
++
++    switch (code)
++    {
++    case FSCTL_VIRTFS_GET_COMMAND:
++        status = server_control( VIRTFS_GET_COMMAND, handle, NULL, 0, NULL, 0, out_buffer, out_size, NULL, &total );
++        io->Information = total;
++        return io->Status = status;
++
++    case FSCTL_VIRTFS_COMPLETE:
++        io->Information = 0;
++        return io->Status = server_control( VIRTFS_COMPLETE, handle, in_buffer, in_size, NULL, 0,
++                                            NULL, 0, NULL, NULL );
++
++    case FSCTL_VIRTFS_CLEAR_CACHE:
++        status = server_control( VIRTFS_CLEAR_CACHE, handle, NULL, 0, NULL, 0, NULL, 0, NULL, &total );
++        *(ULONG *)out_buffer = total;
++        io->Information = sizeof(ULONG);
++        return io->Status = status;
++    }
++
++    if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, &type, NULL ))) return io->Status = status;
++    if (type != FD_TYPE_DIR) status = STATUS_NOT_A_DIRECTORY;
++    else switch (code)
++    {
++    case FSCTL_VIRTFS_MARK:
++        status = provider_mark( handle, fd, in_buffer );
++        break;
++    case FSCTL_VIRTFS_CONNECT:
++        if (!(status = provider_connect( handle, fd, in_buffer, in_size, &ret )))
++            *(ULONG *)out_buffer = HandleToULong( ret );
++        break;
++    case FSCTL_VIRTFS_CREATE:
++        status = provider_create( fd, in_buffer );
++        break;
++    case FSCTL_VIRTFS_WRITE:
++        status = provider_write( fd, in_buffer, in_size );
++        break;
++    case FSCTL_VIRTFS_UPDATE:
++        status = provider_update( fd, in_buffer, out_buffer );
++        break;
++    case FSCTL_VIRTFS_DELETE:
++        status = provider_delete( fd, in_buffer, out_buffer );
++        break;
++    case FSCTL_VIRTFS_QUERY:
++        status = provider_query( fd, in_buffer, out_buffer );
++        break;
++    }
++    if (needs_close) close( fd );
++    io->Information = status ? 0 : min_out;
++    return io->Status = status;
++}
+diff --git a/include/wine/virtfs.h b/include/wine/virtfs.h
+new file mode 100644
+index 00000000..7ef9d5d9
+--- /dev/null
++++ b/include/wine/virtfs.h
+@@ -0,0 +1,427 @@
++/*
++ * Directories whose contents come from a program: projected file systems and cloud files
++ *
++ * Copyright (C) 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINE_VIRTFS_H
++#define __WINE_WINE_VIRTFS_H
++
++/* This number at the end of the page with the user shared data changes whenever the list of such directories
++ * does, and is 0 while there are none. Then nothing else of this is used. */
++#define VIRTFS_SHARED_OFFSET 0xfe0
++
++/* In the options of the fd of a file: it is below such a directory. The option that programs can use here,
++ * FILE_OPEN_FOR_FREE_SPACE_QUERY, is not stored. */
++#define FD_OPTION_VIRTUAL 0x00800000
++
++enum virtfs_kind
++{
++    VIRTFS_PROJECTED = 1,   /* projectedfslib.dll */
++    VIRTFS_CLOUD     = 2    /* cldapi.dll */
++};
++
++/* State of a file or directory, in an extended attribute. What has one also has the sticky bit, so that nobody has
++ * to look for the attribute of other files. Files that don't need their provider any more have none of both. */
++
++#define VIRTFS_XATTR           "user.LSWVIRT"
++#define VIRTFS_XATTR_VERSION   "user.LSWVIRT.V"  /* what the provider wants to know about the version of a file */
++#define VIRTFS_XATTR_NAME      "user.LSWVIRT.N"  /* name at which it was created, if it has another one now */
++#define VIRTFS_XATTR_RANGES    "user.LSWVIRT.R"  /* which parts are there, if it's neither nothing nor everything */
++
++#define VIRTFS_XATTR_IDENTITY  "user.LSWVIRT.I"  /* what the provider of a cloud file calls it */
++
++#define VIRTFS_STATE_MAGIC   0x5657534c  /* "LSWV" */
++
++struct virtfs_state
++{
++    unsigned int       magic;
++    unsigned char      kind;          /* enum virtfs_kind */
++    unsigned char      dehydrated;    /* reason why the data was given up */
++    unsigned short     identity_len;  /* size of the identity that the provider has given it */
++    unsigned int       flags;         /* VIRTFS_STATE_* */
++    unsigned int       reserved;
++    GUID               guid;          /* the instance that this belongs to */
++    unsigned __int64   size;          /* size that the data is for */
++    __int64            time;          /* when the data was given up */
++};
++
++#define VIRTFS_STATE_ROOT        0x00000001
++#define VIRTFS_STATE_PLACEHOLDER 0x00000002  /* directory with more in it than on disk, or file without all data */
++#define VIRTFS_STATE_HYDRATED    0x00000004  /* file with all its data */
++#define VIRTFS_STATE_DIRTY       0x00000008  /* its attributes or times have been changed */
++#define VIRTFS_STATE_TOMBSTONE   0x00000010  /* this name has been deleted */
++/* only for cloud files */
++#define VIRTFS_STATE_IN_SYNC     0x00000100
++#define VIRTFS_STATE_PINNED      0x00000200
++#define VIRTFS_STATE_UNPINNED    0x00000400
++#define VIRTFS_STATE_EXCLUDED    0x00000800
++#define VIRTFS_STATE_ALWAYS_FULL 0x00001000
++
++/* Files that are being made have such names, programs don't see them. */
++#define VIRTFS_TEMP_PREFIX ".lswvirt-"
++
++/* commands for a provider */
++enum virtfs_command_type
++{
++    VIRTFS_CMD_CANCEL,        /* nobody waits for the command with this id any more */
++    VIRTFS_CMD_FIND,          /* create a placeholder for this name if there is something */
++    VIRTFS_CMD_ENUM,          /* list the directory */
++    VIRTFS_CMD_FETCH,         /* write a part of the file */
++    VIRTFS_CMD_POPULATE,      /* create placeholders for everything in the directory */
++    VIRTFS_CMD_NOTIFY,        /* something happens or has happened */
++    VIRTFS_CMD_VALIDATE       /* check data that has been written */
++};
++
++/* what can be told to a provider; projectedfslib.dll and cldapi.dll have other numbers for these */
++#define VIRTFS_NOTIFY_OPENED          0x00000001
++#define VIRTFS_NOTIFY_CREATED         0x00000002
++#define VIRTFS_NOTIFY_OVERWRITTEN     0x00000004
++#define VIRTFS_NOTIFY_PRE_DELETE      0x00000008
++#define VIRTFS_NOTIFY_PRE_RENAME      0x00000010
++#define VIRTFS_NOTIFY_PRE_LINK        0x00000020
++#define VIRTFS_NOTIFY_RENAMED         0x00000040
++#define VIRTFS_NOTIFY_LINKED          0x00000080
++#define VIRTFS_NOTIFY_CLOSED          0x00000100
++#define VIRTFS_NOTIFY_CLOSED_MODIFIED 0x00000200
++#define VIRTFS_NOTIFY_CLOSED_DELETED  0x00000400
++#define VIRTFS_NOTIFY_PRE_CONVERT     0x00000800
++#define VIRTFS_NOTIFY_PRE_DEHYDRATE   0x00001000
++#define VIRTFS_NOTIFY_DEHYDRATED      0x00002000
++#define VIRTFS_NOTIFY_SUPPRESS        0x80000000  /* no notifications here at all */
++
++/* flags of commands */
++#define VIRTFS_CMD_DIRECTORY      0x00000001  /* it's about a directory */
++#define VIRTFS_CMD_MODIFIED       0x00000002  /* VIRTFS_NOTIFY_CLOSED_DELETED: the file was changed as well */
++#define VIRTFS_CMD_EXPLICIT       0x00000004  /* a program has asked for the data, and not for a file */
++#define VIRTFS_CMD_FROM_OUTSIDE   0x00000008  /* rename or link: the old name isn't below the root */
++#define VIRTFS_CMD_TO_OUTSIDE     0x00000010  /* and the new name isn't */
++#define VIRTFS_CMD_TIMEOUT        0x00000020  /* VIRTFS_CMD_CANCEL: because nothing has happened for too long */
++#define VIRTFS_CMD_NOWAIT         0x00000040  /* nobody waits for an answer */
++
++/* This is followed by the names, that aren't terminated: relative to the root, with backslashes. */
++struct virtfs_command
++{
++    unsigned __int64   id;
++    unsigned int       type;          /* enum virtfs_command_type */
++    unsigned int       flags;         /* VIRTFS_CMD_* */
++    unsigned int       notify;        /* VIRTFS_NOTIFY_* */
++    unsigned int       pid;           /* program that has caused it */
++    unsigned int       tid;
++    unsigned int       name_len;      /* sizes in bytes: name */
++    unsigned int       name2_len;     /* new name, or mask for VIRTFS_CMD_ENUM */
++    unsigned int       image_len;     /* path of the program */
++    unsigned __int64   offset;        /* what is needed */
++    unsigned __int64   length;
++    unsigned __int64   opt_offset;    /* what can be useful */
++    unsigned __int64   opt_length;
++    unsigned __int64   dev;           /* the file */
++    unsigned __int64   ino;
++};
++
++/* Entry of a directory, for VIRTFS_CMD_ENUM. The next one follows after the names, at the next multiple of 8. */
++struct virtfs_entry
++{
++    unsigned int       name_len;      /* sizes in bytes */
++    unsigned int       target_len;    /* target of a symbolic link */
++    unsigned int       attributes;
++    unsigned int       reserved;
++    unsigned __int64   size;
++    __int64            creation;
++    __int64            access;
++    __int64            write;
++    __int64            change;
++};
++
++/* requests to the server */
++enum virtfs_code
++{
++    VIRTFS_GET_ROOTS,         /* out: struct virtfs_root for each of them */
++    VIRTFS_ADD_ROOT,          /* handle of the directory, in: struct virtfs_connect */
++    VIRTFS_REMOVE_ROOT,       /* handle of the directory */
++    VIRTFS_CONNECT,           /* the same as VIRTFS_ADD_ROOT, returns a handle of the connection */
++    VIRTFS_POST,              /* handle of a file or 0, in: struct virtfs_post; returns a handle for the command */
++    VIRTFS_GET_RESULT,        /* handle of a command, in: offset; out: struct virtfs_result, data */
++    VIRTFS_GET_COMMAND,       /* handle of the connection; out: struct virtfs_command */
++    VIRTFS_COMPLETE,          /* handle of the connection, in: struct virtfs_complete, data */
++    VIRTFS_CANCEL,            /* handle of a command, in: VIRTFS_CMD_* for the provider */
++    VIRTFS_CLEAR_CACHE        /* handle of the connection; returns the number of names in total */
++};
++
++struct virtfs_root
++{
++    unsigned int       id;
++    unsigned int       kind;          /* enum virtfs_kind */
++    unsigned int       pid;           /* provider, or 0 if there is none at the moment */
++    unsigned int       notify;        /* everything that it wants to know anywhere */
++    unsigned int       flags;         /* what the provider has given to VIRTFS_CONNECT */
++    unsigned int       path_len;      /* size of the Unix path that follows, up to the next multiple of 8 */
++    GUID               guid;
++};
++
++struct virtfs_connect
++{
++    unsigned int       kind;
++    unsigned int       flags;         /* VIRTFS_CONNECT_* */
++    GUID               guid;
++    unsigned int       count;         /* number of struct virtfs_mapping */
++    unsigned int       reserved;
++};
++
++#define VIRTFS_CONNECT_NEGATIVE_CACHE 0x00000001  /* remember names that don't exist */
++
++/* followed by the name */
++struct virtfs_mapping
++{
++    unsigned int       notify;        /* VIRTFS_NOTIFY_* for everything from here on */
++    unsigned int       name_len;      /* size in bytes, the next one follows at the next multiple of 8 */
++};
++
++struct virtfs_post
++{
++    unsigned int          root;       /* id of the root */
++    unsigned int          reserved;
++    struct virtfs_command cmd;
++};
++
++struct virtfs_result
++{
++    unsigned int       status;        /* STATUS_PENDING if it isn't there yet */
++    unsigned int       total;         /* size of the data */
++    unsigned int       idle;          /* milliseconds since the provider has last done something */
++    unsigned int       notify;        /* mask that the provider has chosen for the file */
++};
++
++struct virtfs_complete
++{
++    unsigned __int64   id;
++    unsigned int       status;        /* STATUS_PENDING: only more data, or a sign of life */
++    unsigned int       notify;
++};
++
++/* what projectedfslib.dll and cldapi.dll ask ntdll to do, all with a handle of the root or of something below */
++
++#define VIRTFS_DEVICE_TYPE 0x8a57u
++#define VIRTFS_CTL(func) CTL_CODE( VIRTFS_DEVICE_TYPE, func, METHOD_NEITHER, FILE_ANY_ACCESS )
++
++#define FSCTL_VIRTFS_MARK         VIRTFS_CTL( 0x800 )  /* in: struct virtfs_mark */
++#define FSCTL_VIRTFS_CONNECT      VIRTFS_CTL( 0x801 )  /* in: struct virtfs_connect, mappings; out: ULONG handle */
++#define FSCTL_VIRTFS_GET_COMMAND  VIRTFS_CTL( 0x802 )  /* handle of the connection; out: struct virtfs_command */
++#define FSCTL_VIRTFS_COMPLETE     VIRTFS_CTL( 0x803 )  /* handle of the connection; in: struct virtfs_complete, data */
++#define FSCTL_VIRTFS_CREATE       VIRTFS_CTL( 0x804 )  /* in: struct virtfs_item */
++#define FSCTL_VIRTFS_WRITE        VIRTFS_CTL( 0x805 )  /* in: struct virtfs_data */
++#define FSCTL_VIRTFS_UPDATE       VIRTFS_CTL( 0x806 )  /* in: struct virtfs_item; out: struct virtfs_info */
++#define FSCTL_VIRTFS_DELETE       VIRTFS_CTL( 0x807 )  /* in: struct virtfs_item; out: struct virtfs_info */
++#define FSCTL_VIRTFS_QUERY        VIRTFS_CTL( 0x808 )  /* in: struct virtfs_item; out: struct virtfs_info */
++#define FSCTL_VIRTFS_CLEAR_CACHE  VIRTFS_CTL( 0x809 )  /* handle of the connection; out: ULONG number of names */
++
++#define VIRTFS_VERSION_SIZE 256
++
++struct virtfs_mark
++{
++    unsigned int       kind;
++    unsigned int       flags;         /* VIRTFS_STATE_* */
++    GUID               guid;
++    unsigned int       version_len;
++    unsigned int       reserved;
++    unsigned char      version[VIRTFS_VERSION_SIZE];
++};
++
++struct virtfs_item
++{
++    unsigned int       flags;         /* VIRTFS_ITEM_* */
++    unsigned int       attributes;
++    unsigned __int64   size;
++    __int64            creation;
++    __int64            access;
++    __int64            write;
++    __int64            change;
++    ULONG64            name;          /* pointers and sizes in bytes: name relative to the handle */
++    ULONG64            target;        /* target of a symbolic link */
++    ULONG64            version;
++    unsigned int       name_len;
++    unsigned int       target_len;
++    unsigned int       version_len;
++    unsigned int       reserved;
++};
++
++#define VIRTFS_ITEM_ALLOW_DIRTY     0x0001  /* what can be lost: changed attributes and times */
++#define VIRTFS_ITEM_ALLOW_FULL      0x0002  /* changed data */
++#define VIRTFS_ITEM_ALLOW_TOMBSTONE 0x0004
++#define VIRTFS_ITEM_ALLOW_READONLY  0x0008
++
++struct virtfs_data
++{
++    unsigned __int64   id;            /* command for which this is */
++    unsigned __int64   offset;
++    ULONG64            buffer;
++    unsigned int       length;
++    unsigned int       name_len;      /* the name follows, relative to the handle */
++    unsigned __int64   dev;           /* and it has to be this file */
++    unsigned __int64   ino;
++};
++
++struct virtfs_info
++{
++    unsigned int       exists;        /* is there something on disk? */
++    unsigned int       flags;         /* VIRTFS_STATE_*, 0 if it doesn't need the provider */
++    unsigned int       failure;       /* VIRTFS_ITEM_ALLOW_* that would have been needed */
++    unsigned int       reserved;
++    GUID               guid;          /* the instance */
++    unsigned char      version[VIRTFS_VERSION_SIZE];
++};
++
++#ifdef VIRTFS_NEED_ATTRIBUTES
++
++/* Extended attributes, for the server and for ntdll. There are file systems without them, and others that have
++ * only a few kilobytes for each file. What doesn't fit there is in files in the prefix directory: their names
++ * have the number of the file that the attribute is for, and when that was made. The first argument of all these
++ * functions is a function that returns a descriptor of the prefix directory. */
++
++#define VIRTFS_STORE_DIR "virtfs.data"
++
++static const char virtfs_stored[] = "LSW:stored";  /* the real value is there */
++
++static inline void virtfs_get_store_name( int fd, const char *attr, char *buffer, size_t size )
++{
++    struct stat st;
++
++#ifdef STATX_BTIME
++    struct statx stx;
++
++    if (!statx( fd, "", AT_EMPTY_PATH, STATX_INO | STATX_BTIME, &stx ) && (stx.stx_mask & STATX_BTIME))
++    {
++        snprintf( buffer, size, "%s/%llx-%llx.%08x%s", VIRTFS_STORE_DIR, (unsigned long long)stx.stx_ino,
++                  (unsigned long long)stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec,
++                  attr + sizeof(VIRTFS_XATTR) - 1 );
++        return;
++    }
++#endif
++    if (fstat( fd, &st )) memset( &st, 0, sizeof(st) );
++    snprintf( buffer, size, "%s/%llx-%llx%s", VIRTFS_STORE_DIR, (unsigned long long)st.st_ino,
++              (unsigned long long)st.st_dev, attr + sizeof(VIRTFS_XATTR) - 1 );
++}
++
++static inline int virtfs_read_stored( int (*get_prefix_fd)(void), int fd, const char *attr, void *data, size_t size )
++{
++    int prefix, file, ret = -1;
++    char name[128];
++    struct stat st;
++
++    if ((prefix = get_prefix_fd()) == -1) return -1;
++    virtfs_get_store_name( fd, attr, name, sizeof(name) );
++    if ((file = openat( prefix, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC )) != -1)
++    {
++        if (!size) ret = fstat( file, &st ) ? -1 : st.st_size;
++        else ret = read( file, data, size );
++        close( file );
++    }
++    else if (errno == ENOENT) errno = ENODATA;
++    return ret;
++}
++
++static inline int virtfs_write_stored( int (*get_prefix_fd)(void), int fd, const char *attr, const void *data,
++                                       size_t size )
++{
++    static unsigned int counter;
++    int prefix, file, ret = -1;
++    char name[128], temp[128];
++
++    if ((prefix = get_prefix_fd()) == -1) return -1;
++    virtfs_get_store_name( fd, attr, name, sizeof(name) );
++    snprintf( temp, sizeof(temp), "%s/new-%x-%x", VIRTFS_STORE_DIR, getpid(),
++              __atomic_add_fetch( &counter, 1, __ATOMIC_SEQ_CST ));
++    if ((file = openat( prefix, temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600 )) == -1 && errno == ENOENT)
++    {
++        mkdirat( prefix, VIRTFS_STORE_DIR, 0700 );
++        file = openat( prefix, temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600 );
++    }
++    if (file == -1) return -1;
++    if (write( file, data, size ) == size) ret = renameat( prefix, temp, prefix, name );
++    close( file );
++    if (ret == -1) unlinkat( prefix, temp, 0 );
++    return ret;
++}
++
++static inline void virtfs_remove_stored( int (*get_prefix_fd)(void), int fd, const char *attr )
++{
++    int prefix = get_prefix_fd();
++    char name[128];
++
++    if (prefix == -1 || faccessat( prefix, VIRTFS_STORE_DIR, F_OK, 0 )) return;
++    virtfs_get_store_name( fd, attr, name, sizeof(name) );
++    unlinkat( prefix, name, 0 );
++}
++
++static inline int virtfs_getxattr( int (*get_prefix_fd)(void), int fd, const char *attr, void *data, size_t size )
++{
++#ifdef HAVE_SYS_XATTR_H
++    char marker[sizeof(virtfs_stored)];
++    int ret, stored;
++
++#ifdef XATTR_ADDITIONAL_OPTIONS
++    ret = fgetxattr( fd, attr, data, size, 0, 0 );
++    if (ret == sizeof(marker) && fgetxattr( fd, attr, marker, sizeof(marker), 0, 0 ) != ret) return ret;
++#else
++    ret = fgetxattr( fd, attr, data, size );
++    if (ret == sizeof(marker) && fgetxattr( fd, attr, marker, sizeof(marker) ) != ret) return ret;
++#endif
++    if (ret == -1 && errno != ENOTSUP) return -1;
++    if (ret != -1 && (ret != sizeof(marker) || memcmp( marker, virtfs_stored, sizeof(marker) ))) return ret;
++    stored = virtfs_read_stored( get_prefix_fd, fd, attr, data, size );
++    return stored == -1 ? ret : stored;
++#else
++    return virtfs_read_stored( get_prefix_fd, fd, attr, data, size );
++#endif
++}
++
++static inline int virtfs_setxattr( int (*get_prefix_fd)(void), int fd, const char *attr, const void *data, size_t size )
++{
++#ifdef HAVE_SYS_XATTR_H
++#ifdef XATTR_ADDITIONAL_OPTIONS
++    if (!fsetxattr( fd, attr, data, size, 0, 0 )) return 0;
++#else
++    if (!fsetxattr( fd, attr, data, size, 0 )) return 0;
++#endif
++    if (errno != ENOTSUP && errno != ENOSPC && errno != E2BIG && errno != ERANGE) return -1;
++    if (errno != ENOTSUP)
++    {
++#ifdef XATTR_ADDITIONAL_OPTIONS
++        if (fsetxattr( fd, attr, virtfs_stored, sizeof(virtfs_stored), 0, 0 )) return -1;
++#else
++        if (fsetxattr( fd, attr, virtfs_stored, sizeof(virtfs_stored), 0 )) return -1;
++#endif
++    }
++#endif
++    return virtfs_write_stored( get_prefix_fd, fd, attr, data, size );
++}
++
++static inline void virtfs_removexattr( int (*get_prefix_fd)(void), int fd, const char *attr )
++{
++#ifdef HAVE_SYS_XATTR_H
++#ifdef XATTR_ADDITIONAL_OPTIONS
++    fremovexattr( fd, attr, 0 );
++#else
++    fremovexattr( fd, attr );
++#endif
++#endif
++    virtfs_remove_stored( get_prefix_fd, fd, attr );
++}
++
++#endif  /* VIRTFS_NEED_ATTRIBUTES */
++
++#endif  /* __WINE_WINE_VIRTFS_H */
+diff --git a/server/Makefile.in b/server/Makefile.in
+index 73b62214..676cf727 100644
+--- a/server/Makefile.in
++++ b/server/Makefile.in
+@@ -50,6 +50,7 @@ SOURCES = \
+ 	transaction.c \
+ 	unicode.c \
+ 	user.c \
++	virtfs.c \
+ 	wfp.c \
+ 	window.c \
+ 	wineserver.de.UTF-8.man.in \
+diff --git a/server/async.c b/server/async.c
+index 479fb9ce..39128fbf 100644
+--- a/server/async.c
++++ b/server/async.c
+@@ -902,6 +902,8 @@ void cancel_terminating_thread_asyncs( struct thread *thread )
+     struct process *process = thread->process;
+     struct async *async;
+ 
++    virtfs_cancel_thread( thread );
++
+ restart:
+     LIST_FOR_EACH_ENTRY( async, &process->asyncs, struct async, process_entry )
+     {
+@@ -1046,7 +1048,7 @@ DECL_HANDLER(cancel_sync)
+ 
+     if (thread)
+     {
+-        if (!cancel_blocking( current->process, thread, req->iosb ))
++        if (!cancel_blocking( current->process, thread, req->iosb ) && !virtfs_cancel_thread( thread ))
+             set_error( STATUS_NOT_FOUND );
+         release_object( thread );
+     }
+diff --git a/server/change.c b/server/change.c
+index 390e372e..11309a25 100644
+--- a/server/change.c
++++ b/server/change.c
+@@ -48,6 +48,7 @@
+ #include "process.h"
+ #include "security.h"
+ #include "winternl.h"
++#include "wine/virtfs.h"
+ 
+ /* dnotify support */
+ 
+@@ -798,6 +799,22 @@ static int prepend( char **path, const char *segment )
+     return 1;
+ }
+ 
++/* is it a file that programs don't see? */
++static int is_hidden_name( struct inode *inode, const char *name )
++{
++    char *path = inode_get_path( inode, strlen(name) );
++    int ret = 0;
++
++    if (path)
++    {
++        size_t len = strlen( path );
++        strcpy( path + len, name );
++        if (is_virtfs_hidden_file( AT_FDCWD, path )) ret = 1;
++        free( path );
++    }
++    return ret;
++}
++
+ static void inotify_notify_all( struct inotify_event *ie )
+ {
+     unsigned int filter, action;
+@@ -813,7 +830,22 @@ static void inotify_notify_all( struct inotify_event *ie )
+     }
+ 
+     filter = filter_from_event( ie );
+-    
++
++    if (has_virtfs_roots() && ie->len)
++    {
++        static uint32_t hidden_cookie;
++
++        if (!strncmp( ie->name, VIRTFS_TEMP_PREFIX, sizeof(VIRTFS_TEMP_PREFIX) - 1 ))
++        {
++            if (ie->mask & IN_MOVED_FROM) hidden_cookie = ie->cookie;
++            return;
++        }
++        if ((ie->mask & IN_MOVED_TO) && ie->cookie == hidden_cookie)
++            ie->mask = (ie->mask & ~IN_MOVED_TO) | IN_CREATE;  /* nobody has seen the old name */
++        if ((ie->mask & (IN_CREATE | IN_ATTRIB)) && !(ie->mask & IN_ISDIR) && is_hidden_name( inode, ie->name ))
++            return;
++    }
++
+     if (ie->mask & IN_CREATE)
+     {
+         if (ie->mask & IN_ISDIR)
+diff --git a/server/fd.c b/server/fd.c
+index 7f6f9c92..8997060a 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -102,12 +102,14 @@
+ #include "handle.h"
+ #include "process.h"
+ #include "request.h"
++#include "unicode.h"
+ 
+ #include "winternl.h"
+ #include "winioctl.h"
+ #include "ddk/ntifs.h"
+ #include "ddk/wdm.h"
+ #include "wine/fd_shm.h"
++#include "wine/virtfs.h"
+ 
+ #if defined(HAVE_SYS_EPOLL_H) && defined(HAVE_EPOLL_CREATE)
+ # include <sys/epoll.h>
+@@ -170,6 +172,7 @@ struct fd
+     apc_param_t          comp_key;    /* completion key to set in completion events */
+     unsigned int         comp_flags;  /* completion flags */
+     struct object       *section;     /* section of a driver that this is a part of */
++    struct virtfs_watch *watch;       /* for the provider of a virtual directory */
+ };
+ 
+ static void fd_dump( struct object *obj, int verbose );
+@@ -1151,6 +1154,7 @@ static void unlink_closed_fd( struct inode *inode, struct closed_fd *fd )
+     /* make sure it is still the same file */
+     if (!stat( fd->unix_name, &st ) && st.st_dev == inode->device->dev && st.st_ino == inode->ino)
+     {
++        if (unlink_virtfs_file( fd->unix_name, S_ISDIR(st.st_mode) )) return;
+         if (S_ISDIR(st.st_mode)) rmdir( fd->unix_name );
+         else unlink( fd->unix_name );
+     }
+@@ -1926,6 +1930,11 @@ static void fd_destroy( struct object *obj )
+ 
+     if (fd->map_addr) free_map_addr( fd->map_addr, fd->map_size );
+     if (fd->completion) release_object( fd->completion );
++    if (fd->watch)
++    {
++        int deleted = fd->closed && (fd->closed->disp_flags & FILE_DISPOSITION_DELETE);
++        close_virtfs_watch( fd->watch, fd->unix_fd, !!(fd->access & FILE_UNIX_WRITE_ACCESS), deleted );
++    }
+     remove_fd_locks( fd );
+     list_remove( &fd->inode_entry );
+     if (fd->poll_index != -1) remove_poll_user( fd, fd->poll_index );
+@@ -2084,6 +2093,7 @@ static struct fd *alloc_fd_object(void)
+     fd->completion = NULL;
+     fd->comp_flags = 0;
+     fd->section    = NULL;
++    fd->watch      = NULL;
+     init_async_queue( &fd->read_q );
+     init_async_queue( &fd->write_q );
+     init_async_queue( &fd->wait_q );
+@@ -2131,6 +2141,7 @@ struct fd *alloc_pseudo_fd( const struct fd_ops *fd_user_ops, struct object *use
+     fd->completion = NULL;
+     fd->comp_flags = 0;
+     fd->section    = NULL;
++    fd->watch      = NULL;
+     fd->no_fd_status = STATUS_BAD_DEVICE_TYPE;
+     init_async_queue( &fd->read_q );
+     init_async_queue( &fd->write_q );
+@@ -2329,7 +2340,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+     struct closed_fd *closed_fd;
+     struct fd *fd;
+     int root_fd = -1;
+-    int rw_mode, writes_data;
++    int rw_mode, writes_data, had_tombstone = 0;
+     char *path;
+ 
+     if (((options & FILE_DELETE_ON_CLOSE) && !(access & DELETE)) ||
+@@ -2341,7 +2352,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+ 
+     if (!(fd = alloc_fd_object())) return NULL;
+ 
+-    fd->options = options;
++    fd->options = options & ~FD_OPTION_VIRTUAL;
+     if (!(closed_fd = mem_alloc( sizeof(*closed_fd) )))
+     {
+         release_object( fd );
+@@ -2359,6 +2370,8 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+         }
+     }
+ 
++    if (flags & O_CREAT) had_tombstone = remove_virtfs_tombstone( name );
++
+     /* create the directory if needed */
+     if ((options & FILE_DIRECTORY_FILE) && (flags & O_CREAT))
+     {
+@@ -2464,6 +2477,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+                 free( path );
+         }
+ 
++        fd->options |= get_virtfs_fd_options( fd->unix_name );
+         closed_fd->unix_fd = fd->unix_fd;
+         closed_fd->unix_name = fd->unix_name;
+         closed_fd->disp_flags = 0;
+@@ -2547,6 +2561,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+ error:
+     release_object( fd );
+     free( closed_fd );
++    if (had_tombstone && faccessat( AT_FDCWD, name, F_OK, 0 )) leave_virtfs_tombstone( name );
+     if (root_fd != -1) fchdir( server_dir_fd ); /* go back to the server dir */
+     return NULL;
+ }
+@@ -2650,13 +2665,29 @@ int can_close_fd_late( struct fd *fd )
+     if (!fd->inode || fd->inode->device->removable || fd->section || (fd->access & DELETE)) return 0;
+     if (!list_empty( &fd->locks ) || !list_empty( &fd->inode->closed )) return 0;
+     if (async_queued( &fd->read_q ) || async_queued( &fd->write_q ) || async_queued( &fd->wait_q )) return 0;
+-    if (has_file_filters()) return 0;
++    if (has_file_filters() || has_virtfs_roots()) return 0;
+     LIST_FOR_EACH_ENTRY( other, &fd->inode->open, struct fd, inode_entry )
+         if (other->closed->disp_flags & FILE_DISPOSITION_DELETE) return 0;
+ 
+     return (flags = fcntl( fd->unix_fd, F_GETFL )) != -1 && (flags & O_ACCMODE) == O_RDONLY;
+ }
+ 
++/* real Unix name of the file, for the code that takes care of virtual directories */
++const char *get_fd_unix_name( struct fd *fd )
++{
++    return fd->unix_name;
++}
++
++struct virtfs_watch *get_fd_watch( struct fd *fd )
++{
++    return fd->watch;
++}
++
++void set_fd_watch( struct fd *fd, struct virtfs_watch *watch )
++{
++    fd->watch = watch;
++}
++
+ /* the file holds the contents of a file of a driver, which is told when it's not used any more */
+ void set_fd_section( struct fd *fd, struct object *section, WCHAR *nt_name, data_size_t len )
+ {
+@@ -2847,6 +2878,7 @@ static int is_dir_empty( int fd )
+     while (empty && (de = readdir( dir )))
+     {
+         if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
++        if (is_virtfs_hidden_file( dirfd( dir ), de->d_name )) continue;
+         empty = 0;
+     }
+     closedir( dir );
+@@ -3281,8 +3313,7 @@ void default_fd_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+ }
+ 
+ /* same as get_handle_obj but retrieve the struct fd associated to the object */
+-static struct fd *get_handle_fd_obj( struct process *process, obj_handle_t handle,
+-                                     unsigned int access )
++struct fd *get_handle_fd_obj( struct process *process, obj_handle_t handle, unsigned int access )
+ {
+     struct fd *fd = NULL;
+     struct object *obj;
+@@ -3419,6 +3450,26 @@ static int remove_other_name( struct fd *fd, const char *name )
+     return !linkat( AT_FDCWD, proc_name, AT_FDCWD, name, AT_SYMLINK_FOLLOW );
+ }
+ 
++/* does the file stay in its directory, and get the same name with other letters? */
++static int is_case_change( struct fd *fd, struct fd *root, struct unicode_str nt_name )
++{
++    data_size_t old_len, new_len, old_pos, new_pos, len;
++    WCHAR *name = dup_nt_name( root, nt_name, &len );
++    int ret = 0;
++
++    if (name && fd->nt_name)
++    {
++        old_len = fd->nt_namelen / sizeof(WCHAR);
++        new_len = len / sizeof(WCHAR);
++        for (old_pos = old_len; old_pos && fd->nt_name[old_pos - 1] != '\\'; old_pos--) /* nothing */;
++        for (new_pos = new_len; new_pos && name[new_pos - 1] != '\\'; new_pos--) /* nothing */;
++        ret = old_len - old_pos == new_len - new_pos && old_pos == new_pos &&
++              !memicmp_strW( fd->nt_name, name, len );
++    }
++    free( name );
++    return ret;
++}
++
+ /* set new name for the fd */
+ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, data_size_t len,
+                          struct unicode_str nt_name, int create_link, unsigned int flags )
+@@ -3428,7 +3479,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
+     struct fd *other;
+     char *name, *old_name;
+     const unsigned int replace = flags & FILE_RENAME_REPLACE_IF_EXISTS;
+-    int is_link, is_open, same_file = 0;
++    int is_link, is_open, same_file = 0, had_tombstone = 0;
+ 
+     if (!fd->inode || !fd->unix_name)
+     {
+@@ -3473,6 +3524,8 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
+         goto failed;
+     }
+ 
++    had_tombstone = remove_virtfs_tombstone( name );
++
+     if (!stat( name, &st ))
+     {
+         if (!fstat( fd->unix_fd, &st2 ) && st.st_ino == st2.st_ino && st.st_dev == st2.st_dev)
+@@ -3534,7 +3587,10 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
+     if (create_link)
+     {
+         if (link( fd->unix_name, name ))
++        {
+             file_set_error();
++            goto failed;
++        }
+         free( name );
+         return;
+     }
+@@ -3572,6 +3628,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
+ 
+     /* the file may have been opened several times, by the same name */
+     old_name = fd->unix_name;
++    if (!is_case_change( fd, root, nt_name )) leave_virtfs_tombstone( old_name );
+     LIST_FOR_EACH_ENTRY( other, &fd->inode->open, struct fd, inode_entry )
+     {
+         if (other == fd || !other->unix_name || strcmp( other->unix_name, old_name )) continue;
+@@ -3584,6 +3641,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
+     free( fd->nt_name );
+     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
+     fd->closed->unix_name = fd->unix_name = realpath( name, NULL );
++    if (has_virtfs_roots() && fd->unix_name) rename_virtfs_roots( old_name, fd->unix_name );
+     free( old_name );
+     free( name );
+     if (!fd->unix_name)
+@@ -3591,6 +3649,7 @@ static void set_fd_name( struct fd *fd, struct fd *root, const char *nameptr, da
+     return;
+ 
+ failed:
++    if (had_tombstone && faccessat( AT_FDCWD, name, F_OK, 0 )) leave_virtfs_tombstone( name );
+     free( name );
+ }
+ 
+diff --git a/server/file.h b/server/file.h
+index c2c24555..7200adf3 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -153,6 +153,26 @@ extern timeout_t current_time;
+ extern timeout_t monotonic_time;
+ extern struct _KUSER_SHARED_DATA *user_shared_data;
+ 
++/* files below directories with a provider, see virtfs.c */
++
++struct virtfs_watch;
++
++extern void init_virtfs(void);
++extern int has_virtfs_roots(void);
++extern int virtfs_cancel_thread( struct thread *thread );
++extern unsigned int get_virtfs_fd_options( const char *unix_name );
++extern int remove_virtfs_tombstone( const char *path );
++extern void leave_virtfs_tombstone( const char *path );
++extern void rename_virtfs_roots( const char *old, const char *new );
++extern int is_virtfs_hidden_file( int dir_fd, const char *name );
++extern int unlink_virtfs_file( const char *path, int is_dir );
++extern void close_virtfs_watch( struct virtfs_watch *watch, int unix_fd, int writable, int deleted );
++extern void free_virtfs_watch( struct virtfs_watch *watch );
++extern const char *get_fd_unix_name( struct fd *fd );
++extern struct fd *get_handle_fd_obj( struct process *process, obj_handle_t handle, unsigned int access );
++extern struct virtfs_watch *get_fd_watch( struct fd *fd );
++extern void set_fd_watch( struct fd *fd, struct virtfs_watch *watch );
++
+ #define TICKS_PER_SEC 10000000
+ 
+ typedef void (*timeout_callback)( void *private );
+diff --git a/server/mapping.c b/server/mapping.c
+index c88cb1c7..ef1054a7 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -1732,7 +1732,11 @@ struct object *create_user_data_mapping( struct object *root, const struct unico
+     if (!(mapping = create_mapping( root, name, attr, sizeof(KUSER_SHARED_DATA),
+                                     SEC_COMMIT, 0, FILE_READ_DATA | FILE_WRITE_DATA, sd ))) return NULL;
+     ptr = mmap( NULL, mapping->size, PROT_WRITE, MAP_SHARED, get_unix_fd( mapping->fd ), 0 );
+-    if (ptr != MAP_FAILED) user_shared_data = ptr;
++    if (ptr != MAP_FAILED)
++    {
++        user_shared_data = ptr;
++        init_virtfs();
++    }
+     return &mapping->obj;
+ }
+ 
+diff --git a/server/protocol.def b/server/protocol.def
+index 0185f622..b5f8f0c1 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -5433,3 +5433,15 @@ enum fsync_type
+     obj_handle_t     wait;      /* handle to wait on */
+     unsigned int     options;   /* options of the file */
+ @END
++
++
++/* Control directories whose contents come from a program, see wine/virtfs.h */
++@REQ(virtfs_control)
++    unsigned int code;          /* VIRTFS_* */
++    obj_handle_t handle;        /* depends on the code */
++    VARARG(in,bytes);
++@REPLY
++    obj_handle_t handle;
++    data_size_t  total;         /* size that the reply has or needs */
++    VARARG(out,bytes);
++@END
+diff --git a/server/virtfs.c b/server/virtfs.c
+new file mode 100644
+index 00000000..b29b7c30
+--- /dev/null
++++ b/server/virtfs.c
+@@ -0,0 +1,1453 @@
++/*
++ * Server-side support for directories whose contents come from a program
++ *
++ * Copyright (C) 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * The server knows the directories (roots), and which program is connected to them as their provider.
++ * Clients that miss a file, or data of a file, post a command for the provider and wait until it is
++ * complete; the server only keeps the queue, and never waits itself. When the provider goes away
++ * everybody gets an answer at once.
++ *
++ * What is on disk is up to the clients and the provider, except for names that get deleted: to stay
++ * deleted they are replaced by a small file, the tombstone, and it's the server that deletes files.
++ *
++ * The list of roots is in a file in the prefix directory. Without that nothing of this does anything.
++ */
++
++#include "config.h"
++
++#include <assert.h>
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <unistd.h>
++#ifdef HAVE_SYS_XATTR_H
++#include <sys/xattr.h>
++#endif
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++
++#include "object.h"
++#include "file.h"
++#include "handle.h"
++#include "process.h"
++#include "thread.h"
++#include "request.h"
++#include "security.h"
++#include "unicode.h"
++#define VIRTFS_NEED_ATTRIBUTES
++#include "wine/virtfs.h"
++
++#define ROOTS_FILE       "virtfs.roots"
++#define MAX_RESULT_SIZE  (128 * 1024 * 1024)
++#define MISSING_HASH     1021
++#define MAX_MISSING      65536
++
++struct instance;
++
++struct root
++{
++    struct list       entry;
++    unsigned int      id;
++    unsigned int      kind;
++    GUID              guid;
++    char             *path;       /* real Unix path */
++    size_t            path_len;
++    struct instance  *instance;   /* connection of the provider */
++};
++
++struct mapping
++{
++    unsigned int      notify;
++    data_size_t       name_len;
++    WCHAR            *name;
++};
++
++/* something that the provider has to fetch */
++struct message
++{
++    struct list           entry;
++    struct command       *command;  /* who waits for the answer, if somebody does */
++    data_size_t           size;
++    struct virtfs_command cmd;      /* with the names behind */
++};
++
++/* a name that the provider doesn't have */
++struct missing_name
++{
++    struct missing_name  *next;
++    data_size_t           len;
++    WCHAR                 name[1];
++};
++
++struct instance
++{
++    struct object     obj;
++    struct object    *sync;       /* signaled while there are messages */
++    struct root      *root;
++    process_id_t      pid;
++    unsigned int      flags;
++    unsigned int      notify;     /* all that is in the mappings */
++    timeout_t         activity;   /* when the provider has last done something */
++    struct list       messages;
++    struct list       commands;   /* commands that aren't complete */
++    struct list       watches;    /* files that the provider hears of when they are closed */
++    unsigned int      count;
++    struct mapping   *mappings;
++    unsigned int      missing_count;
++    struct missing_name **missing;  /* hash table, if the provider wants to have one */
++};
++
++struct command
++{
++    struct object     obj;
++    struct object    *sync;       /* signaled when it's complete */
++    struct list       entry;
++    struct instance  *instance;   /* NULL when it's complete */
++    struct message   *message;    /* NULL if the provider has it already */
++    struct message   *copy;       /* what is needed to cancel it, or to find the same command again */
++    struct fd        *fd;         /* file of a notification */
++    unsigned int      status;
++    unsigned int      notify;
++    char             *data;
++    data_size_t       size;
++    data_size_t       allocated;
++};
++
++/* file with a provider that wants to know about its end */
++struct virtfs_watch
++{
++    struct list       entry;
++    struct instance  *instance;
++    unsigned int      notify;
++    unsigned int      pid;
++    int               is_dir;
++    struct stat       st;
++    data_size_t       name_len;
++    WCHAR             name[1];
++};
++
++static struct list roots = LIST_INIT( roots );
++static unsigned int last_root;
++static unsigned int generation;
++static unsigned __int64 last_command;
++
++static void instance_dump( struct object *obj, int verbose );
++static struct object *instance_get_sync( struct object *obj );
++static void instance_destroy( struct object *obj );
++
++static const struct object_ops instance_ops =
++{
++    sizeof(struct instance),   /* size */
++    &no_type,                  /* type */
++    instance_dump,             /* dump */
++    NULL,                      /* add_queue */
++    NULL,                      /* remove_queue */
++    NULL,                      /* signaled */
++    NULL,                      /* satisfied */
++    no_signal,                 /* signal */
++    no_get_fd,                 /* get_fd */
++    instance_get_sync,         /* get_sync */
++    default_map_access,        /* map_access */
++    default_get_sd,            /* get_sd */
++    default_set_sd,            /* set_sd */
++    no_get_full_name,          /* get_full_name */
++    no_lookup_name,            /* lookup_name */
++    no_link_name,              /* link_name */
++    NULL,                      /* unlink_name */
++    no_open_file,              /* open_file */
++    no_kernel_obj_list,        /* get_kernel_obj_list */
++    no_close_handle,           /* close_handle */
++    instance_destroy           /* destroy */
++};
++
++static void command_dump( struct object *obj, int verbose );
++static struct object *command_get_sync( struct object *obj );
++static void command_destroy( struct object *obj );
++
++static const struct object_ops command_ops =
++{
++    sizeof(struct command),    /* size */
++    &no_type,                  /* type */
++    command_dump,              /* dump */
++    NULL,                      /* add_queue */
++    NULL,                      /* remove_queue */
++    NULL,                      /* signaled */
++    NULL,                      /* satisfied */
++    no_signal,                 /* signal */
++    no_get_fd,                 /* get_fd */
++    command_get_sync,          /* get_sync */
++    default_map_access,        /* map_access */
++    default_get_sd,            /* get_sd */
++    default_set_sd,            /* set_sd */
++    no_get_full_name,          /* get_full_name */
++    no_lookup_name,            /* lookup_name */
++    no_link_name,              /* link_name */
++    NULL,                      /* unlink_name */
++    no_open_file,              /* open_file */
++    no_kernel_obj_list,        /* get_kernel_obj_list */
++    no_close_handle,           /* close_handle */
++    command_destroy            /* destroy */
++};
++
++
++/* the state of files */
++
++static int get_prefix_fd(void)
++{
++    return config_dir_fd;
++}
++
++static int get_fd_state( int fd, struct virtfs_state *state )
++{
++    return virtfs_getxattr( get_prefix_fd, fd, VIRTFS_XATTR, state, sizeof(*state) ) == sizeof(*state) &&
++           state->magic == VIRTFS_STATE_MAGIC;
++}
++
++static int get_state( const char *path, struct virtfs_state *state )
++{
++    struct stat st;
++    int fd, ret;
++
++    if (lstat( path, &st ) || !(st.st_mode & S_ISVTX) || (!S_ISREG( st.st_mode ) && !S_ISDIR( st.st_mode ))) return 0;
++    if ((fd = open( path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1) return 0;
++    ret = get_fd_state( fd, state );
++    close( fd );
++    return ret;
++}
++
++static int set_state( int fd, const struct virtfs_state *state )
++{
++    return !virtfs_setxattr( get_prefix_fd, fd, VIRTFS_XATTR, state, sizeof(*state) );
++}
++
++/* nothing of a file that is going away has to stay in the prefix */
++static void forget_file( int fd )
++{
++    static const char *const names[] = { VIRTFS_XATTR, VIRTFS_XATTR_VERSION, VIRTFS_XATTR_NAME,
++                                         VIRTFS_XATTR_RANGES, VIRTFS_XATTR_IDENTITY };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(names); i++) virtfs_remove_stored( get_prefix_fd, fd, names[i] );
++}
++
++/* open a file that is going to be deleted, if there is something to forget */
++static int open_special_file( const char *path )
++{
++    struct stat st;
++
++    if (lstat( path, &st ) || !(st.st_mode & S_ISVTX) || (!S_ISREG( st.st_mode ) && !S_ISDIR( st.st_mode ))) return -1;
++    return open( path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC );
++}
++
++/* a file in the directory has been deleted, so it isn't as the provider has made it any more */
++static void set_dirty( const char *path, struct virtfs_state *state )
++{
++    int fd;
++
++    if (state->flags & VIRTFS_STATE_DIRTY) return;
++    if ((fd = open( path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC )) == -1) return;
++    state->flags |= VIRTFS_STATE_DIRTY;
++    set_state( fd, state );
++    close( fd );
++}
++
++static int is_tombstone( const char *path )
++{
++    struct virtfs_state state;
++    struct stat st;
++
++    return !lstat( path, &st ) && S_ISREG( st.st_mode ) && (st.st_mode & S_ISVTX) && !st.st_size &&
++           get_state( path, &state ) && (state.flags & VIRTFS_STATE_TOMBSTONE);
++}
++
++/* the name of the directory that a file is in */
++static char *get_parent_dir( const char *path )
++{
++    const char *end = strrchr( path, '/' );
++    char *ret;
++
++    if (!end) return strdup( "." );
++    if (end == path) end++;
++    if (!(ret = malloc( end - path + 1 ))) return NULL;
++    memcpy( ret, path, end - path );
++    ret[end - path] = 0;
++    return ret;
++}
++
++/* do the contents of the directory with this file come from a provider that doesn't know what is deleted? */
++static int is_projected_name( const char *path, struct virtfs_state *state )
++{
++    char *dir = get_parent_dir( path );
++    int ret = dir && get_state( dir, state ) && state->kind == VIRTFS_PROJECTED &&
++              (state->flags & (VIRTFS_STATE_ROOT | VIRTFS_STATE_PLACEHOLDER));
++    free( dir );
++    return ret;
++}
++
++/* Make a name stay deleted. The file appears at once with its state, or not at all. */
++static void create_tombstone( const char *path, struct virtfs_state *parent )
++{
++    static unsigned int counter;
++    struct virtfs_state state = { VIRTFS_STATE_MAGIC, parent->kind };
++    char *dir, *temp;
++    size_t len;
++    int fd;
++
++    state.flags = VIRTFS_STATE_TOMBSTONE;
++    state.guid  = parent->guid;
++
++    if (!(dir = get_parent_dir( path ))) return;
++    set_dirty( dir, parent );
++    len = strlen( dir ) + sizeof(VIRTFS_TEMP_PREFIX) + 32;
++    if (!(temp = malloc( len ))) goto done;
++    snprintf( temp, len, "%s/%s%x-%x", dir, VIRTFS_TEMP_PREFIX, getpid(), ++counter );
++
++    if ((fd = open( temp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600 )) == -1) goto done;
++    if (set_state( fd, &state ) && !fchmod( fd, S_ISVTX | S_IRUSR ))
++    {
++        /* reparse points have another name, but they are looked for after this one */
++        len = strlen( path );
++        if (path[len - 1] == '?')
++        {
++            char *name = strdup( path );
++            if (name)
++            {
++                name[len - 1] = 0;
++                link( temp, name );
++                free( name );
++            }
++        }
++        else link( temp, path );
++    }
++    unlink( temp );
++    close( fd );
++done:
++    free( temp );
++    free( dir );
++}
++
++
++/* roots */
++
++static void stop_instance( struct instance *instance );
++
++static int is_root_used( const char *path )
++{
++    struct virtfs_state state;
++
++    return get_state( path, &state ) && (state.flags & VIRTFS_STATE_ROOT);
++}
++
++static struct root *find_root( const char *path )
++{
++    size_t len = strlen( path );
++    struct root *root;
++
++    LIST_FOR_EACH_ENTRY( root, &roots, struct root, entry )
++        if (root->path_len == len && !memcmp( root->path, path, len )) return root;
++    return NULL;
++}
++
++static struct root *find_root_by_id( unsigned int id )
++{
++    struct root *root;
++
++    LIST_FOR_EACH_ENTRY( root, &roots, struct root, entry ) if (root->id == id) return root;
++    return NULL;
++}
++
++static struct root *find_containing_root( const char *path )
++{
++    struct root *root, *ret = NULL;
++
++    LIST_FOR_EACH_ENTRY( root, &roots, struct root, entry )
++    {
++        if (strncmp( root->path, path, root->path_len )) continue;
++        if (path[root->path_len] && path[root->path_len] != '/') continue;
++        if (!ret || ret->path_len < root->path_len) ret = root;
++    }
++    return ret;
++}
++
++/* tell all programs that they have to get the list again */
++static void update_generation(void)
++{
++    if (!++generation) generation++;
++    if (user_shared_data)
++        __atomic_store_n( (unsigned int *)((char *)user_shared_data + VIRTFS_SHARED_OFFSET),
++                          list_empty( &roots ) ? 0 : generation, __ATOMIC_SEQ_CST );
++}
++
++static struct root *add_root( unsigned int kind, const GUID *guid, const char *path )
++{
++    struct root *root;
++
++    if (!(root = mem_alloc( sizeof(*root) ))) return NULL;
++    if (!(root->path = strdup( path )))
++    {
++        free( root );
++        set_error( STATUS_NO_MEMORY );
++        return NULL;
++    }
++    root->id       = ++last_root;
++    root->kind     = kind;
++    root->guid     = *guid;
++    root->path_len = strlen( path );
++    root->instance = NULL;
++    if (list_empty( &roots )) keep_all_late_handles();  /* the providers have to know when files are closed */
++    list_add_tail( &roots, &root->entry );
++    return root;
++}
++
++static void free_root( struct root *root )
++{
++    if (root->instance) stop_instance( root->instance );
++    list_remove( &root->entry );
++    free( root->path );
++    free( root );
++}
++
++/* the prefix can be moved or copied, so the names in it are relative */
++static char *get_config_path(void)
++{
++    char *ret = NULL;
++
++    if (fchdir( config_dir_fd ) == -1) return NULL;
++    ret = realpath( ".", NULL );
++    fchdir( server_dir_fd );
++    return ret;
++}
++
++static void save_roots(void)
++{
++    char *config = get_config_path();
++    size_t config_len = config ? strlen( config ) : 0;
++    const unsigned char *p;
++    struct root *root;
++    FILE *file;
++    int fd, ok;
++
++    if (list_empty( &roots )) unlinkat( config_dir_fd, ROOTS_FILE, 0 );
++    else if ((fd = openat( config_dir_fd, ROOTS_FILE ".new", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600 )) != -1)
++    {
++        if (!(file = fdopen( fd, "w" ))) close( fd );
++        else
++        {
++            LIST_FOR_EACH_ENTRY( root, &roots, struct root, entry )
++            {
++                const unsigned char *id = (const unsigned char *)&root->guid;
++                const char *path = root->path;
++                unsigned int i;
++
++                fprintf( file, "%u ", root->kind );
++                for (i = 0; i < sizeof(root->guid); i++) fprintf( file, "%02x", id[i] );
++                fputc( ' ', file );
++                if (config && root->path_len > config_len && !memcmp( path, config, config_len ) &&
++                    path[config_len] == '/')
++                    path += config_len + 1;
++                for (p = (const unsigned char *)path; *p; p++)
++                {
++                    if (*p < ' ' || *p == '%') fprintf( file, "%%%02x", *p );
++                    else fputc( *p, file );
++                }
++                fputc( '\n', file );
++            }
++            ok = !fflush( file ) && !fsync( fd );
++            if (!fclose( file ) && ok) renameat( config_dir_fd, ROOTS_FILE ".new", config_dir_fd, ROOTS_FILE );
++        }
++    }
++    free( config );
++}
++
++static void load_roots(void)
++{
++    char *line = NULL, *config = NULL, *path;
++    size_t size = 0;
++    ssize_t len;
++    FILE *file;
++    int fd;
++
++    if ((fd = openat( config_dir_fd, ROOTS_FILE, O_RDONLY | O_CLOEXEC )) == -1) return;
++    if (!(file = fdopen( fd, "r" )))
++    {
++        close( fd );
++        return;
++    }
++    config = get_config_path();
++    while ((len = getline( &line, &size, file )) != -1)
++    {
++        unsigned int kind, i, byte;
++        unsigned char id[sizeof(GUID)];
++        char *p = line, *out;
++        GUID guid;
++
++        if (len && line[len - 1] == '\n') line[len - 1] = 0;
++        kind = strtoul( p, &p, 10 );
++        if ((kind != VIRTFS_PROJECTED && kind != VIRTFS_CLOUD) || *p++ != ' ') continue;
++        for (i = 0; i < sizeof(id); i++, p += 2)
++        {
++            if (sscanf( p, "%2x", &byte ) != 1 || !p[1]) break;
++            id[i] = byte;
++        }
++        if (i < sizeof(id) || *p++ != ' ' || !*p) continue;
++        memcpy( &guid, id, sizeof(guid) );
++
++        if (!(path = malloc( (config ? strlen( config ) : 0) + strlen( p ) + 2 ))) break;
++        out = path;
++        if (*p != '/' && config) out += sprintf( path, "%s/", config );
++        while (*p)
++        {
++            if (*p == '%' && sscanf( p + 1, "%2x", &byte ) == 1)
++            {
++                *out++ = byte;
++                p += 3;
++            }
++            else *out++ = *p++;
++        }
++        *out = 0;
++        if (is_root_used( path ) && !find_root( path )) add_root( kind, &guid, path );
++        free( path );
++    }
++    free( line );
++    free( config );
++    fclose( file );
++}
++
++/* called when the memory for the data that all programs see is there */
++void init_virtfs(void)
++{
++    static int loaded;
++
++    if (!loaded)
++    {
++        loaded = 1;
++        load_roots();
++    }
++    if (!list_empty( &roots )) update_generation();
++}
++
++
++/* the provider and its commands */
++
++static void instance_dump( struct object *obj, int verbose )
++{
++    struct instance *instance = (struct instance *)obj;
++    fprintf( stderr, "Virtual directory provider pid=%04x root=%s\n", instance->pid,
++             instance->root ? instance->root->path : "(none)" );
++}
++
++static struct object *instance_get_sync( struct object *obj )
++{
++    struct instance *instance = (struct instance *)obj;
++    return grab_object( instance->sync );
++}
++
++static void command_dump( struct object *obj, int verbose )
++{
++    struct command *command = (struct command *)obj;
++    fprintf( stderr, "Virtual directory command type=%u status=%08x\n",
++             command->copy ? command->copy->cmd.type : 0, command->status );
++}
++
++static struct object *command_get_sync( struct object *obj )
++{
++    struct command *command = (struct command *)obj;
++    return grab_object( command->sync );
++}
++
++static void queue_message( struct instance *instance, struct message *message )
++{
++    if (list_empty( &instance->messages )) signal_sync( instance->sync );
++    list_add_tail( &instance->messages, &message->entry );
++}
++
++static void unqueue_message( struct instance *instance, struct message *message )
++{
++    list_remove( &message->entry );
++    if (list_empty( &instance->messages )) reset_sync( instance->sync );
++}
++
++static struct message *create_message( const struct virtfs_command *cmd, const void *names, data_size_t len )
++{
++    struct message *message;
++
++    if (!(message = mem_alloc( sizeof(*message) + len ))) return NULL;
++    message->command = NULL;
++    message->size    = sizeof(*cmd) + len;
++    message->cmd     = *cmd;
++    if (len) memcpy( &message->cmd + 1, names, len );
++    return message;
++}
++
++/* the command gets no other result than this */
++static void end_command( struct command *command, unsigned int status, unsigned int notify )
++{
++    if (!command->instance) return;
++    if (command->message)
++    {
++        unqueue_message( command->instance, command->message );
++        free( command->message );
++        command->message = NULL;
++    }
++    list_remove( &command->entry );
++    command->instance = NULL;
++    command->status   = status;
++    command->notify   = notify;
++    signal_sync( command->sync );
++}
++
++/* tell the provider that it can stop */
++static void cancel_command( struct command *command, unsigned int flags )
++{
++    struct instance *instance = command->instance;
++    int fetched = !command->message;
++
++    if (!instance) return;
++    end_command( command, STATUS_CANCELLED, 0 );
++    if (fetched && command->copy)
++    {
++        struct message *message = command->copy;
++
++        command->copy = NULL;
++        message->cmd.type = VIRTFS_CMD_CANCEL;
++        message->cmd.flags |= flags;
++        queue_message( instance, message );
++    }
++}
++
++static void command_destroy( struct object *obj )
++{
++    struct command *command = (struct command *)obj;
++
++    cancel_command( command, 0 );
++    if (command->fd) release_object( command->fd );
++    if (command->sync) release_object( command->sync );
++    free( command->copy );
++    free( command->data );
++}
++
++static unsigned int get_unavailable_status( unsigned int kind )
++{
++    return kind == VIRTFS_CLOUD ? STATUS_CLOUD_FILE_PROVIDER_NOT_RUNNING :
++                                  STATUS_FILE_SYSTEM_VIRTUALIZATION_UNAVAILABLE;
++}
++
++/* the provider can't answer any more */
++static void stop_instance( struct instance *instance )
++{
++    struct command *command, *next;
++    unsigned int status;
++
++    if (!instance->root) return;
++    status = get_unavailable_status( instance->root->kind );
++    instance->root->instance = NULL;
++    instance->root = NULL;
++    LIST_FOR_EACH_ENTRY_SAFE( command, next, &instance->commands, struct command, entry )
++        end_command( command, status, 0 );
++    if (instance->sync) signal_sync( instance->sync );
++}
++
++/* Names that the provider doesn't have, so that it isn't asked for them again and again. */
++
++static unsigned int clear_missing_names( struct instance *instance )
++{
++    unsigned int i, ret = instance->missing_count;
++    struct missing_name *name;
++
++    if (!instance->missing) return 0;
++    for (i = 0; i < MISSING_HASH; i++)
++    {
++        while ((name = instance->missing[i]))
++        {
++            instance->missing[i] = name->next;
++            free( name );
++        }
++    }
++    instance->missing_count = 0;
++    return ret;
++}
++
++static struct missing_name **find_missing_name( struct instance *instance, const WCHAR *name, data_size_t len )
++{
++    struct missing_name **ptr = &instance->missing[hash_strW( name, len, MISSING_HASH )];
++
++    while (*ptr && ((*ptr)->len != len || memicmp_strW( (*ptr)->name, name, len ))) ptr = &(*ptr)->next;
++    return ptr;
++}
++
++static void add_missing_name( struct instance *instance, const WCHAR *name, data_size_t len )
++{
++    struct missing_name **ptr, *new;
++
++    if (!instance->missing) return;
++    if (instance->missing_count >= MAX_MISSING) clear_missing_names( instance );
++    ptr = find_missing_name( instance, name, len );
++    if (*ptr || !(new = malloc( offsetof( struct missing_name, name[len / sizeof(WCHAR) + 1] )))) return;
++    new->next = NULL;
++    new->len  = len;
++    memcpy( new->name, name, len );
++    *ptr = new;
++    instance->missing_count++;
++}
++
++static void instance_destroy( struct object *obj )
++{
++    struct instance *instance = (struct instance *)obj;
++    struct virtfs_watch *watch, *next_watch;
++    struct message *message, *next_message;
++    unsigned int i;
++
++    if (instance->root)
++    {
++        stop_instance( instance );
++        update_generation();
++    }
++    LIST_FOR_EACH_ENTRY_SAFE( message, next_message, &instance->messages, struct message, entry )
++    {
++        list_remove( &message->entry );
++        free( message );
++    }
++    LIST_FOR_EACH_ENTRY_SAFE( watch, next_watch, &instance->watches, struct virtfs_watch, entry )
++    {
++        list_remove( &watch->entry );
++        watch->instance = NULL;
++    }
++    for (i = 0; i < instance->count; i++) free( instance->mappings[i].name );
++    free( instance->mappings );
++    clear_missing_names( instance );
++    free( instance->missing );
++    if (instance->sync) release_object( instance->sync );
++}
++
++/* get the notifications that are wanted for a name: those of the innermost directory */
++static unsigned int get_notify_mask( struct instance *instance, const WCHAR *name, data_size_t len )
++{
++    unsigned int i, ret = 0;
++    int best = -1;
++
++    for (i = 0; i < instance->count; i++)
++    {
++        const struct mapping *mapping = &instance->mappings[i];
++
++        if ((int)mapping->name_len <= best || mapping->name_len > len) continue;
++        if (mapping->name_len)
++        {
++            if (mapping->name_len < len && name[mapping->name_len / sizeof(WCHAR)] != '\\') continue;
++            if (memicmp_strW( mapping->name, name, mapping->name_len )) continue;
++        }
++        best = mapping->name_len;
++        ret  = mapping->notify;
++    }
++    if (ret & VIRTFS_NOTIFY_SUPPRESS) ret = 0;
++    return ret;
++}
++
++static int add_mappings( struct instance *instance, const char *data, data_size_t size, unsigned int count )
++{
++    const struct virtfs_mapping *mapping;
++    data_size_t len;
++
++    if (count > size / sizeof(*mapping))
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return 0;
++    }
++    if (count && !(instance->mappings = mem_alloc( count * sizeof(*instance->mappings) ))) return 0;
++    while (instance->count < count)
++    {
++        struct mapping *new = &instance->mappings[instance->count];
++
++        mapping = (const struct virtfs_mapping *)data;
++        if (size < sizeof(*mapping) || mapping->name_len > size - sizeof(*mapping))
++        {
++            set_error( STATUS_INVALID_PARAMETER );
++            return 0;
++        }
++        new->notify   = mapping->notify;
++        new->name_len = mapping->name_len & ~1;
++        new->name     = NULL;
++        if (new->name_len && !(new->name = memdup( mapping + 1, new->name_len ))) return 0;
++        if (!(new->notify & VIRTFS_NOTIFY_SUPPRESS)) instance->notify |= new->notify;
++        instance->count++;
++        len = min( (sizeof(*mapping) + mapping->name_len + 7) & ~7, size );
++        data += len;
++        size -= len;
++    }
++    return 1;
++}
++
++static struct root *set_root( obj_handle_t handle, const struct virtfs_connect *params )
++{
++    struct root *root = NULL;
++    const char *path;
++    struct fd *fd;
++
++    if (params->kind != VIRTFS_PROJECTED && params->kind != VIRTFS_CLOUD)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return NULL;
++    }
++    if (!(fd = get_handle_fd_obj( current->process, handle, 0 ))) return NULL;
++    if (!(path = get_fd_unix_name( fd ))) set_error( STATUS_OBJECT_TYPE_MISMATCH );
++    else if ((root = find_root( path )))
++    {
++        if (root->instance)
++        {
++            set_error( STATUS_OBJECT_NAME_COLLISION );
++            root = NULL;
++        }
++        else if (root->kind != params->kind || memcmp( &root->guid, &params->guid, sizeof(root->guid) ))
++        {
++            root->kind = params->kind;
++            root->guid = params->guid;
++            save_roots();
++        }
++    }
++    else if ((root = add_root( params->kind, &params->guid, path )))
++    {
++        save_roots();
++        update_generation();
++    }
++    release_object( fd );
++    return root;
++}
++
++static void remove_root( obj_handle_t handle )
++{
++    struct root *root;
++    const char *path;
++    struct fd *fd;
++
++    if (!(fd = get_handle_fd_obj( current->process, handle, 0 ))) return;
++    if ((path = get_fd_unix_name( fd )) && (root = find_root( path )))
++    {
++        free_root( root );
++        save_roots();
++        update_generation();
++    }
++    else set_error( STATUS_OBJECT_NAME_NOT_FOUND );
++    release_object( fd );
++}
++
++static obj_handle_t connect_provider( obj_handle_t handle, const struct virtfs_connect *params, data_size_t size )
++{
++    struct instance *instance;
++    struct root *root;
++    obj_handle_t ret = 0;
++
++    if (!(root = set_root( handle, params ))) return 0;
++    if (!(instance = alloc_object( &instance_ops ))) return 0;
++    instance->sync     = NULL;
++    instance->root     = NULL;
++    instance->pid      = current->process->id;
++    instance->flags    = params->flags;
++    instance->notify   = 0;
++    instance->activity = monotonic_time;
++    instance->count    = 0;
++    instance->mappings = NULL;
++    instance->missing  = NULL;
++    instance->missing_count = 0;
++    list_init( &instance->messages );
++    list_init( &instance->commands );
++    list_init( &instance->watches );
++
++    if ((instance->sync = create_internal_sync( 1, 0 )) &&
++        add_mappings( instance, (const char *)(params + 1), size - sizeof(*params), params->count ) &&
++        (!(params->flags & VIRTFS_CONNECT_NEGATIVE_CACHE) ||
++         (instance->missing = mem_alloc( MISSING_HASH * sizeof(*instance->missing) ))) &&
++        (ret = alloc_handle_no_access_check( current->process, instance, SYNCHRONIZE | GENERIC_ALL, 0 )))
++    {
++        if (instance->missing) memset( instance->missing, 0, MISSING_HASH * sizeof(*instance->missing) );
++        instance->root = root;
++        root->instance = instance;
++        update_generation();
++    }
++    release_object( instance );
++    return ret;
++}
++
++static int is_same_command( const struct message *message, const struct virtfs_command *cmd,
++                            const void *names, data_size_t len )
++{
++    return message && message->cmd.type == cmd->type && message->cmd.offset == cmd->offset &&
++           message->cmd.length == cmd->length && message->cmd.name_len == cmd->name_len &&
++           message->cmd.name2_len == cmd->name2_len &&
++           message->cmd.flags == cmd->flags && message->size == sizeof(*cmd) + len + message->cmd.image_len &&
++           !memcmp( &message->cmd + 1, names, len );
++}
++
++/* remember that the provider wants to know when the file is closed */
++static void set_file_watch( struct fd *fd, struct instance *instance, const struct virtfs_command *cmd,
++                            const WCHAR *name, data_size_t len )
++{
++    struct virtfs_watch *watch, *old = get_fd_watch( fd );
++
++    if (!(watch = mem_alloc( offsetof( struct virtfs_watch, name[len / sizeof(WCHAR)] )))) return;
++    watch->instance = instance;
++    watch->notify   = old ? old->notify : get_notify_mask( instance, name, len );
++    watch->pid      = cmd->pid;
++    watch->is_dir   = !!(cmd->flags & VIRTFS_CMD_DIRECTORY);
++    watch->name_len = len;
++    memcpy( watch->name, name, len );
++    list_add_tail( &instance->watches, &watch->entry );
++    if (old) watch->st = old->st;
++    else if (fstat( get_unix_fd( fd ), &watch->st ) == -1) memset( &watch->st, 0, sizeof(watch->st) );
++    set_fd_watch( fd, watch );
++    free_virtfs_watch( old );
++}
++
++static obj_handle_t post_command( obj_handle_t handle, const struct virtfs_post *post, data_size_t size )
++{
++    const char *names = (const char *)(post + 1);
++    data_size_t len = size - sizeof(*post), image_len = 0;
++    struct virtfs_command cmd = post->cmd;
++    struct instance *instance;
++    struct command *command;
++    struct fd *fd = NULL;
++    obj_handle_t ret = 0;
++    struct root *root;
++    char *buffer;
++
++    if (cmd.name_len > len || cmd.name2_len > len - cmd.name_len || ((cmd.name_len | cmd.name2_len) & 1))
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return 0;
++    }
++    len = cmd.name_len + cmd.name2_len;
++
++    if (!(root = find_root_by_id( post->root )) || !(instance = root->instance))
++    {
++        if (cmd.type != VIRTFS_CMD_NOTIFY)
++            set_error( get_unavailable_status( root ? root->kind : VIRTFS_PROJECTED ) );
++        return 0;
++    }
++
++    cmd.pid = current->process->id;
++    cmd.tid = current->id;
++
++    if (cmd.type == VIRTFS_CMD_NOTIFY)
++    {
++        unsigned int wanted = 0;
++        struct virtfs_watch *watch = NULL;
++
++        if (handle)
++        {
++            if (!(fd = get_handle_fd_obj( current->process, handle, 0 ))) return 0;
++            if ((watch = get_fd_watch( fd )) && watch->instance != instance)
++            {
++                set_fd_watch( fd, NULL );
++                free_virtfs_watch( watch );
++                watch = NULL;
++            }
++        }
++        if (cmd.notify & (VIRTFS_NOTIFY_OPENED | VIRTFS_NOTIFY_CREATED | VIRTFS_NOTIFY_OVERWRITTEN))
++        {
++            if (fd && !watch) set_file_watch( fd, instance, &cmd, (const WCHAR *)names, cmd.name_len );
++        }
++        if (watch) wanted = watch->notify;
++        else if (!(cmd.flags & VIRTFS_CMD_FROM_OUTSIDE))
++            wanted = get_notify_mask( instance, (const WCHAR *)names, cmd.name_len );
++        if (cmd.name2_len && !(cmd.flags & VIRTFS_CMD_TO_OUTSIDE))
++            wanted |= get_notify_mask( instance, (const WCHAR *)(names + cmd.name_len), cmd.name2_len );
++        if ((cmd.notify & VIRTFS_NOTIFY_RENAMED) && fd && watch)
++        {
++            if (cmd.flags & VIRTFS_CMD_TO_OUTSIDE)
++            {
++                set_fd_watch( fd, NULL );
++                free_virtfs_watch( watch );
++            }
++            else set_file_watch( fd, instance, &cmd, (const WCHAR *)(names + cmd.name_len), cmd.name2_len );
++        }
++
++        cmd.notify &= wanted;
++        if (!cmd.notify)
++        {
++            if (fd) release_object( fd );
++            return 0;
++        }
++    }
++    else
++    {
++        if (cmd.type == VIRTFS_CMD_FIND && instance->missing &&
++            *find_missing_name( instance, (const WCHAR *)names, cmd.name_len ))
++        {
++            set_error( STATUS_OBJECT_NAME_NOT_FOUND );
++            return 0;
++        }
++        /* maybe somebody else already waits for the same thing */
++        LIST_FOR_EACH_ENTRY( command, &instance->commands, struct command, entry )
++            if (is_same_command( command->copy, &cmd, names, len ))
++                return alloc_handle_no_access_check( current->process, command, SYNCHRONIZE | GENERIC_ALL, 0 );
++    }
++
++    if (current->process->image) image_len = current->process->imagelen;
++    cmd.image_len = image_len;
++    cmd.id = ++last_command;
++    if (!(buffer = mem_alloc( len + image_len + 1 ))) goto done;
++    memcpy( buffer, names, len );
++    if (image_len) memcpy( buffer + len, current->process->image, image_len );
++
++    if (cmd.flags & VIRTFS_CMD_NOWAIT)
++    {
++        struct message *message = create_message( &cmd, buffer, len + image_len );
++        if (message) queue_message( instance, message );
++    }
++    else if ((command = alloc_object( &command_ops )))
++    {
++        command->sync      = NULL;
++        command->instance  = NULL;
++        command->message   = NULL;
++        command->copy      = NULL;
++        command->fd        = fd;
++        command->status    = STATUS_PENDING;
++        command->notify    = 0;
++        command->data      = NULL;
++        command->size      = 0;
++        command->allocated = 0;
++        fd = NULL;
++        if ((command->sync = create_internal_sync( 1, 0 )) &&
++            (command->copy = create_message( &cmd, buffer, len + image_len )) &&
++            (command->message = create_message( &cmd, buffer, len + image_len )))
++        {
++            command->message->command = command;
++            command->instance = instance;
++            list_add_tail( &instance->commands, &command->entry );
++            queue_message( instance, command->message );
++            ret = alloc_handle_no_access_check( current->process, command, SYNCHRONIZE | GENERIC_ALL, 0 );
++        }
++        release_object( command );
++    }
++    free( buffer );
++done:
++    if (fd) release_object( fd );
++    return ret;
++}
++
++static void get_command( struct instance *instance, struct virtfs_control_reply *reply )
++{
++    struct list *ptr = list_head( &instance->messages );
++    struct message *message;
++
++    instance->activity = monotonic_time;
++    if (!instance->root)  /* somebody has removed the root */
++    {
++        set_error( STATUS_FILE_SYSTEM_VIRTUALIZATION_UNAVAILABLE );
++        return;
++    }
++    if (!ptr)
++    {
++        set_error( STATUS_NO_MORE_ENTRIES );
++        return;
++    }
++    message = LIST_ENTRY( ptr, struct message, entry );
++    reply->total = message->size;
++    if (message->size > get_reply_max_size())
++    {
++        set_error( STATUS_BUFFER_OVERFLOW );
++        return;
++    }
++    set_reply_data( &message->cmd, message->size );
++    unqueue_message( instance, message );
++    if (message->command) message->command->message = NULL;
++    free( message );
++}
++
++static void complete_command( struct instance *instance, const struct virtfs_complete *params, data_size_t size )
++{
++    const char *data = (const char *)(params + 1);
++    struct command *command;
++
++    size -= sizeof(*params);
++    instance->activity = monotonic_time;
++    if (!params->id) return;  /* only a sign of life */
++
++    LIST_FOR_EACH_ENTRY( command, &instance->commands, struct command, entry )
++        if (command->copy && command->copy->cmd.id == params->id) goto found;
++    set_error( STATUS_NOT_FOUND );
++    return;
++
++found:
++    if (size)
++    {
++        if (size > MAX_RESULT_SIZE - command->size)
++        {
++            set_error( STATUS_BUFFER_OVERFLOW );
++            return;
++        }
++        if (size > command->allocated - command->size)
++        {
++            data_size_t new_size = max( command->size + size, 2 * command->allocated );
++            char *new = realloc( command->data, new_size );
++
++            if (!new)
++            {
++                set_error( STATUS_NO_MEMORY );
++                return;
++            }
++            command->data      = new;
++            command->allocated = new_size;
++        }
++        memcpy( command->data + command->size, data, size );
++        command->size += size;
++    }
++    if (params->status == STATUS_PENDING) return;
++
++    if (params->notify && command->fd)
++    {
++        struct virtfs_watch *watch = get_fd_watch( command->fd );
++        if (watch) watch->notify = (params->notify & VIRTFS_NOTIFY_SUPPRESS) ? 0 : params->notify;
++    }
++    if (params->status == STATUS_OBJECT_NAME_NOT_FOUND && command->copy->cmd.type == VIRTFS_CMD_FIND)
++        add_missing_name( instance, (const WCHAR *)(&command->copy->cmd + 1), command->copy->cmd.name_len );
++    end_command( command, params->status, params->notify );
++}
++
++static void get_result( struct command *command, unsigned int offset, struct virtfs_control_reply *reply )
++{
++    struct virtfs_result *result;
++    data_size_t size = 0;
++
++    if (get_reply_max_size() < sizeof(*result))
++    {
++        set_error( STATUS_BUFFER_TOO_SMALL );
++        return;
++    }
++    if (!command->instance && offset < command->size)
++        size = min( command->size - offset, get_reply_max_size() - sizeof(*result) );
++    if (!(result = set_reply_data_size( sizeof(*result) + size ))) return;
++    result->status = command->instance ? STATUS_PENDING : command->status;
++    result->total  = command->instance ? 0 : command->size;
++    result->idle   = command->instance ? (monotonic_time - command->instance->activity) / 10000 : 0;
++    result->notify = command->notify;
++    if (size) memcpy( result + 1, command->data + offset, size );
++    reply->total = sizeof(*result) + size;
++}
++
++static void get_roots( struct virtfs_control_reply *reply )
++{
++    struct virtfs_root *info;
++    data_size_t size = 0;
++    struct root *root;
++    char *data;
++
++    LIST_FOR_EACH_ENTRY( root, &roots, struct root, entry ) size += sizeof(*info) + ((root->path_len + 7) & ~7);
++    reply->total = size;
++    if (size > get_reply_max_size())
++    {
++        set_error( STATUS_BUFFER_OVERFLOW );
++        return;
++    }
++    if (!size || !(data = set_reply_data_size( size ))) return;
++    memset( data, 0, size );
++    LIST_FOR_EACH_ENTRY( root, &roots, struct root, entry )
++    {
++        info = (struct virtfs_root *)data;
++        info->id       = root->id;
++        info->kind     = root->kind;
++        info->guid     = root->guid;
++        info->path_len = root->path_len;
++        if (root->instance)
++        {
++            info->pid    = root->instance->pid;
++            info->notify = root->instance->notify;
++            info->flags  = root->instance->flags;
++        }
++        memcpy( info + 1, root->path, root->path_len );
++        data += sizeof(*info) + ((root->path_len + 7) & ~7);
++    }
++}
++
++/* a program has asked to stop what a thread waits for, or the thread is going away */
++int virtfs_cancel_thread( struct thread *thread )
++{
++    struct command *command, *next;
++    struct root *root;
++    int ret = 0;
++
++    LIST_FOR_EACH_ENTRY( root, &roots, struct root, entry )
++    {
++        if (!root->instance) continue;
++        LIST_FOR_EACH_ENTRY_SAFE( command, next, &root->instance->commands, struct command, entry )
++        {
++            if (!command->copy || command->copy->cmd.tid != thread->id || command->obj.handle_count > 1) continue;
++            cancel_command( command, 0 );
++            ret = 1;
++        }
++    }
++    return ret;
++}
++
++
++/* what the rest of the server needs */
++
++int has_virtfs_roots(void)
++{
++    return !list_empty( &roots );
++}
++
++/* does this file need more care? */
++unsigned int get_virtfs_fd_options( const char *unix_name )
++{
++    if (list_empty( &roots ) || !unix_name) return 0;
++    return find_containing_root( unix_name ) ? FD_OPTION_VIRTUAL : 0;
++}
++
++/* something is created at this name, let a tombstone go away */
++int remove_virtfs_tombstone( const char *path )
++{
++    int fd, ret;
++
++    if (list_empty( &roots ) || !is_tombstone( path )) return 0;
++    fd = open_special_file( path );
++    if ((ret = !unlink( path )) && fd != -1) forget_file( fd );
++    if (fd != -1) close( fd );
++    return ret;
++}
++
++/* the name doesn't exist any more */
++void leave_virtfs_tombstone( const char *path )
++{
++    struct virtfs_state state;
++
++    if (list_empty( &roots )) return;
++    if (is_projected_name( path, &state )) create_tombstone( path, &state );
++}
++
++/* something has another name now; it can be the directory of a provider, or one that has it inside */
++void rename_virtfs_roots( const char *old, const char *new )
++{
++    size_t old_len = strlen( old ), new_len = strlen( new );
++    struct root *root;
++    int changed = 0;
++    char *path;
++
++    LIST_FOR_EACH_ENTRY( root, &roots, struct root, entry )
++    {
++        if (strncmp( root->path, old, old_len ) || (root->path[old_len] && root->path[old_len] != '/')) continue;
++        if (!(path = malloc( new_len + root->path_len - old_len + 1 ))) continue;
++        memcpy( path, new, new_len );
++        strcpy( path + new_len, root->path + old_len );
++        free( root->path );
++        root->path     = path;
++        root->path_len = strlen( path );
++        changed = 1;
++    }
++    if (!changed) return;
++    save_roots();
++    update_generation();
++}
++
++/* files that a program shouldn't see */
++int is_virtfs_hidden_file( int dir_fd, const char *name )
++{
++    struct virtfs_state state;
++    struct stat st;
++    int fd, ret;
++
++    if (list_empty( &roots )) return 0;
++    if (!strncmp( name, VIRTFS_TEMP_PREFIX, sizeof(VIRTFS_TEMP_PREFIX) - 1 )) return 1;
++    if (fstatat( dir_fd, name, &st, AT_SYMLINK_NOFOLLOW ) || !S_ISREG( st.st_mode ) ||
++        !(st.st_mode & S_ISVTX) || st.st_size)
++        return 0;
++    if ((fd = openat( dir_fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1) return 0;
++    ret = get_fd_state( fd, &state ) && (state.flags & VIRTFS_STATE_TOMBSTONE);
++    close( fd );
++    return ret;
++}
++
++/* delete a file or directory for good; returns 0 if there is nothing special about it */
++int unlink_virtfs_file( const char *path, int is_dir )
++{
++    struct virtfs_state state;
++    struct root *root;
++    int fd, ret, special;
++
++    if (list_empty( &roots ) || !(root = find_containing_root( path ))) return 0;
++    special = open_special_file( path );
++
++    if (is_dir)
++    {
++        DIR *dir;
++        struct dirent *de;
++
++        /* it can only have tombstones by now */
++        if ((fd = open( path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC )) != -1)
++        {
++            if ((dir = fdopendir( fd )))
++            {
++                int empty = 1;
++
++                while (empty && (de = readdir( dir )))
++                    if (strcmp( de->d_name, "." ) && strcmp( de->d_name, ".." ))
++                        empty = is_virtfs_hidden_file( fd, de->d_name );
++                if (empty)
++                {
++                    rewinddir( dir );
++                    while ((de = readdir( dir )))
++                    {
++                        int file;
++
++                        if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
++                        file = openat( fd, de->d_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC );
++                        if (!unlinkat( fd, de->d_name, 0 ) && file != -1) forget_file( file );
++                        if (file != -1) close( file );
++                    }
++                }
++                closedir( dir );
++            }
++            else close( fd );
++        }
++        ret = rmdir( path );
++    }
++    else ret = unlink( path );
++
++    if (special != -1)
++    {
++        struct stat st;
++
++        if (!ret && (is_dir || (!fstat( special, &st ) && !st.st_nlink))) forget_file( special );
++        close( special );
++    }
++    if (ret) return 1;
++    if (is_projected_name( path, &state )) create_tombstone( path, &state );
++    if (!strcmp( root->path, path ))
++    {
++        free_root( root );
++        save_roots();
++        update_generation();
++    }
++    return 1;
++}
++
++void free_virtfs_watch( struct virtfs_watch *watch )
++{
++    if (!watch) return;
++    if (watch->instance) list_remove( &watch->entry );
++    free( watch );
++}
++
++/* the last handle of a file has been closed */
++void close_virtfs_watch( struct virtfs_watch *watch, int unix_fd, int writable, int deleted )
++{
++    struct instance *instance = watch->instance;
++    struct virtfs_command cmd = { 0 };
++    struct message *message;
++    struct stat st;
++    int modified = 0;
++
++    if (instance)
++    {
++        if (writable && !watch->is_dir && unix_fd != -1 && !fstat( unix_fd, &st ))
++        {
++            modified = st.st_size != watch->st.st_size || st.st_mtime != watch->st.st_mtime;
++#ifdef HAVE_STRUCT_STAT_ST_MTIM
++            modified |= st.st_mtim.tv_nsec != watch->st.st_mtim.tv_nsec;
++#endif
++        }
++        cmd.notify = deleted ? VIRTFS_NOTIFY_CLOSED_DELETED :
++                     modified ? VIRTFS_NOTIFY_CLOSED_MODIFIED : VIRTFS_NOTIFY_CLOSED;
++        if (watch->notify & cmd.notify)
++        {
++            cmd.id       = ++last_command;
++            cmd.type     = VIRTFS_CMD_NOTIFY;
++            cmd.flags    = VIRTFS_CMD_NOWAIT | (watch->is_dir ? VIRTFS_CMD_DIRECTORY : 0) |
++                           (deleted && modified ? VIRTFS_CMD_MODIFIED : 0);
++            cmd.pid      = watch->pid;
++            cmd.name_len = watch->name_len;
++            if ((message = create_message( &cmd, watch->name, watch->name_len ))) queue_message( instance, message );
++        }
++    }
++    free_virtfs_watch( watch );
++}
++
++DECL_HANDLER(virtfs_control)
++{
++    const void *data = get_req_data();
++    data_size_t size = get_req_data_size(), min_size = 0;
++    struct object *obj;
++
++    switch (req->code)
++    {
++    case VIRTFS_ADD_ROOT:
++    case VIRTFS_CONNECT:    min_size = sizeof(struct virtfs_connect); break;
++    case VIRTFS_POST:       min_size = sizeof(struct virtfs_post); break;
++    case VIRTFS_CANCEL:
++    case VIRTFS_GET_RESULT: min_size = sizeof(unsigned int); break;
++    case VIRTFS_COMPLETE:   min_size = sizeof(struct virtfs_complete); break;
++    }
++    if (size < min_size)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++
++    switch (req->code)
++    {
++    case VIRTFS_GET_ROOTS:   get_roots( reply ); break;
++    case VIRTFS_ADD_ROOT:    set_root( req->handle, data ); break;
++    case VIRTFS_REMOVE_ROOT: remove_root( req->handle ); break;
++    case VIRTFS_CONNECT:     reply->handle = connect_provider( req->handle, data, size ); break;
++    case VIRTFS_POST:        reply->handle = post_command( req->handle, data, size ); break;
++
++    case VIRTFS_GET_RESULT:
++        if (!(obj = get_handle_obj( current->process, req->handle, 0, &command_ops ))) break;
++        get_result( (struct command *)obj, *(const unsigned int *)data, reply );
++        release_object( obj );
++        break;
++
++    case VIRTFS_GET_COMMAND:
++        if (!(obj = get_handle_obj( current->process, req->handle, 0, &instance_ops ))) break;
++        get_command( (struct instance *)obj, reply );
++        release_object( obj );
++        break;
++
++    case VIRTFS_CANCEL:
++        if (!(obj = get_handle_obj( current->process, req->handle, 0, &command_ops ))) break;
++        cancel_command( (struct command *)obj, *(const unsigned int *)data );
++        release_object( obj );
++        break;
++
++    case VIRTFS_CLEAR_CACHE:
++        if (!(obj = get_handle_obj( current->process, req->handle, 0, &instance_ops ))) break;
++        reply->total = clear_missing_names( (struct instance *)obj );
++        release_object( obj );
++        break;
++
++    case VIRTFS_COMPLETE:
++        if (!(obj = get_handle_obj( current->process, req->handle, 0, &instance_ops ))) break;
++        complete_command( (struct instance *)obj, data, size );
++        release_object( obj );
++        break;
++
++    default:
++        set_error( STATUS_INVALID_PARAMETER );
++        break;
++    }
++}
+-- 
+2.43.0
+

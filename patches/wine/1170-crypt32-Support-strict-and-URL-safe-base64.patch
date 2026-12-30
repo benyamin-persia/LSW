@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 21:57:01 +0000
+Subject: [PATCH] crypt32: Support strict and URL-safe base64.
+
+CRYPT_STRING_STRICT makes CryptStringToBinary() refuse characters after the
+data; it was treated as an unknown format. CRYPT_STRING_BASE64URI is new for
+both directions. The SSH server of Microsoft decodes keys with the former.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/crypt32/base64.c       | 139 ++++++++++++++++++++++++++++++++++--
+ dlls/crypt32/tests/base64.c |  78 ++++++++++++++++++++
+ 2 files changed, 210 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/crypt32/base64.c b/dlls/crypt32/base64.c
+index b71bd27d..cae02405 100644
+--- a/dlls/crypt32/base64.c
++++ b/dlls/crypt32/base64.c
+@@ -415,6 +415,67 @@ static BOOL binary_to_hexA(const BYTE *bin, DWORD nbin, DWORD flags, char *str,
+     return TRUE;
+ }
+ 
++/* the variant for URIs: - and _ instead of + and /, and no padding */
++static char *encode_base64_uri(const BYTE *bin, DWORD len, DWORD flags, DWORD *str_len)
++{
++    DWORD size, i, j;
++    char *str;
++
++    flags = (flags & (CRYPT_STRING_NOCR | CRYPT_STRING_NOCRLF)) | CRYPT_STRING_BASE64;
++    BinaryToBase64A(bin, len, flags, NULL, &size);
++    if (!(str = malloc(size)) || !BinaryToBase64A(bin, len, flags, str, &size))
++    {
++        free(str);
++        return NULL;
++    }
++    for (i = j = 0; i < size; i++)
++    {
++        if (str[i] == '=') continue;
++        str[j++] = str[i] == '+' ? '-' : str[i] == '/' ? '_' : str[i];
++    }
++    str[j] = 0;
++    *str_len = j;
++    return str;
++}
++
++static BOOL check_uri_buffer(DWORD len, BOOL query, DWORD *size)
++{
++    if (query || *size <= len)
++    {
++        *size = len + 1;
++        if (!query) SetLastError(ERROR_MORE_DATA);
++        return query;
++    }
++    *size = len;
++    return TRUE;
++}
++
++static BOOL BinaryToBase64UriA(const BYTE *bin, DWORD bin_len, DWORD flags, char *str, DWORD *str_len)
++{
++    char *buf;
++    DWORD len;
++    BOOL ret;
++
++    if (!(buf = encode_base64_uri(bin, bin_len, flags, &len))) return FALSE;
++    ret = check_uri_buffer(len, !str, str_len);
++    if (ret && str) memcpy(str, buf, len + 1);
++    free(buf);
++    return ret;
++}
++
++static BOOL BinaryToBase64UriW(const BYTE *bin, DWORD bin_len, DWORD flags, WCHAR *str, DWORD *str_len)
++{
++    char *buf;
++    DWORD len, i;
++    BOOL ret;
++
++    if (!(buf = encode_base64_uri(bin, bin_len, flags, &len))) return FALSE;
++    ret = check_uri_buffer(len, !str, str_len);
++    if (ret && str) for (i = 0; i <= len; i++) str[i] = buf[i];
++    free(buf);
++    return ret;
++}
++
+ BOOL WINAPI CryptBinaryToStringA(const BYTE *pbBinary,
+  DWORD cbBinary, DWORD dwFlags, LPSTR pszString, DWORD *pcchString)
+ {
+@@ -445,6 +506,9 @@ BOOL WINAPI CryptBinaryToStringA(const BYTE *pbBinary,
+     case CRYPT_STRING_BASE64X509CRLHEADER:
+         encoder = BinaryToBase64A;
+         break;
++    case CRYPT_STRING_BASE64URI:
++        encoder = BinaryToBase64UriA;
++        break;
+     case CRYPT_STRING_HEXRAW:
+         encoder = BinaryToHexRawA;
+         break;
+@@ -715,6 +779,9 @@ BOOL WINAPI CryptBinaryToStringW(const BYTE *pbBinary,
+     case CRYPT_STRING_BASE64X509CRLHEADER:
+         encoder = BinaryToBase64W;
+         break;
++    case CRYPT_STRING_BASE64URI:
++        encoder = BinaryToBase64UriW;
++        break;
+     case CRYPT_STRING_HEXRAW:
+         encoder = BinaryToHexRawW;
+         break;
+@@ -735,10 +802,17 @@ BOOL WINAPI CryptBinaryToStringW(const BYTE *pbBinary,
+ #define BASE64_DECODE_WHITESPACE 0x200
+ #define BASE64_DECODE_INVALID    0x300
+ 
+-static inline int decodeBase64Byte(int c)
++static inline int decodeBase64Byte(int c, DWORD type)
+ {
+     int ret = BASE64_DECODE_INVALID;
+ 
++    if (type == CRYPT_STRING_BASE64URI)
++    {
++        if (c == '+' || c == '/') return ret;
++        if (c == '-') return 62;
++        if (c == '_') return 63;
++    }
++
+     if (c >= 'A' && c <= 'Z')
+         ret = c - 'A';
+     else if (c >= 'a' && c <= 'z')
+@@ -762,7 +836,22 @@ static inline int decodeBase64Byte(int c)
+ typedef LONG (*StringToBinaryAFunc)(LPCSTR pszString, DWORD cchString,
+  BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags);
+ 
+-static LONG Base64ToBinary(const void* pszString, BOOL wide, DWORD cchString,
++/* With CRYPT_STRING_STRICT, only white space and at most three = can follow the data. */
++static BOOL has_strict_end(const void *str, BOOL wide, DWORD len, DWORD type)
++{
++    DWORD i, count = 0;
++
++    for (i = 0; i < len; i++)
++    {
++        int d = decodeBase64Byte(wide ? ((const WCHAR *)str)[i] : ((const char *)str)[i], type);
++        if (d == BASE64_DECODE_WHITESPACE) continue;
++        if (d == BASE64_DECODE_PADDING) count++;
++        else if (count) return FALSE;
++    }
++    return count <= 3;
++}
++
++static LONG Base64ToBinary(const void* pszString, BOOL wide, DWORD cchString, DWORD type,
+  BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
+ {
+     DWORD cbIn, cbValid, cbOut, hasPadding;
+@@ -770,7 +859,7 @@ static LONG Base64ToBinary(const void* pszString, BOOL wide, DWORD cchString,
+     for (cbIn = cbValid = cbOut = hasPadding = 0; cbIn < cchString; ++cbIn)
+     {
+         int c = wide ? (int)((WCHAR*)pszString)[cbIn] : (int)((char*)pszString)[cbIn];
+-        int d = decodeBase64Byte(c);
++        int d = decodeBase64Byte(c, type);
+         if (d == BASE64_DECODE_INVALID)
+             goto invalid;
+         if (d == BASE64_DECODE_WHITESPACE)
+@@ -809,7 +898,7 @@ static LONG Base64ToBinary(const void* pszString, BOOL wide, DWORD cchString,
+     if (pbBinary) for (cbIn = cbValid = cbOut = 0; cbIn < cchString; ++cbIn)
+     {
+         int c = wide ? (int)((WCHAR*)pszString)[cbIn] : (int)((char*)pszString)[cbIn];
+-        int d = decodeBase64Byte(c);
++        int d = decodeBase64Byte(c, type);
+         if (d == BASE64_DECODE_WHITESPACE)
+             continue;
+         if (d == BASE64_DECODE_PADDING)
+@@ -835,7 +924,7 @@ static LONG Base64ToBinary(const void* pszString, BOOL wide, DWORD cchString,
+     if (pdwSkip)
+         *pdwSkip = 0;
+     if (pdwFlags)
+-        *pdwFlags = CRYPT_STRING_BASE64;
++        *pdwFlags = type;
+     return ERROR_SUCCESS;
+ overflow:
+     return ERROR_INSUFFICIENT_BUFFER;
+@@ -847,7 +936,13 @@ invalid:
+ static LONG Base64ToBinaryA(LPCSTR pszString, DWORD cchString,
+  BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
+ {
+-    return Base64ToBinary(pszString, FALSE, cchString, pbBinary, pcbBinary, pdwSkip, pdwFlags);
++    return Base64ToBinary(pszString, FALSE, cchString, CRYPT_STRING_BASE64, pbBinary, pcbBinary, pdwSkip, pdwFlags);
++}
++
++static LONG Base64UriToBinaryA(LPCSTR pszString, DWORD cchString,
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++{
++    return Base64ToBinary(pszString, FALSE, cchString, CRYPT_STRING_BASE64URI, pbBinary, pcbBinary, pdwSkip, pdwFlags);
+ }
+ 
+ static LONG Base64WithHeaderAndTrailerToBinaryA(LPCSTR pszString,
+@@ -1184,6 +1279,7 @@ BOOL WINAPI CryptStringToBinaryA(LPCSTR pszString,
+  DWORD *pdwSkip, DWORD *pdwFlags)
+ {
+     StringToBinaryAFunc decoder;
++    BOOL strict;
+     LONG ret;
+ 
+     TRACE("(%s, %ld, %08lx, %p, %p, %p, %p)\n", debugstr_an(pszString, cchString ? cchString : -1),
+@@ -1194,6 +1290,8 @@ BOOL WINAPI CryptStringToBinaryA(LPCSTR pszString,
+         SetLastError(ERROR_INVALID_PARAMETER);
+         return FALSE;
+     }
++    strict = !!(dwFlags & CRYPT_STRING_STRICT);
++    dwFlags &= ~CRYPT_STRING_STRICT;
+     /* Only the bottom byte contains valid types */
+     if (dwFlags & 0xfffffff0)
+     {
+@@ -1208,6 +1306,9 @@ BOOL WINAPI CryptStringToBinaryA(LPCSTR pszString,
+     case CRYPT_STRING_BASE64:
+         decoder = Base64ToBinaryA;
+         break;
++    case CRYPT_STRING_BASE64URI:
++        decoder = Base64UriToBinaryA;
++        break;
+     case CRYPT_STRING_BASE64HEADER:
+         decoder = Base64HeaderToBinaryA;
+         break;
+@@ -1238,6 +1339,12 @@ BOOL WINAPI CryptStringToBinaryA(LPCSTR pszString,
+     }
+     if (!cchString)
+         cchString = strlen(pszString);
++    if (strict && (dwFlags == CRYPT_STRING_BASE64 || dwFlags == CRYPT_STRING_BASE64URI) &&
++        !has_strict_end(pszString, FALSE, cchString, dwFlags))
++    {
++        SetLastError(ERROR_INVALID_DATA);
++        return FALSE;
++    }
+     ret = decoder(pszString, cchString, pbBinary, pcbBinary, pdwSkip, pdwFlags);
+     if (ret)
+         SetLastError(ret);
+@@ -1253,7 +1360,13 @@ typedef LONG (*StringToBinaryWFunc)(LPCWSTR pszString, DWORD cchString,
+ static LONG Base64ToBinaryW(LPCWSTR pszString, DWORD cchString,
+  BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
+ {
+-    return Base64ToBinary(pszString, TRUE, cchString, pbBinary, pcbBinary, pdwSkip, pdwFlags);
++    return Base64ToBinary(pszString, TRUE, cchString, CRYPT_STRING_BASE64, pbBinary, pcbBinary, pdwSkip, pdwFlags);
++}
++
++static LONG Base64UriToBinaryW(LPCWSTR pszString, DWORD cchString,
++ BYTE *pbBinary, DWORD *pcbBinary, DWORD *pdwSkip, DWORD *pdwFlags)
++{
++    return Base64ToBinary(pszString, TRUE, cchString, CRYPT_STRING_BASE64URI, pbBinary, pcbBinary, pdwSkip, pdwFlags);
+ }
+ 
+ static LONG Base64WithHeaderAndTrailerToBinaryW(LPCWSTR pszString,
+@@ -1398,6 +1511,7 @@ BOOL WINAPI CryptStringToBinaryW(LPCWSTR pszString,
+  DWORD *pdwSkip, DWORD *pdwFlags)
+ {
+     StringToBinaryWFunc decoder;
++    BOOL strict;
+     LONG ret;
+ 
+     TRACE("(%s, %ld, %08lx, %p, %p, %p, %p)\n", debugstr_wn(pszString, cchString ? cchString : -1),
+@@ -1408,6 +1522,8 @@ BOOL WINAPI CryptStringToBinaryW(LPCWSTR pszString,
+         SetLastError(ERROR_INVALID_PARAMETER);
+         return FALSE;
+     }
++    strict = !!(dwFlags & CRYPT_STRING_STRICT);
++    dwFlags &= ~CRYPT_STRING_STRICT;
+     /* Only the bottom byte contains valid types */
+     if (dwFlags & 0xfffffff0)
+     {
+@@ -1422,6 +1538,9 @@ BOOL WINAPI CryptStringToBinaryW(LPCWSTR pszString,
+     case CRYPT_STRING_BASE64:
+         decoder = Base64ToBinaryW;
+         break;
++    case CRYPT_STRING_BASE64URI:
++        decoder = Base64UriToBinaryW;
++        break;
+     case CRYPT_STRING_BASE64HEADER:
+         decoder = Base64HeaderToBinaryW;
+         break;
+@@ -1452,6 +1571,12 @@ BOOL WINAPI CryptStringToBinaryW(LPCWSTR pszString,
+     }
+     if (!cchString)
+         cchString = lstrlenW(pszString);
++    if (strict && (dwFlags == CRYPT_STRING_BASE64 || dwFlags == CRYPT_STRING_BASE64URI) &&
++        !has_strict_end(pszString, TRUE, cchString, dwFlags))
++    {
++        SetLastError(ERROR_INVALID_DATA);
++        return FALSE;
++    }
+     ret = decoder(pszString, cchString, pbBinary, pcbBinary, pdwSkip, pdwFlags);
+     if (ret)
+         SetLastError(ret);
+diff --git a/dlls/crypt32/tests/base64.c b/dlls/crypt32/tests/base64.c
+index 9d081e2a..7e503edd 100644
+--- a/dlls/crypt32/tests/base64.c
++++ b/dlls/crypt32/tests/base64.c
+@@ -1417,8 +1417,86 @@ static void test_hex_formats(void)
+     ok(!ret && GetLastError() == ERROR_INVALID_DATA, "got %d, error %lu.\n", ret, GetLastError());
+ }
+ 
++static void test_base64_variants(void)
++{
++    static const struct
++    {
++        const char *text;
++        DWORD flags;
++        const char *expect;   /* NULL if it fails */
++    }
++    tests[] =
++    {
++        { "VVZX",       CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT,    "UVW" },
++        { "VVZXV\r\nQ==\r\n", CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT, "UVWU" },
++        { "VVZXVQ== ",  CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT,    "UVWU" },
++        { "VVZX=",      CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT,    "UVW" },
++        { "VVZX===",    CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT,    "UVW" },
++        { "VVZX====",   CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT,    NULL },
++        { "VVZX====",   CRYPT_STRING_BASE64,                          "UVW" },
++        { "VVZX=VVZX",  CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT,    NULL },
++        { "VVZX=VVZX",  CRYPT_STRING_BASE64,                          "UVW" },
++        { "VVZXVQ==!",  CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT,    NULL },
++        { "YT4_Yj5-",   CRYPT_STRING_BASE64URI,                       "a>?b>~" },
++        { "YT4_Yj4",    CRYPT_STRING_BASE64URI,                       "a>?b>" },
++        { "YT4/Yj5+",   CRYPT_STRING_BASE64URI,                       NULL },
++        { "YT4_Yj5-",   CRYPT_STRING_BASE64,                          NULL },
++    };
++    static const DWORD nocrlf = CRYPT_STRING_BASE64URI | CRYPT_STRING_NOCRLF;
++    DWORD size, flags, i, skipped;
++    WCHAR textW[32];
++    char buf[32];
++    BOOL ret;
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context("%lu", i);
++        MultiByteToWideChar(CP_ACP, 0, tests[i].text, -1, textW, ARRAY_SIZE(textW));
++        size = 0;
++        ret = CryptStringToBinaryA(tests[i].text, 0, tests[i].flags, NULL, &size, &skipped, &flags);
++        ok(ret == !!tests[i].expect, "got %d, error %lu\n", ret, GetLastError());
++        if (ret)
++        {
++            ok(size == strlen(tests[i].expect), "got %lu\n", size);
++            memset(buf, 0, sizeof(buf));
++            ret = CryptStringToBinaryA(tests[i].text, 0, tests[i].flags, (BYTE *)buf, &size, &skipped, &flags);
++            ok(ret, "got error %lu\n", GetLastError());
++            ok(!strcmp(buf, tests[i].expect), "got %s\n", debugstr_a(buf));
++            ok((flags & 0xff) == (tests[i].flags & 0xff), "got %#lx\n", flags);
++        }
++        else ok(GetLastError() == ERROR_INVALID_DATA, "got error %lu\n", GetLastError());
++
++        size = sizeof(buf);
++        memset(buf, 0, sizeof(buf));
++        ret = CryptStringToBinaryW(textW, 0, tests[i].flags, (BYTE *)buf, &size, NULL, NULL);
++        ok(ret == !!tests[i].expect, "got %d, error %lu\n", ret, GetLastError());
++        if (ret) ok(!strcmp(buf, tests[i].expect), "got %s\n", debugstr_a(buf));
++        winetest_pop_context();
++    }
++
++    size = 0;
++    ret = CryptBinaryToStringA((const BYTE *)"a>?b>", 5, nocrlf, NULL, &size);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(size == 8, "got %lu\n", size);
++    ret = CryptBinaryToStringA((const BYTE *)"a>?b>", 5, nocrlf, buf, &size);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(size == 7, "got %lu\n", size);
++    ok(!strcmp(buf, "YT4_Yj4"), "got %s\n", debugstr_a(buf));
++    ret = CryptBinaryToStringA((const BYTE *)"a>?b>", 5, nocrlf, buf, &size);
++    ok(!ret && GetLastError() == ERROR_MORE_DATA, "got %d, error %lu\n", ret, GetLastError());
++    ok(size == 8, "got %lu\n", size);
++    ret = CryptBinaryToStringW((const BYTE *)"a>?b>~", 6, nocrlf, NULL, &size);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(size == 9, "got %lu\n", size);
++    ret = CryptBinaryToStringW((const BYTE *)"a>?b>~", 6, nocrlf, textW, &size);
++    ok(ret, "got error %lu\n", GetLastError());
++    ok(size == 8, "got %lu\n", size);
++    ok(!wcscmp(textW, L"YT4_Yj5-"), "got %s\n", debugstr_w(textW));
++}
++
+ START_TEST(base64)
+ {
++    test_base64_variants();
+     test_CryptBinaryToString();
+     test_CryptStringToBinary();
+     test_hex_formats();
+-- 
+2.43.0
+

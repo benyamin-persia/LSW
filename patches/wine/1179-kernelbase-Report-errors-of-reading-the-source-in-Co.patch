@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 21:12:55 +0000
+Subject: [PATCH] kernelbase: Report errors of reading the source in
+ CopyFileEx().
+
+The copy was empty, and the program heard that everything was fine. MoveFileEx()
+to another volume deleted the source afterwards.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/kernelbase/file.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/kernelbase/file.c b/dlls/kernelbase/file.c
+index 2bc1a7a8..80ff0b77 100644
+--- a/dlls/kernelbase/file.c
++++ b/dlls/kernelbase/file.c
+@@ -517,6 +517,7 @@ static BOOL copy_file( const WCHAR *source, const WCHAR *dest, COPYFILE2_EXTENDE
+     IO_STATUS_BLOCK io;
+     DWORD count;
+     BOOL ret = FALSE;
++    DWORD error;
+     char *buffer;
+ 
+     if (cancel_ptr)
+@@ -588,9 +589,12 @@ static BOOL copy_file( const WCHAR *source, const WCHAR *dest, COPYFILE2_EXTENDE
+         return FALSE;
+     }
+ 
+-    while (ReadFile( h1, buffer, buffer_size, &count, NULL ) && count)
++    for (;;)
+     {
+         char *p = buffer;
++
++        if (!ReadFile( h1, buffer, buffer_size, &count, NULL ) && GetLastError() != ERROR_BROKEN_PIPE) goto done;
++        if (!count) break;
+         while (count != 0)
+         {
+             DWORD res;
+@@ -601,13 +605,14 @@ static BOOL copy_file( const WCHAR *source, const WCHAR *dest, COPYFILE2_EXTENDE
+     }
+     ret = TRUE;
+ done:
++    error = ret ? 0 : GetLastError();
+     /* Maintain the timestamp of source file to destination file and read-only attribute */
+     info.FileAttributes &= FILE_ATTRIBUTE_READONLY;
+     NtSetInformationFile( h2, &io, &info, sizeof(info), FileBasicInformation );
+     HeapFree( GetProcessHeap(), 0, buffer );
+     CloseHandle( h1 );
+     CloseHandle( h2 );
+-    if (ret) SetLastError( 0 );
++    SetLastError( error );
+     return ret;
+ }
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,5396 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 21:54:29 +0000
+Subject: [PATCH] wmp: Make the player usable from scripts.
+
+WMPlayer.OCX had no IDispatch, so CreateObject failed in scripts. All its objects now have one over the type library,
+and the events have names there. Scripts can play sounds and playlists and wait for their end with playState or with the
+events, whether they look after messages in the meantime or not. Media keeps its duration after it was asked for, errors
+are collected in the error object, and stop() no longer closes the media.
+
+Without a sound device the media is played silently, so that scripts still see it end.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/wmp/Makefile.in    |    7 +-
+ dlls/wmp/collections.c  |  826 +++++++++++++++++++
+ dlls/wmp/events.c       |    4 +-
+ dlls/wmp/oleobj.c       |   23 +-
+ dlls/wmp/playback.c     |  589 ++++++++++++++
+ dlls/wmp/player.c       | 1691 ++++++++++++++++++++++++++-------------
+ dlls/wmp/playlist.c     |  253 ++++++
+ dlls/wmp/silent.c       |   60 ++
+ dlls/wmp/tests/media.c  |  447 ++++++++++-
+ dlls/wmp/tests/oleobj.c |    8 +-
+ dlls/wmp/wmp_main.c     |   38 +
+ dlls/wmp/wmp_private.h  |   96 ++-
+ include/wmp.idl         |  117 ++-
+ 13 files changed, 3578 insertions(+), 581 deletions(-)
+ create mode 100644 dlls/wmp/collections.c
+ create mode 100644 dlls/wmp/playback.c
+ create mode 100644 dlls/wmp/playlist.c
+ create mode 100644 dlls/wmp/silent.c
+
+diff --git a/dlls/wmp/Makefile.in b/dlls/wmp/Makefile.in
+index c3c18fde..cccd24fe 100644
+--- a/dlls/wmp/Makefile.in
++++ b/dlls/wmp/Makefile.in
+@@ -1,10 +1,15 @@
+ MODULE    = wmp.dll
+-IMPORTS   = oleaut32 ole32 urlmon shlwapi user32 gdi32
++IMPORTS   = strmiids strmbase uuid oleaut32 ole32 urlmon shlwapi user32 gdi32
++DELAYIMPORTS = shell32
+ 
+ SOURCES = \
++	collections.c \
+ 	events.c \
+ 	oleobj.c \
++	playback.c \
+ 	player.c \
++	playlist.c \
+ 	rsrc.rc \
++	silent.c \
+ 	wmp_main.c \
+ 	wmp_typelib.idl
+diff --git a/dlls/wmp/collections.c b/dlls/wmp/collections.c
+new file mode 100644
+index 00000000..c0d31466
+--- /dev/null
++++ b/dlls/wmp/collections.c
+@@ -0,0 +1,826 @@
++/*
++ * Library, playlist, drive and error collections of the player object
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "wmp_private.h"
++
++#include <nserror.h>
++#include <winioctl.h>
++#include "wmpids.h"
++#include "shlwapi.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wmp);
++
++/* IUnknown and IDispatch of an object with one interface: struct obj has the members iface, ref and maybe others that
++ * obj_destroy() cleans up. */
++#define DISPATCH_OBJECT(obj, type) \
++static inline struct obj *impl_from_##type(type *iface) \
++{ \
++    return CONTAINING_RECORD(iface, struct obj, type##_iface); \
++} \
++\
++static HRESULT WINAPI obj##_QueryInterface(type *iface, REFIID riid, void **ppv) \
++{ \
++    TRACE("%p, %s, %p\n", iface, debugstr_guid(riid), ppv); \
++    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IDispatch) || IsEqualGUID(riid, &IID_##type)) \
++    { \
++        *ppv = iface; \
++        type##_AddRef(iface); \
++        return S_OK; \
++    } \
++    WARN("unsupported interface %s\n", debugstr_guid(riid)); \
++    *ppv = NULL; \
++    return E_NOINTERFACE; \
++} \
++\
++static ULONG WINAPI obj##_AddRef(type *iface) \
++{ \
++    return InterlockedIncrement(&impl_from_##type(iface)->ref); \
++} \
++\
++static ULONG WINAPI obj##_Release(type *iface) \
++{ \
++    struct obj *obj = impl_from_##type(iface); \
++    ULONG ref = InterlockedDecrement(&obj->ref); \
++\
++    if (!ref) \
++    { \
++        obj##_destroy(obj); \
++        free(obj); \
++    } \
++    return ref; \
++} \
++\
++static HRESULT WINAPI obj##_GetTypeInfoCount(type *iface, UINT *count) \
++{ \
++    *count = 1; \
++    return S_OK; \
++} \
++\
++static HRESULT WINAPI obj##_GetTypeInfo(type *iface, UINT index, LCID lcid, ITypeInfo **typeinfo) \
++{ \
++    return disp_get_typeinfo(type##_tid, index, typeinfo); \
++} \
++\
++static HRESULT WINAPI obj##_GetIDsOfNames(type *iface, REFIID riid, OLECHAR **names, UINT count, LCID lcid, DISPID *ids) \
++{ \
++    return disp_get_ids(type##_tid, names, count, ids); \
++} \
++\
++static HRESULT WINAPI obj##_Invoke(type *iface, DISPID id, REFIID riid, LCID lcid, WORD flags, DISPPARAMS *params, \
++        VARIANT *result, EXCEPINFO *excepinfo, UINT *arg_err) \
++{ \
++    TRACE("%p, %ld, %#x\n", iface, id, flags); \
++    return disp_invoke(type##_tid, iface, id, flags, params, result, excepinfo, arg_err); \
++}
++
++#define DISPATCH_METHODS(obj) \
++    obj##_QueryInterface, \
++    obj##_AddRef, \
++    obj##_Release, \
++    obj##_GetTypeInfoCount, \
++    obj##_GetTypeInfo, \
++    obj##_GetIDsOfNames, \
++    obj##_Invoke
++
++/* Errors */
++
++struct error_item
++{
++    IWMPErrorItem IWMPErrorItem_iface;
++    LONG ref;
++    HRESULT code;
++    WCHAR *url;
++};
++
++static void error_item_destroy(struct error_item *item)
++{
++    free(item->url);
++}
++
++DISPATCH_OBJECT(error_item, IWMPErrorItem)
++
++static HRESULT WINAPI error_item_get_errorCode(IWMPErrorItem *iface, LONG *code)
++{
++    if (!code) return E_POINTER;
++    *code = impl_from_IWMPErrorItem(iface)->code;
++    return S_OK;
++}
++
++static HRESULT WINAPI error_item_get_errorDescription(IWMPErrorItem *iface, BSTR *description)
++{
++    struct error_item *item = impl_from_IWMPErrorItem(iface);
++    const WCHAR *text;
++
++    switch (item->code)
++    {
++    case NS_E_WMP_CANNOT_FIND_FILE:
++        text = L"The file could not be found. Its name may be misspelled, or it was moved, renamed or deleted.";
++        break;
++    case NS_E_WMP_FILE_OPEN_FAILED:
++        text = L"The file could not be opened. It may be in use, or access to it is denied.";
++        break;
++    case NS_E_WMP_AUDIO_HW_PROBLEM:
++        text = L"The file could not be played because of a problem with the sound device.";
++        break;
++    case NS_E_WMP_UNSUPPORTED_FORMAT:
++        text = L"The file could not be played. Its type or the codec that it was compressed with isn't supported.";
++        break;
++    default:
++        text = L"The file could not be played.";
++        break;
++    }
++    return return_bstr(text, description);
++}
++
++static HRESULT WINAPI error_item_get_errorContext(IWMPErrorItem *iface, VARIANT *context)
++{
++    struct error_item *item = impl_from_IWMPErrorItem(iface);
++
++    if (!context) return E_POINTER;
++    V_VT(context) = VT_BSTR;
++    return return_bstr(item->url ? item->url : L"", &V_BSTR(context));
++}
++
++static HRESULT WINAPI error_item_get_remedy(IWMPErrorItem *iface, LONG *remedy)
++{
++    if (!remedy) return E_POINTER;
++    *remedy = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI error_item_get_customUrl(IWMPErrorItem *iface, BSTR *url)
++{
++    return return_bstr(L"", url);
++}
++
++static const IWMPErrorItemVtbl error_item_vtbl =
++{
++    DISPATCH_METHODS(error_item),
++    error_item_get_errorCode,
++    error_item_get_errorDescription,
++    error_item_get_errorContext,
++    error_item_get_remedy,
++    error_item_get_customUrl
++};
++
++struct error
++{
++    IWMPError IWMPError_iface;
++    LONG ref;
++    WindowsMediaPlayer *wmp;
++};
++
++static void error_destroy(struct error *error)
++{
++    IWMPPlayer4_Release(&error->wmp->IWMPPlayer4_iface);
++}
++
++DISPATCH_OBJECT(error, IWMPError)
++
++static HRESULT WINAPI error_clearErrorQueue(IWMPError *iface)
++{
++    clear_errors(impl_from_IWMPError(iface)->wmp);
++    return S_OK;
++}
++
++static HRESULT WINAPI error_get_errorCount(IWMPError *iface, LONG *count)
++{
++    struct error *error = impl_from_IWMPError(iface);
++
++    if (!count) return E_POINTER;
++    process_graph_events(error->wmp);
++    *count = error->wmp->error_count;
++    return S_OK;
++}
++
++static HRESULT WINAPI error_get_Item(IWMPError *iface, LONG index, IWMPErrorItem **ret)
++{
++    struct error *error = impl_from_IWMPError(iface);
++    struct error_item *item;
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    if (index < 0 || index >= error->wmp->error_count) return E_INVALIDARG;
++    if (!(item = calloc(1, sizeof(*item)))) return E_OUTOFMEMORY;
++    item->IWMPErrorItem_iface.lpVtbl = &error_item_vtbl;
++    item->ref = 1;
++    item->code = error->wmp->errors[index].code;
++    if (error->wmp->errors[index].url) item->url = wcsdup(error->wmp->errors[index].url);
++    *ret = &item->IWMPErrorItem_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI error_webHelp(IWMPError *iface)
++{
++    FIXME("%p\n", iface);
++    return S_FALSE;
++}
++
++static const IWMPErrorVtbl error_vtbl =
++{
++    DISPATCH_METHODS(error),
++    error_clearErrorQueue,
++    error_get_errorCount,
++    error_get_Item,
++    error_webHelp
++};
++
++HRESULT create_error(WindowsMediaPlayer *wmp, IWMPError **ret)
++{
++    struct error *error;
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    if (!(error = calloc(1, sizeof(*error)))) return E_OUTOFMEMORY;
++    error->IWMPError_iface.lpVtbl = &error_vtbl;
++    error->ref = 1;
++    error->wmp = wmp;
++    IWMPPlayer4_AddRef(&wmp->IWMPPlayer4_iface);
++    *ret = &error->IWMPError_iface;
++    return S_OK;
++}
++
++/* Drives */
++
++struct cdrom
++{
++    IWMPCdrom IWMPCdrom_iface;
++    LONG ref;
++    WCHAR letter;
++};
++
++static void cdrom_destroy(struct cdrom *cdrom)
++{
++}
++
++DISPATCH_OBJECT(cdrom, IWMPCdrom)
++
++static HRESULT WINAPI cdrom_get_driveSpecifier(IWMPCdrom *iface, BSTR *drive)
++{
++    WCHAR name[] = {impl_from_IWMPCdrom(iface)->letter, ':', 0};
++
++    return return_bstr(name, drive);
++}
++
++static HRESULT WINAPI cdrom_get_Playlist(IWMPCdrom *iface, IWMPPlaylist **playlist)
++{
++    WCHAR root[] = {impl_from_IWMPCdrom(iface)->letter, ':', '\\', 0}, label[MAX_PATH];
++
++    if (!playlist) return E_POINTER;
++    FIXME("the tracks of audio discs aren't listed\n");
++    if (!GetVolumeInformationW(root, label, ARRAY_SIZE(label), NULL, NULL, NULL, NULL, 0)) label[0] = 0;
++    return create_playlist(label, NULL, playlist);
++}
++
++static HRESULT WINAPI cdrom_eject(IWMPCdrom *iface)
++{
++    /* The drives don't tell whether their door is open, but this method has to close it then. */
++    static LONG opened;
++    WCHAR letter = impl_from_IWMPCdrom(iface)->letter, path[] = {'\\', '\\', '.', '\\', letter, ':', 0};
++    LONG mask = 1u << (letter - 'A');
++    HRESULT hr = S_OK;
++    HANDLE device;
++    DWORD size;
++
++    TRACE("%p\n", iface);
++
++    device = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
++    if (device == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
++    if (!DeviceIoControl(device, (opened & mask) ? IOCTL_STORAGE_LOAD_MEDIA : IOCTL_STORAGE_EJECT_MEDIA,
++            NULL, 0, NULL, 0, &size, NULL))
++        hr = HRESULT_FROM_WIN32(GetLastError());
++    else
++        InterlockedXor(&opened, mask);
++    CloseHandle(device);
++    return hr;
++}
++
++static const IWMPCdromVtbl cdrom_vtbl =
++{
++    DISPATCH_METHODS(cdrom),
++    cdrom_get_driveSpecifier,
++    cdrom_get_Playlist,
++    cdrom_eject
++};
++
++static HRESULT create_cdrom(WCHAR letter, IWMPCdrom **ret)
++{
++    struct cdrom *cdrom;
++
++    if (!(cdrom = calloc(1, sizeof(*cdrom)))) return E_OUTOFMEMORY;
++    cdrom->IWMPCdrom_iface.lpVtbl = &cdrom_vtbl;
++    cdrom->ref = 1;
++    cdrom->letter = letter;
++    *ret = &cdrom->IWMPCdrom_iface;
++    return S_OK;
++}
++
++struct cdrom_collection
++{
++    IWMPCdromCollection IWMPCdromCollection_iface;
++    LONG ref;
++    LONG count;
++    WCHAR letters[26];
++};
++
++static void cdrom_collection_destroy(struct cdrom_collection *collection)
++{
++}
++
++DISPATCH_OBJECT(cdrom_collection, IWMPCdromCollection)
++
++static HRESULT WINAPI cdrom_collection_get_count(IWMPCdromCollection *iface, LONG *count)
++{
++    if (!count) return E_POINTER;
++    *count = impl_from_IWMPCdromCollection(iface)->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI cdrom_collection_Item(IWMPCdromCollection *iface, LONG index, IWMPCdrom **ret)
++{
++    struct cdrom_collection *collection = impl_from_IWMPCdromCollection(iface);
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    if (index < 0 || index >= collection->count) return E_INVALIDARG;
++    return create_cdrom(collection->letters[index], ret);
++}
++
++static HRESULT WINAPI cdrom_collection_getByDriveSpecifier(IWMPCdromCollection *iface, BSTR drive, IWMPCdrom **ret)
++{
++    struct cdrom_collection *collection = impl_from_IWMPCdromCollection(iface);
++    LONG i;
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    if (!drive || !drive[0] || drive[1] != ':') return E_INVALIDARG;
++    for (i = 0; i < collection->count; i++)
++        if (collection->letters[i] == towupper(drive[0])) return create_cdrom(collection->letters[i], ret);
++    return E_INVALIDARG;
++}
++
++static const IWMPCdromCollectionVtbl cdrom_collection_vtbl =
++{
++    DISPATCH_METHODS(cdrom_collection),
++    cdrom_collection_get_count,
++    cdrom_collection_Item,
++    cdrom_collection_getByDriveSpecifier
++};
++
++HRESULT create_cdrom_collection(IWMPCdromCollection **ret)
++{
++    struct cdrom_collection *collection;
++    DWORD drives = GetLogicalDrives();
++    WCHAR root[] = L"A:\\";
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    if (!(collection = calloc(1, sizeof(*collection)))) return E_OUTOFMEMORY;
++    collection->IWMPCdromCollection_iface.lpVtbl = &cdrom_collection_vtbl;
++    collection->ref = 1;
++    for (; drives; drives >>= 1, root[0]++)
++        if ((drives & 1) && GetDriveTypeW(root) == DRIVE_CDROM) collection->letters[collection->count++] = root[0];
++    *ret = &collection->IWMPCdromCollection_iface;
++    return S_OK;
++}
++
++/* The library: it holds what was added by this process, nothing is stored. */
++
++static WMPPlaylist *library;
++static WMPPlaylist **playlists;
++static LONG playlist_count;
++static CRITICAL_SECTION library_cs;
++static CRITICAL_SECTION_DEBUG library_cs_debug =
++{
++    0, 0, &library_cs,
++    { &library_cs_debug.ProcessLocksList, &library_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": library_cs") }
++};
++static CRITICAL_SECTION library_cs = { &library_cs_debug, -1, 0, 0, 0, 0 };
++
++void release_library(void)
++{
++    while (playlist_count) IWMPPlaylist_Release(&playlists[--playlist_count]->IWMPPlaylist_iface);
++    free(playlists);
++    if (library) IWMPPlaylist_Release(&library->IWMPPlaylist_iface);
++}
++
++static HRESULT get_library(WMPPlaylist **ret)
++{
++    IWMPPlaylist *playlist;
++    HRESULT hr;
++
++    if (!library)
++    {
++        if (FAILED(hr = create_playlist(L"All", NULL, &playlist))) return hr;
++        library = unsafe_impl_from_IWMPPlaylist(playlist);
++    }
++    *ret = library;
++    return S_OK;
++}
++
++static HRESULT get_library_items(const WCHAR *name, IWMPPlaylist **ret)
++{
++    WMPPlaylist *all;
++    HRESULT hr;
++    LONG i;
++
++    if (!ret) return E_POINTER;
++    if (FAILED(hr = create_playlist(name ? name : L"All", NULL, ret))) return hr;
++
++    EnterCriticalSection(&library_cs);
++    hr = get_library(&all);
++    for (i = 0; SUCCEEDED(hr) && i < all->count; i++)
++        if (!name || !wcsicmp(all->items[i]->name, name))
++            hr = playlist_insert(unsafe_impl_from_IWMPPlaylist(*ret), unsafe_impl_from_IWMPPlaylist(*ret)->count,
++                    &all->items[i]->IWMPMedia_iface);
++    LeaveCriticalSection(&library_cs);
++
++    if (FAILED(hr))
++    {
++        IWMPPlaylist_Release(*ret);
++        *ret = NULL;
++    }
++    return hr;
++}
++
++struct media_collection
++{
++    IWMPMediaCollection IWMPMediaCollection_iface;
++    LONG ref;
++};
++
++static void media_collection_destroy(struct media_collection *collection)
++{
++}
++
++DISPATCH_OBJECT(media_collection, IWMPMediaCollection)
++
++static HRESULT WINAPI media_collection_add(IWMPMediaCollection *iface, BSTR url, IWMPMedia **media)
++{
++    WMPPlaylist *all;
++    HRESULT hr;
++
++    TRACE("%p, %s, %p\n", iface, debugstr_w(url), media);
++
++    if (!media) return E_POINTER;
++    if (!url || !*url) return E_INVALIDARG;
++    if (FAILED(hr = create_media_from_url(url, 0.0, media))) return hr;
++
++    EnterCriticalSection(&library_cs);
++    if (SUCCEEDED(hr = get_library(&all)) && playlist_find(all, *media) == -1)
++        hr = playlist_insert(all, all->count, *media);
++    LeaveCriticalSection(&library_cs);
++    if (FAILED(hr))
++    {
++        IWMPMedia_Release(*media);
++        *media = NULL;
++    }
++    return hr;
++}
++
++static HRESULT WINAPI media_collection_getAll(IWMPMediaCollection *iface, IWMPPlaylist **items)
++{
++    return get_library_items(NULL, items);
++}
++
++static HRESULT WINAPI media_collection_getByName(IWMPMediaCollection *iface, BSTR name, IWMPPlaylist **items)
++{
++    return get_library_items(name ? name : L"", items);
++}
++
++/* No tags are read from the files, so no item has any of the attributes. */
++static HRESULT get_items_without_result(const WCHAR *name, IWMPPlaylist **items)
++{
++    FIXME("%s\n", debugstr_w(name));
++    if (!items) return E_POINTER;
++    return create_playlist(name, NULL, items);
++}
++
++static HRESULT WINAPI media_collection_getByGenre(IWMPMediaCollection *iface, BSTR genre, IWMPPlaylist **items)
++{
++    return get_items_without_result(genre, items);
++}
++
++static HRESULT WINAPI media_collection_getByAuthor(IWMPMediaCollection *iface, BSTR author, IWMPPlaylist **items)
++{
++    return get_items_without_result(author, items);
++}
++
++static HRESULT WINAPI media_collection_getByAlbum(IWMPMediaCollection *iface, BSTR album, IWMPPlaylist **items)
++{
++    return get_items_without_result(album, items);
++}
++
++static HRESULT WINAPI media_collection_getByAttribute(IWMPMediaCollection *iface, BSTR attribute, BSTR value,
++        IWMPPlaylist **items)
++{
++    if (attribute && (!wcsicmp(attribute, L"Title") || !wcsicmp(attribute, L"Name")))
++        return get_library_items(value ? value : L"", items);
++    if (attribute && !wcsicmp(attribute, L"MediaType") && value && !wcsicmp(value, L"audio"))
++        return get_library_items(NULL, items);
++    return get_items_without_result(value, items);
++}
++
++static HRESULT WINAPI media_collection_remove(IWMPMediaCollection *iface, IWMPMedia *item, VARIANT_BOOL delete_file)
++{
++    WMPPlaylist *all;
++    HRESULT hr;
++
++    TRACE("%p, %p, %x\n", iface, item, delete_file);
++
++    if (!item) return E_POINTER;
++    if (delete_file) FIXME("the file isn't deleted\n");
++    EnterCriticalSection(&library_cs);
++    if (SUCCEEDED(hr = get_library(&all))) hr = IWMPPlaylist_removeItem(&all->IWMPPlaylist_iface, item);
++    LeaveCriticalSection(&library_cs);
++    return hr;
++}
++
++static HRESULT WINAPI media_collection_getAttributeStringCollection(IWMPMediaCollection *iface, BSTR attribute,
++        BSTR type, IWMPStringCollection **strings)
++{
++    FIXME("%p, %s, %s, %p\n", iface, debugstr_w(attribute), debugstr_w(type), strings);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI media_collection_getMediaAtom(IWMPMediaCollection *iface, BSTR name, LONG *atom)
++{
++    FIXME("%p, %s, %p\n", iface, debugstr_w(name), atom);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI media_collection_setDeleted(IWMPMediaCollection *iface, IWMPMedia *item, VARIANT_BOOL deleted)
++{
++    FIXME("%p, %p, %x\n", iface, item, deleted);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI media_collection_isDeleted(IWMPMediaCollection *iface, IWMPMedia *item, VARIANT_BOOL *deleted)
++{
++    if (!deleted) return E_POINTER;
++    *deleted = VARIANT_FALSE;
++    return S_OK;
++}
++
++static const IWMPMediaCollectionVtbl media_collection_vtbl =
++{
++    DISPATCH_METHODS(media_collection),
++    media_collection_add,
++    media_collection_getAll,
++    media_collection_getByName,
++    media_collection_getByGenre,
++    media_collection_getByAuthor,
++    media_collection_getByAlbum,
++    media_collection_getByAttribute,
++    media_collection_remove,
++    media_collection_getAttributeStringCollection,
++    media_collection_getMediaAtom,
++    media_collection_setDeleted,
++    media_collection_isDeleted
++};
++
++HRESULT create_media_collection(IWMPMediaCollection **ret)
++{
++    struct media_collection *collection;
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    if (!(collection = calloc(1, sizeof(*collection)))) return E_OUTOFMEMORY;
++    collection->IWMPMediaCollection_iface.lpVtbl = &media_collection_vtbl;
++    collection->ref = 1;
++    *ret = &collection->IWMPMediaCollection_iface;
++    return S_OK;
++}
++
++struct playlist_array
++{
++    IWMPPlaylistArray IWMPPlaylistArray_iface;
++    LONG ref;
++    LONG count;
++    WMPPlaylist **items;
++};
++
++static void playlist_array_destroy(struct playlist_array *array)
++{
++    while (array->count) IWMPPlaylist_Release(&array->items[--array->count]->IWMPPlaylist_iface);
++    free(array->items);
++}
++
++DISPATCH_OBJECT(playlist_array, IWMPPlaylistArray)
++
++static HRESULT WINAPI playlist_array_get_count(IWMPPlaylistArray *iface, LONG *count)
++{
++    if (!count) return E_POINTER;
++    *count = impl_from_IWMPPlaylistArray(iface)->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI playlist_array_Item(IWMPPlaylistArray *iface, LONG index, IWMPPlaylist **item)
++{
++    struct playlist_array *array = impl_from_IWMPPlaylistArray(iface);
++
++    if (!item) return E_POINTER;
++    *item = NULL;
++    if (index < 0 || index >= array->count) return E_INVALIDARG;
++    *item = &array->items[index]->IWMPPlaylist_iface;
++    IWMPPlaylist_AddRef(*item);
++    return S_OK;
++}
++
++static const IWMPPlaylistArrayVtbl playlist_array_vtbl =
++{
++    DISPATCH_METHODS(playlist_array),
++    playlist_array_get_count,
++    playlist_array_Item
++};
++
++static HRESULT get_playlists(const WCHAR *name, IWMPPlaylistArray **ret)
++{
++    struct playlist_array *array;
++    LONG i;
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    if (!(array = calloc(1, sizeof(*array)))) return E_OUTOFMEMORY;
++    array->IWMPPlaylistArray_iface.lpVtbl = &playlist_array_vtbl;
++    array->ref = 1;
++
++    EnterCriticalSection(&library_cs);
++    if ((array->items = calloc(max(playlist_count, 1), sizeof(*array->items))))
++    {
++        for (i = 0; i < playlist_count; i++)
++        {
++            if (name && wcsicmp(playlists[i]->name, name)) continue;
++            array->items[array->count++] = playlists[i];
++            IWMPPlaylist_AddRef(&playlists[i]->IWMPPlaylist_iface);
++        }
++    }
++    LeaveCriticalSection(&library_cs);
++
++    if (!array->items)
++    {
++        IWMPPlaylistArray_Release(&array->IWMPPlaylistArray_iface);
++        return E_OUTOFMEMORY;
++    }
++    *ret = &array->IWMPPlaylistArray_iface;
++    return S_OK;
++}
++
++static HRESULT add_playlist(IWMPPlaylist *playlist)
++{
++    WMPPlaylist **new;
++    HRESULT hr = E_OUTOFMEMORY;
++
++    EnterCriticalSection(&library_cs);
++    if ((new = realloc(playlists, (playlist_count + 1) * sizeof(*new))))
++    {
++        playlists = new;
++        playlists[playlist_count++] = unsafe_impl_from_IWMPPlaylist(playlist);
++        IWMPPlaylist_AddRef(playlist);
++        hr = S_OK;
++    }
++    LeaveCriticalSection(&library_cs);
++    return hr;
++}
++
++struct playlist_collection
++{
++    IWMPPlaylistCollection IWMPPlaylistCollection_iface;
++    LONG ref;
++};
++
++static void playlist_collection_destroy(struct playlist_collection *collection)
++{
++}
++
++DISPATCH_OBJECT(playlist_collection, IWMPPlaylistCollection)
++
++static HRESULT WINAPI playlist_collection_newPlaylist(IWMPPlaylistCollection *iface, BSTR name, IWMPPlaylist **ret)
++{
++    HRESULT hr;
++
++    TRACE("%p, %s, %p\n", iface, debugstr_w(name), ret);
++
++    if (!ret) return E_POINTER;
++    if (FAILED(hr = create_playlist(name, NULL, ret))) return hr;
++    if (FAILED(hr = add_playlist(*ret)))
++    {
++        IWMPPlaylist_Release(*ret);
++        *ret = NULL;
++    }
++    return hr;
++}
++
++static HRESULT WINAPI playlist_collection_getAll(IWMPPlaylistCollection *iface, IWMPPlaylistArray **array)
++{
++    return get_playlists(NULL, array);
++}
++
++static HRESULT WINAPI playlist_collection_getByName(IWMPPlaylistCollection *iface, BSTR name, IWMPPlaylistArray **array)
++{
++    return get_playlists(name ? name : L"", array);
++}
++
++static HRESULT WINAPI playlist_collection_remove(IWMPPlaylistCollection *iface, IWMPPlaylist *playlist)
++{
++    HRESULT hr = E_INVALIDARG;
++    LONG i;
++
++    TRACE("%p, %p\n", iface, playlist);
++
++    if (!playlist) return E_POINTER;
++    EnterCriticalSection(&library_cs);
++    for (i = 0; i < playlist_count; i++)
++    {
++        if (&playlists[i]->IWMPPlaylist_iface != playlist) continue;
++        playlist_count--;
++        memmove(playlists + i, playlists + i + 1, (playlist_count - i) * sizeof(*playlists));
++        IWMPPlaylist_Release(playlist);
++        hr = S_OK;
++        break;
++    }
++    LeaveCriticalSection(&library_cs);
++    return hr;
++}
++
++static HRESULT WINAPI playlist_collection_setDeleted(IWMPPlaylistCollection *iface, IWMPPlaylist *playlist, VARIANT_BOOL deleted)
++{
++    FIXME("%p, %p, %x\n", iface, playlist, deleted);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI playlist_collection_isDeleted(IWMPPlaylistCollection *iface, IWMPPlaylist *playlist, VARIANT_BOOL *deleted)
++{
++    if (!deleted) return E_POINTER;
++    *deleted = VARIANT_FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI playlist_collection_importPlaylist(IWMPPlaylistCollection *iface, IWMPPlaylist *item, IWMPPlaylist **ret)
++{
++    WMPPlaylist *playlist, *copy;
++    HRESULT hr;
++    LONG i;
++
++    TRACE("%p, %p, %p\n", iface, item, ret);
++
++    if (!ret || !item) return E_POINTER;
++    *ret = NULL;
++    if (!(playlist = unsafe_impl_from_IWMPPlaylist(item))) return E_INVALIDARG;
++    if (FAILED(hr = create_playlist(playlist->name, playlist->url, ret))) return hr;
++    copy = unsafe_impl_from_IWMPPlaylist(*ret);
++    for (i = 0; SUCCEEDED(hr) && i < playlist->count; i++)
++        hr = playlist_insert(copy, i, &playlist->items[i]->IWMPMedia_iface);
++    if (SUCCEEDED(hr)) hr = add_playlist(*ret);
++    if (FAILED(hr))
++    {
++        IWMPPlaylist_Release(*ret);
++        *ret = NULL;
++    }
++    return hr;
++}
++
++static const IWMPPlaylistCollectionVtbl playlist_collection_vtbl =
++{
++    DISPATCH_METHODS(playlist_collection),
++    playlist_collection_newPlaylist,
++    playlist_collection_getAll,
++    playlist_collection_getByName,
++    playlist_collection_remove,
++    playlist_collection_setDeleted,
++    playlist_collection_isDeleted,
++    playlist_collection_importPlaylist
++};
++
++HRESULT create_playlist_collection(IWMPPlaylistCollection **ret)
++{
++    struct playlist_collection *collection;
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    if (!(collection = calloc(1, sizeof(*collection)))) return E_OUTOFMEMORY;
++    collection->IWMPPlaylistCollection_iface.lpVtbl = &playlist_collection_vtbl;
++    collection->ref = 1;
++    *ret = &collection->IWMPPlaylistCollection_iface;
++    return S_OK;
++}
+diff --git a/dlls/wmp/events.c b/dlls/wmp/events.c
+index 103dde8a..22339caa 100644
+--- a/dlls/wmp/events.c
++++ b/dlls/wmp/events.c
+@@ -71,7 +71,7 @@ static HRESULT WINAPI ConnectionPointContainer_FindConnectionPoint(IConnectionPo
+ 
+     *ppCP = NULL;
+ 
+-    if(IsEqualGUID(&IID__WMPOCXEvents, riid)) {
++    if(IsEqualGUID(&DIID__WMPOCXEvents, riid)) {
+         TRACE("(%p)->(IID__WMPOCXEvents %p)\n", This, ppCP);
+         *ppCP = &This->wmpocx->IConnectionPoint_iface;
+     }
+@@ -392,7 +392,7 @@ static void ConnectionPoint_Create(REFIID riid, ConnectionPoint **cp,
+ void ConnectionPointContainer_Init(WindowsMediaPlayer *wmp)
+ {
+     wmp->IConnectionPointContainer_iface.lpVtbl = &ConnectionPointContainerVtbl;
+-    ConnectionPoint_Create(&IID__WMPOCXEvents, &wmp->wmpocx, &wmp->IConnectionPointContainer_iface);
++    ConnectionPoint_Create(&DIID__WMPOCXEvents, &wmp->wmpocx, &wmp->IConnectionPointContainer_iface);
+ }
+ 
+ void ConnectionPointContainer_Destroy(WindowsMediaPlayer *wmp)
+diff --git a/dlls/wmp/oleobj.c b/dlls/wmp/oleobj.c
+index 2388dd59..6830eb88 100644
+--- a/dlls/wmp/oleobj.c
++++ b/dlls/wmp/oleobj.c
+@@ -61,26 +61,12 @@ static LRESULT WINAPI wmp_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
+     switch(msg) {
+     case WM_PAINT: {
+         PAINTSTRUCT ps;
+-        HFONT font;
+-        RECT rect;
+         HDC hdc;
+ 
+         TRACE("WM_PAINT\n");
+ 
+-        GetClientRect(hwnd, &rect);
+         hdc = BeginPaint(hwnd, &ps);
+-
+-        SelectObject(hdc, GetStockObject(DC_BRUSH));
+-        SetDCBrushColor(hdc, RGB(255,0,0));
+-        SetBkColor(hdc, RGB(255,0,0));
+-
+-        font = CreateFontA(25,0,0,0,400,0,0,0,ANSI_CHARSET,0,0,DEFAULT_QUALITY,DEFAULT_PITCH,NULL);
+-        SelectObject(hdc, font);
+-
+-        Rectangle(hdc, rect.left, rect.top, rect.right, rect.bottom);
+-        DrawTextA(hdc, "FIXME: WMP", -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+-
+-        DeleteObject(font);
++        FillRect(hdc, &ps.rcPaint, GetStockObject(BLACK_BRUSH));
+         EndPaint(hwnd, &ps);
+         break;
+     }
+@@ -269,6 +255,9 @@ static HRESULT WINAPI OleObject_QueryInterface(IOleObject *iface, REFIID riid, v
+     }else if(IsEqualGUID(riid, &IID_IWMPCore3)) {
+         TRACE("(%p)->(IID_IWMPCore3 %p)\n", This, ppv);
+         *ppv = &This->IWMPPlayer4_iface;
++    }else if(IsEqualGUID(riid, &IID_IDispatch)) {
++        TRACE("(%p)->(IID_IDispatch %p)\n", This, ppv);
++        *ppv = &This->IWMPPlayer4_iface;
+     }else if(IsEqualGUID(riid, &IID_IWMPPlayer4)) {
+         TRACE("(%p)->(IID_IWMPPlayer4 %p)\n", This, ppv);
+         *ppv = &This->IWMPPlayer4_iface;
+@@ -277,7 +266,7 @@ static HRESULT WINAPI OleObject_QueryInterface(IOleObject *iface, REFIID riid, v
+         *ppv = &This->IWMPPlayer_iface;
+     }else if(IsEqualGUID(riid, &IID_IWMPSettings)) {
+         TRACE("(%p)->(IID_IWMPSettings %p)\n", This, ppv);
+-        *ppv = &This->IWMPSettings_iface;
++        *ppv = &This->IWMPSettings2_iface;
+     }else if(IsEqualGUID(riid, &IID_IOleControl)) {
+         TRACE("(%p)->(IID_IOleControl %p)\n", This, ppv);
+         *ppv = &This->IOleControl_iface;
+@@ -802,7 +791,7 @@ static HRESULT WINAPI ProvideClassInfo2_GetGUID(IProvideClassInfo2 *iface, DWORD
+         return E_INVALIDARG;
+     }
+ 
+-    *pGUID = IID__WMPOCXEvents;
++    *pGUID = DIID__WMPOCXEvents;
+     return S_OK;
+ }
+ 
+diff --git a/dlls/wmp/playback.c b/dlls/wmp/playback.c
+new file mode 100644
+index 00000000..993dc62f
+--- /dev/null
++++ b/dlls/wmp/playback.c
+@@ -0,0 +1,589 @@
++/*
++ * Playing of media in the player object
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define _CRT_RAND_S
++#include <stdlib.h>
++
++#include "wmp_private.h"
++
++#include <math.h>
++#include <nserror.h>
++#include <vfwmsgs.h>
++#include <control.h>
++#include <evcode.h>
++#include "wmpids.h"
++#include "shlwapi.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wmp);
++
++static void send_event(WindowsMediaPlayer *wmp, DISPID id, VARTYPE vt, LONG value, IDispatch *disp)
++{
++    DISPPARAMS params = {0};
++    VARIANTARG arg;
++
++    if (vt != VT_EMPTY)
++    {
++        V_VT(&arg) = vt;
++        if (vt == VT_DISPATCH) V_DISPATCH(&arg) = disp;
++        else V_I4(&arg) = value;
++        params.rgvarg = &arg;
++        params.cArgs = 1;
++    }
++    call_sink(wmp->wmpocx, id, &params);
++}
++
++static void set_open_state(WindowsMediaPlayer *wmp, LONG state)
++{
++    wmp->open_state = state;
++    send_event(wmp, DISPID_WMPCOREEVENT_OPENSTATECHANGE, VT_I4, state, NULL);
++}
++
++void set_play_state(WindowsMediaPlayer *wmp, LONG state)
++{
++    wmp->play_state = state;
++    send_event(wmp, DISPID_WMPCOREEVENT_PLAYSTATECHANGE, VT_I4, state, NULL);
++    send_event(wmp, DISPID_WMPCOREEVENT_STATUSCHANGE, VT_EMPTY, 0, NULL);
++}
++
++void clear_errors(WindowsMediaPlayer *wmp)
++{
++    while (wmp->error_count)
++        free(wmp->errors[--wmp->error_count].url);
++}
++
++static HRESULT translate_error(HRESULT hr)
++{
++    switch (hr)
++    {
++    case __HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND):
++    case __HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND):
++    case __HRESULT_FROM_WIN32(ERROR_INVALID_NAME):
++    case __HRESULT_FROM_WIN32(ERROR_BAD_NETPATH):
++    case VFW_E_NOT_FOUND:
++        return NS_E_WMP_CANNOT_FIND_FILE;
++    case __HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED):
++    case __HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION):
++        return NS_E_WMP_FILE_OPEN_FAILED;
++    case VFW_E_NO_AUDIO_HARDWARE:
++        return NS_E_WMP_AUDIO_HW_PROBLEM;
++    case VFW_E_CANNOT_RENDER:
++    case VFW_E_CANNOT_CONNECT:
++    case VFW_E_CANNOT_LOAD_SOURCE_FILTER:
++    case VFW_E_UNSUPPORTED_STREAM:
++    case VFW_E_UNKNOWN_FILE_TYPE:
++    case VFW_E_INVALID_FILE_FORMAT:
++        return NS_E_WMP_UNSUPPORTED_FORMAT;
++    default:
++        return hr;
++    }
++}
++
++static void report_error(WindowsMediaPlayer *wmp, HRESULT hr)
++{
++    IWMPMedia *media;
++
++    WARN("failed to play %s: %#lx\n", debugstr_w(wmp->media->url), hr);
++
++    if (wmp->error_count == ARRAY_SIZE(wmp->errors))
++    {
++        free(wmp->errors[0].url);
++        wmp->error_count--;
++        memmove(wmp->errors, wmp->errors + 1, wmp->error_count * sizeof(*wmp->errors));
++    }
++    wmp->errors[wmp->error_count].code = translate_error(hr);
++    wmp->errors[wmp->error_count].url = wcsdup(wmp->media->url);
++    wmp->error_count++;
++
++    send_event(wmp, DISPID_WMPCOREEVENT_ERROR, VT_EMPTY, 0, NULL);
++    if (wmp->media && SUCCEEDED(clone_media(wmp->media, &media)))
++    {
++        send_event(wmp, DISPID_WMPCOREEVENT_MEDIAERROR, VT_DISPATCH, 0, (IDispatch *)media);
++        IWMPMedia_Release(media);
++    }
++}
++
++WCHAR *get_media_path(const WCHAR *url)
++{
++    WCHAR *path;
++    DWORD size;
++
++    if (wcsnicmp(url, L"file:", 5))
++        return wcsdup(url);
++
++    size = max(wcslen(url) + 1, MAX_PATH);
++    if ((path = malloc(size * sizeof(*path))) && FAILED(PathCreateFromUrlW(url, path, &size, 0)))
++        wcscpy(path, url);
++    return path;
++}
++
++static HRESULT render_media(const WCHAR *url, BOOL silent, IGraphBuilder **ret)
++{
++    IGraphBuilder *graph;
++    IBaseFilter *filter;
++    WCHAR *path;
++    HRESULT hr;
++
++    *ret = NULL;
++    hr = CoCreateInstance(&CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, &IID_IGraphBuilder, (void **)&graph);
++    if (FAILED(hr))
++        return hr;
++
++    /* filters that are there already are preferred to others */
++    if (silent && SUCCEEDED(hr = create_silent_renderer(&filter)))
++    {
++        hr = IGraphBuilder_AddFilter(graph, filter, L"Silent audio renderer");
++        IBaseFilter_Release(filter);
++    }
++    if (SUCCEEDED(hr) && !(path = get_media_path(url)))
++        hr = E_OUTOFMEMORY;
++    if (SUCCEEDED(hr))
++    {
++        hr = IGraphBuilder_RenderFile(graph, path, NULL);
++        free(path);
++    }
++    if (FAILED(hr))
++        IGraphBuilder_Release(graph);
++    else
++        *ret = graph;
++    return hr;
++}
++
++static double get_graph_duration(IGraphBuilder *graph)
++{
++    IMediaSeeking *seeking;
++    LONGLONG duration = 0;
++
++    if (FAILED(IGraphBuilder_QueryInterface(graph, &IID_IMediaSeeking, (void **)&seeking)))
++        return 0.0;
++    if (FAILED(IMediaSeeking_SetTimeFormat(seeking, &TIME_FORMAT_MEDIA_TIME))
++            || FAILED(IMediaSeeking_GetDuration(seeking, &duration)))
++        duration = 0;
++    IMediaSeeking_Release(seeking);
++    return duration / 10000000.0;
++}
++
++double probe_duration(const WCHAR *url)
++{
++    IGraphBuilder *graph;
++    double duration;
++
++    /* nothing is downloaded only to know how long it is */
++    if (!*url || (wcsstr(url, L"://") && wcsnicmp(url, L"file:", 5)))
++        return 0.0;
++    if (FAILED(render_media(url, TRUE, &graph)))
++        return 0.0;
++    duration = get_graph_duration(graph);
++    IGraphBuilder_Release(graph);
++    return duration;
++}
++
++void close_graph(WindowsMediaPlayer *wmp)
++{
++    IMediaEventEx *event;
++
++    if (!wmp->filter_graph)
++        return;
++
++    if (wmp->media_event && SUCCEEDED(IMediaEvent_QueryInterface(wmp->media_event, &IID_IMediaEventEx, (void **)&event)))
++    {
++        IMediaEventEx_SetNotifyWindow(event, 0, 0, 0);
++        IMediaEventEx_Release(event);
++    }
++    if (wmp->media_control)
++    {
++        IMediaControl_Stop(wmp->media_control);
++        IMediaControl_Release(wmp->media_control);
++        wmp->media_control = NULL;
++    }
++    if (wmp->media_event)
++    {
++        IMediaEvent_Release(wmp->media_event);
++        wmp->media_event = NULL;
++    }
++    if (wmp->media_seeking)
++    {
++        IMediaSeeking_Release(wmp->media_seeking);
++        wmp->media_seeking = NULL;
++    }
++    if (wmp->basic_audio)
++    {
++        IBasicAudio_Release(wmp->basic_audio);
++        wmp->basic_audio = NULL;
++    }
++    IGraphBuilder_Release(wmp->filter_graph);
++    wmp->filter_graph = NULL;
++}
++
++static HRESULT open_graph(WindowsMediaPlayer *wmp)
++{
++    IGraphBuilder *graph, *silent;
++    IVideoWindow *window;
++    IMediaEventEx *event;
++    LONGLONG position;
++    HRESULT hr;
++
++    hr = render_media(wmp->media->url, FALSE, &graph);
++
++    /* Without a usable sound device the media still plays, only nothing is to be heard: a script waiting for the end
++     * of a sound would never go on otherwise. */
++    if (hr == VFW_E_CANNOT_RENDER || hr == VFW_E_NO_AUDIO_HARDWARE || hr == VFW_S_PARTIAL_RENDER || hr == VFW_S_AUDIO_NOT_RENDERED)
++    {
++        HRESULT hr2 = render_media(wmp->media->url, TRUE, &silent);
++
++        if (SUCCEEDED(hr2) && (!graph || hr2 == S_OK))
++        {
++            WARN("no sound output for %s\n", debugstr_w(wmp->media->url));
++            if (graph) IGraphBuilder_Release(graph);
++            graph = silent;
++            hr = hr2;
++        }
++        else if (SUCCEEDED(hr2))
++            IGraphBuilder_Release(silent);
++    }
++    if (FAILED(hr))
++        return hr;
++
++    wmp->filter_graph = graph;
++    hr = IGraphBuilder_QueryInterface(graph, &IID_IMediaControl, (void **)&wmp->media_control);
++    if (SUCCEEDED(hr))
++        hr = IGraphBuilder_QueryInterface(graph, &IID_IMediaSeeking, (void **)&wmp->media_seeking);
++    if (SUCCEEDED(hr))
++        hr = IMediaSeeking_SetTimeFormat(wmp->media_seeking, &TIME_FORMAT_MEDIA_TIME);
++    if (SUCCEEDED(hr))
++        hr = IGraphBuilder_QueryInterface(graph, &IID_IMediaEvent, (void **)&wmp->media_event);
++    if (SUCCEEDED(hr))
++        hr = IGraphBuilder_QueryInterface(graph, &IID_IMediaEventEx, (void **)&event);
++    if (SUCCEEDED(hr))
++    {
++        hr = IMediaEventEx_SetNotifyWindow(event, (OAHWND)wmp->msg_window, WM_WMPEVENT, (LONG_PTR)wmp);
++        IMediaEventEx_Release(event);
++    }
++    if (FAILED(hr))
++    {
++        close_graph(wmp);
++        return hr;
++    }
++
++    if (SUCCEEDED(IGraphBuilder_QueryInterface(graph, &IID_IBasicAudio, (void **)&wmp->basic_audio)))
++        update_volume(wmp);
++
++    /* a player that isn't part of a window doesn't show videos */
++    if (!wmp->hwnd && SUCCEEDED(IGraphBuilder_QueryInterface(graph, &IID_IVideoWindow, (void **)&window)))
++    {
++        IVideoWindow_put_AutoShow(window, OAFALSE);
++        IVideoWindow_Release(window);
++    }
++
++    if (!wmp->media->duration)
++        wmp->media->duration = get_graph_duration(graph);
++    if (wmp->rate != 1.0)
++        IMediaSeeking_SetRate(wmp->media_seeking, wmp->rate);
++    if (wmp->start_position)
++    {
++        position = wmp->start_position * 10000000;
++        IMediaSeeking_SetPositions(wmp->media_seeking, &position, AM_SEEKING_AbsolutePositioning,
++                NULL, AM_SEEKING_NoPositioning);
++        wmp->start_position = 0.0;
++    }
++    return S_OK;
++}
++
++void update_volume(WindowsMediaPlayer *wmp)
++{
++    LONG volume;
++
++    if (!wmp->basic_audio)
++        return;
++
++    /* IBasicAudio takes 1/100 dB, the volume of the player is a percentage */
++    if (wmp->mute || !wmp->volume)
++        volume = -10000;
++    else
++        volume = 2000.0 * log10(wmp->volume / 100.0);
++    IBasicAudio_put_Volume(wmp->basic_audio, volume);
++    IBasicAudio_put_Balance(wmp->basic_audio, wmp->balance * 100);
++}
++
++double get_position(WindowsMediaPlayer *wmp)
++{
++    LONGLONG position;
++
++    if (wmp->media_seeking && SUCCEEDED(IMediaSeeking_GetCurrentPosition(wmp->media_seeking, &position)))
++        return position / 10000000.0;
++    return wmp->start_position;
++}
++
++/* Changes what will be played, without any effect on the state. */
++static void replace_media(WindowsMediaPlayer *wmp, WMPMedia *media)
++{
++    if (media)
++        IWMPMedia_AddRef(&media->IWMPMedia_iface);
++    if (wmp->media)
++        IWMPMedia_Release(&wmp->media->IWMPMedia_iface);
++    wmp->media = media;
++    wmp->media_open = FALSE;
++    wmp->start_position = 0.0;
++}
++
++void select_item(WindowsMediaPlayer *wmp, LONG index)
++{
++    IWMPMedia *media;
++
++    wmp->generation++;
++    wmp->current = index;
++    replace_media(wmp, wmp->playlist->items[index]);
++    if (SUCCEEDED(clone_media(wmp->media, &media)))
++    {
++        send_event(wmp, DISPID_WMPCOREEVENT_CURRENTITEMCHANGE, VT_DISPATCH, 0, (IDispatch *)media);
++        IWMPMedia_Release(media);
++    }
++}
++
++void set_playlist(WindowsMediaPlayer *wmp, WMPPlaylist *playlist)
++{
++    IWMPPlaylist_AddRef(&playlist->IWMPPlaylist_iface);
++    wmp->generation++;
++    set_open_state(wmp, wmposPlaylistChanging);
++    if (wmp->filter_graph)
++    {
++        close_graph(wmp);
++        set_play_state(wmp, wmppsStopped);
++    }
++    IWMPPlaylist_Release(&wmp->playlist->IWMPPlaylist_iface);
++    wmp->playlist = playlist;
++    wmp->plays = wmp->items_played = wmp->current = 0;
++    replace_media(wmp, NULL);
++    set_open_state(wmp, wmposPlaylistChanged);
++    set_open_state(wmp, wmposPlaylistOpenNoMedia);
++    if (wmp->playlist == playlist && playlist->count && !wmp->media)
++        select_item(wmp, 0);
++}
++
++HRESULT set_media(WindowsMediaPlayer *wmp, WMPMedia *media)
++{
++    IWMPPlaylist *playlist;
++    LONG index;
++    HRESULT hr;
++
++    if (wmp->playlist->count > 1 && (index = playlist_find(wmp->playlist, &media->IWMPMedia_iface)) != -1)
++    {
++        if (wmp->filter_graph)
++        {
++            close_graph(wmp);
++            set_play_state(wmp, wmppsStopped);
++        }
++        select_item(wmp, index);
++        return S_OK;
++    }
++
++    if (FAILED(hr = create_playlist(media->name, media->url, &playlist)))
++        return hr;
++    if (SUCCEEDED(hr = playlist_insert(unsafe_impl_from_IWMPPlaylist(playlist), 0, &media->IWMPMedia_iface)))
++        set_playlist(wmp, unsafe_impl_from_IWMPPlaylist(playlist));
++    IWMPPlaylist_Release(playlist);
++    return hr;
++}
++
++void close_media(WindowsMediaPlayer *wmp)
++{
++    IWMPPlaylist *playlist;
++
++    if (FAILED(create_playlist(L"Playlist1", NULL, &playlist)))
++        return;
++    set_playlist(wmp, unsafe_impl_from_IWMPPlaylist(playlist));
++    IWMPPlaylist_Release(playlist);
++    set_open_state(wmp, wmposUndefined);
++    set_play_state(wmp, wmppsUndefined);
++}
++
++/* Returns the item to play when the current one ended, -1 at the end of everything. */
++static LONG get_next_item(WindowsMediaPlayer *wmp)
++{
++    LONG count = wmp->playlist->count, next;
++    unsigned int value = 0;
++
++    wmp->items_played++;
++    if (count < 2)
++        return wmp->loop || ++wmp->plays < wmp->play_count ? 0 : -1;
++
++    if (wmp->shuffle)
++    {
++        rand_s(&value);
++        next = value % (count - 1);
++        if (next >= wmp->current) next++;
++        if (wmp->loop || wmp->items_played % count) return next;
++        return ++wmp->plays < wmp->play_count ? next : -1;
++    }
++
++    if (wmp->current + 1 < count) return wmp->current + 1;
++    return wmp->loop || ++wmp->plays < wmp->play_count ? 0 : -1;
++}
++
++/* Starts or continues to play the current item. Whoever is told about a new state may do anything with the player,
++ * so whether it's still about the same thing has to be looked at after each event. */
++void play_media(WindowsMediaPlayer *wmp)
++{
++    LONG failures = 0, next;
++    DWORD generation;
++    BOOL opened;
++    HRESULT hr;
++
++    IWMPPlayer4_AddRef(&wmp->IWMPPlayer4_iface);
++    for (;;)
++    {
++        generation = ++wmp->generation;
++        opened = FALSE;
++        hr = S_OK;
++
++        if (!wmp->filter_graph)
++        {
++            if (!wmp->media_open)
++            {
++                set_open_state(wmp, wmposOpeningUnknownURL);
++                if (generation != wmp->generation) break;
++            }
++            hr = open_graph(wmp);
++            if (SUCCEEDED(hr) && !wmp->media_open)
++            {
++                opened = wmp->media_open = TRUE;
++                set_open_state(wmp, wmposMediaOpen);
++                if (generation != wmp->generation) break;
++            }
++        }
++        if (SUCCEEDED(hr) && opened && wmp->play_state != wmppsTransitioning)
++        {
++            set_play_state(wmp, wmppsTransitioning);
++            if (generation != wmp->generation) break;
++        }
++        if (SUCCEEDED(hr))
++            hr = IMediaControl_Run(wmp->media_control);
++        if (SUCCEEDED(hr))
++        {
++            set_play_state(wmp, wmppsPlaying);
++            break;
++        }
++
++        close_graph(wmp);
++        report_error(wmp, hr);
++        if (generation != wmp->generation) break;
++
++        /* the other items of the playlist may be fine */
++        if (++failures >= wmp->playlist->count || (next = get_next_item(wmp)) == -1)
++        {
++            set_open_state(wmp, wmposPlaylistOpenNoMedia);
++            if (generation == wmp->generation) set_play_state(wmp, wmppsReady);
++            break;
++        }
++        select_item(wmp, next);
++        if (++generation != wmp->generation) break;
++    }
++    IWMPPlayer4_Release(&wmp->IWMPPlayer4_iface);
++}
++
++HRESULT go_to_item(WindowsMediaPlayer *wmp, LONG index)
++{
++    BOOL play = wmp->play_state == wmppsPlaying || wmp->auto_start;
++    DWORD generation;
++
++    close_graph(wmp);
++    select_item(wmp, index);
++    generation = wmp->generation;
++    set_play_state(wmp, play ? wmppsTransitioning : wmppsReady);
++    if (play && generation == wmp->generation)
++        play_media(wmp);
++    return S_OK;
++}
++
++static void media_ended(WindowsMediaPlayer *wmp)
++{
++    DWORD generation = ++wmp->generation;
++    LONG next;
++
++    close_graph(wmp);
++    set_play_state(wmp, wmppsMediaEnded);
++    if (generation != wmp->generation) return;
++    set_play_state(wmp, wmppsTransitioning);
++    if (generation != wmp->generation) return;
++
++    if ((next = get_next_item(wmp)) != -1)
++    {
++        if (next != wmp->current && next < wmp->playlist->count)
++        {
++            select_item(wmp, next);
++            if (++generation != wmp->generation) return;
++        }
++        play_media(wmp);
++        return;
++    }
++
++    /* playing again starts with the first item */
++    if (wmp->current && wmp->playlist->count)
++    {
++        select_item(wmp, 0);
++        if (++generation != wmp->generation) return;
++    }
++    set_play_state(wmp, wmppsStopped);
++}
++
++void process_graph_events(WindowsMediaPlayer *wmp)
++{
++    BOOL ended = FALSE, failed = FALSE;
++    LONG_PTR param1, param2;
++    HRESULT hr = S_OK;
++    LONG code;
++
++    if (!wmp->media_event)
++        return;
++
++    while (!ended && !failed && IMediaEvent_GetEvent(wmp->media_event, &code, &param1, &param2, 0) == S_OK)
++    {
++        TRACE("got event %#lx\n", code);
++        switch (code)
++        {
++        case EC_COMPLETE:
++            ended = TRUE;
++            break;
++        case EC_ERRORABORT:
++        case EC_ERRORABORTEX:
++            failed = TRUE;
++            hr = param1;
++            break;
++        case EC_USERABORT:
++            IWMPControls_stop(&wmp->IWMPControls_iface);
++            return;
++        }
++        IMediaEvent_FreeEventParams(wmp->media_event, code, param1, param2);
++    }
++
++    IWMPPlayer4_AddRef(&wmp->IWMPPlayer4_iface);
++    if (ended)
++        media_ended(wmp);
++    else if (failed)
++    {
++        DWORD generation = ++wmp->generation;
++
++        close_graph(wmp);
++        report_error(wmp, FAILED(hr) ? hr : E_FAIL);
++        if (generation == wmp->generation) set_play_state(wmp, wmppsReady);
++    }
++    IWMPPlayer4_Release(&wmp->IWMPPlayer4_iface);
++}
+diff --git a/dlls/wmp/player.c b/dlls/wmp/player.c
+index 06b538ea..f43f79a9 100644
+--- a/dlls/wmp/player.c
++++ b/dlls/wmp/player.c
+@@ -19,6 +19,7 @@
+ #include "wmp_private.h"
+ 
+ #include "wine/debug.h"
++#include <shellapi.h>
+ #include <nserror.h>
+ #include "wmpids.h"
+ #include "shlwapi.h"
+@@ -27,22 +28,126 @@ WINE_DEFAULT_DEBUG_CHANNEL(wmp);
+ 
+ static ATOM player_msg_class;
+ static INIT_ONCE class_init_once;
+-static UINT WM_WMPEVENT;
++UINT WM_WMPEVENT;
+ 
+-static void update_state(WindowsMediaPlayer *wmp, LONG type, LONG state)
++static const WCHAR *ui_modes[] = { L"full", L"invisible", L"none", L"mini", L"custom" };
++static const WCHAR *media_attributes[] = { L"Duration", L"FileSize", L"FileType", L"MediaType", L"SourceURL", L"Title" };
++static const WCHAR *playlist_attributes[] = { L"SourceURL", L"Title" };
++
++static HRESULT return_time(double time, BSTR *ret)
++{
++    unsigned int seconds = time;
++    WCHAR buffer[32];
++
++    if (seconds >= 3600)
++        swprintf(buffer, ARRAY_SIZE(buffer), L"%u:%02u:%02u", seconds / 3600, seconds / 60 % 60, seconds % 60);
++    else
++        swprintf(buffer, ARRAY_SIZE(buffer), L"%02u:%02u", seconds / 60, seconds % 60);
++    return return_bstr(buffer, ret);
++}
++
++static VARIANT_BOOL *get_mode(WindowsMediaPlayer *wmp, const WCHAR *mode)
++{
++    if (!mode) return NULL;
++    if (!wcsicmp(mode, L"autoRewind")) return &wmp->auto_rewind;
++    if (!wcsicmp(mode, L"loop")) return &wmp->loop;
++    if (!wcsicmp(mode, L"showFrame")) return &wmp->show_frame;
++    if (!wcsicmp(mode, L"shuffle")) return &wmp->shuffle;
++    return NULL;
++}
++
++/* The duration is known once a file was opened; scripts also ask for it to find out how long a sound is. */
++static double get_media_duration(WMPMedia *media)
++{
++    if (!media->duration && !media->probed)
++    {
++        media->probed = TRUE;
++        media->duration = probe_duration(media->url);
++    }
++    return media->duration;
++}
++
++static HRESULT get_item_info(WMPMedia *media, const WCHAR *name, BSTR *value)
++{
++    WCHAR *path, buffer[32];
++    const WCHAR *ext;
++    HRESULT hr;
++
++    if (!name)
++        return E_POINTER;
++    if (!wcsicmp(name, L"Title") || !wcsicmp(name, L"Name"))
++        return return_bstr(media->name, value);
++    if (!wcsicmp(name, L"SourceURL"))
++        return return_bstr(media->url, value);
++    if (!wcsicmp(name, L"Duration"))
++    {
++        swprintf(buffer, ARRAY_SIZE(buffer), L"%.3f", get_media_duration(media));
++        return return_bstr(buffer, value);
++    }
++    if (!(path = get_media_path(media->url)))
++        return E_OUTOFMEMORY;
++
++    ext = PathFindExtensionW(path);
++    if (*ext == '.') ext++;
++    hr = S_OK;
++    if (!wcsicmp(name, L"FileType"))
++        hr = return_bstr(ext, value);
++    else if (!wcsicmp(name, L"MediaType"))
++    {
++        static const WCHAR *video[] = { L"asf", L"avi", L"m1v", L"m2v", L"m4v", L"mkv", L"mov", L"mp4", L"mpe", L"mpeg", L"mpg", L"wm", L"wmv" };
++        unsigned int i;
++
++        for (i = 0; i < ARRAY_SIZE(video) && wcsicmp(ext, video[i]); i++) {}
++        hr = return_bstr(i < ARRAY_SIZE(video) ? L"video" : L"audio", value);
++    }
++    else if (!wcsicmp(name, L"FileSize"))
++    {
++        WIN32_FILE_ATTRIBUTE_DATA data;
++
++        buffer[0] = 0;
++        if (GetFileAttributesExW(path, GetFileExInfoStandard, &data))
++            swprintf(buffer, ARRAY_SIZE(buffer), L"%I64u", ((ULONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow);
++        hr = return_bstr(buffer, value);
++    }
++    else
++    {
++        FIXME("no attribute %s\n", debugstr_w(name));
++        hr = return_bstr(L"", value);
++    }
++    free(path);
++    return hr;
++}
++
++LONG playlist_find(WMPPlaylist *playlist, IWMPMedia *iface)
+ {
+-    DISPPARAMS dispparams;
+-    VARIANTARG params[1];
++    WMPMedia *media = unsafe_impl_from_IWMPMedia(iface);
++    LONG i;
+ 
+-    dispparams.cArgs = 1;
+-    dispparams.cNamedArgs = 0;
+-    dispparams.rgdispidNamedArgs = NULL;
+-    dispparams.rgvarg = params;
++    if (!media) return -1;
++    for (i = 0; i < playlist->count; i++)
++        if (playlist->items[i] == media) return i;
++    /* player.currentMedia is another object for the same item */
++    for (i = 0; i < playlist->count; i++)
++        if (!wcsicmp(playlist->items[i]->url, media->url)) return i;
++    return -1;
++}
+ 
+-    V_VT(params) = VT_UI4;
+-    V_UI4(params) = state;
++HRESULT playlist_insert(WMPPlaylist *playlist, LONG index, IWMPMedia *iface)
++{
++    WMPMedia *media, **items;
+ 
+-    call_sink(wmp->wmpocx, type, &dispparams);
++    if (!iface)
++        return E_POINTER;
++    if (!(media = unsafe_impl_from_IWMPMedia(iface)) || index < 0 || index > playlist->count)
++        return E_INVALIDARG;
++    if (!(items = realloc(playlist->items, (playlist->count + 1) * sizeof(*items))))
++        return E_OUTOFMEMORY;
++    playlist->items = items;
++    memmove(items + index + 1, items + index, (playlist->count - index) * sizeof(*items));
++    items[index] = media;
++    playlist->count++;
++    IWMPMedia_AddRef(iface);
++    return S_OK;
+ }
+ 
+ static inline WMPPlaylist *impl_from_IWMPPlaylist(IWMPPlaylist *iface)
+@@ -96,24 +201,31 @@ static ULONG WINAPI WMPPlayer4_Release(IWMPPlayer4 *iface)
+ static HRESULT WINAPI WMPPlayer4_GetTypeInfoCount(IWMPPlayer4 *iface, UINT *pctinfo)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, pctinfo);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pctinfo);
++
++    *pctinfo = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_GetTypeInfo(IWMPPlayer4 *iface, UINT iTInfo,
+         LCID lcid, ITypeInfo **ppTInfo)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
++
++    return disp_get_typeinfo(IWMPPlayer4_tid, iTInfo, ppTInfo);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_GetIDsOfNames(IWMPPlayer4 *iface, REFIID riid,
+         LPOLESTR *rgszNames, UINT cNames, LCID lcid, DISPID *rgDispId)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
++
++    return disp_get_ids(IWMPPlayer4_tid, rgszNames, cNames, rgDispId);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_Invoke(IWMPPlayer4 *iface, DISPID dispIdMember,
+@@ -121,16 +233,21 @@ static HRESULT WINAPI WMPPlayer4_Invoke(IWMPPlayer4 *iface, DISPID dispIdMember,
+         EXCEPINFO *pExcepInfo, UINT *puArgErr)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
++
++    TRACE("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
+           wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+-    return E_NOTIMPL;
++
++    return disp_invoke(IWMPPlayer4_tid, iface, dispIdMember, wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_close(IWMPPlayer4 *iface)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)\n", This);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)\n", This);
++
++    close_media(This);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_URL(IWMPPlayer4 *iface, BSTR *url)
+@@ -148,39 +265,54 @@ static HRESULT WINAPI WMPPlayer4_get_URL(IWMPPlayer4 *iface, BSTR *url)
+ static HRESULT WINAPI WMPPlayer4_put_URL(IWMPPlayer4 *iface, BSTR url)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    IWMPMedia *media;
++    IWMPPlaylist *playlist;
+     HRESULT hres;
+ 
+     TRACE("(%p)->(%s)\n", This, debugstr_w(url));
+ 
+-    hres = create_media_from_url(url, 0.0, &media);
++    hres = create_playlist_from_url(url, &playlist);
++    if (FAILED(hres))
++        return hres;
+ 
+-    if (SUCCEEDED(hres)) {
+-        update_state(This, DISPID_WMPCOREEVENT_PLAYSTATECHANGE, wmppsTransitioning);
+-        hres = IWMPPlayer4_put_currentMedia(iface, media);
+-        IWMPMedia_Release(media); /* put will addref */
+-    }
+-    if (SUCCEEDED(hres)) {
+-        update_state(This, DISPID_WMPCOREEVENT_PLAYSTATECHANGE, wmppsReady);
+-        if (This->auto_start == VARIANT_TRUE)
+-            IWMPControls_play(&This->IWMPControls_iface);
++    set_play_state(This, wmppsTransitioning);
++    set_playlist(This, unsafe_impl_from_IWMPPlaylist(playlist));
++    IWMPPlaylist_Release(playlist);
++    if (!url || !*url)
++    {
++        set_play_state(This, wmppsUndefined);
++        return S_OK;
+     }
+-
+-    return hres;
++    set_play_state(This, wmppsReady);
++    if (This->auto_start && This->media)
++        IWMPControls_play(&This->IWMPControls_iface);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_openState(IWMPPlayer4 *iface, WMPOpenState *pwmpos)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, pwmpos);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pwmpos);
++
++    if (!pwmpos)
++        return E_POINTER;
++    process_graph_events(This);
++    *pwmpos = This->open_state;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_playState(IWMPPlayer4 *iface, WMPPlayState *pwmpps)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, pwmpps);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pwmpps);
++
++    if (!pwmpps)
++        return E_POINTER;
++    /* scripts wait for the end in a loop, not all of them look after window messages meanwhile */
++    process_graph_events(This);
++    *pwmpps = This->play_state;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_controls(IWMPPlayer4 *iface, IWMPControls **ppControl)
+@@ -200,8 +332,8 @@ static HRESULT WINAPI WMPPlayer4_get_settings(IWMPPlayer4 *iface, IWMPSettings *
+ 
+     TRACE("(%p)->(%p)\n", This, ppSettings);
+ 
+-    IWMPSettings_AddRef(&This->IWMPSettings_iface);
+-    *ppSettings = &This->IWMPSettings_iface;
++    IWMPSettings2_AddRef(&This->IWMPSettings2_iface);
++    *ppSettings = (IWMPSettings *)&This->IWMPSettings2_iface;
+     return S_OK;
+ }
+ 
+@@ -216,42 +348,44 @@ static HRESULT WINAPI WMPPlayer4_get_currentMedia(IWMPPlayer4 *iface, IWMPMedia
+     if (This->media == NULL)
+         return S_FALSE;
+ 
+-    return create_media_from_url(This->media->url, This->media->duration, media);
++    return clone_media(This->media, media);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_put_currentMedia(IWMPPlayer4 *iface, IWMPMedia *pMedia)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
++    WMPMedia *media;
++    HRESULT hres;
++
+     TRACE("(%p)->(%p)\n", This, pMedia);
+ 
+-    if(pMedia == NULL) {
++    if (!pMedia)
+         return E_POINTER;
+-    }
+-    update_state(This, DISPID_WMPCOREEVENT_OPENSTATECHANGE, wmposPlaylistChanging);
+-    if(This->media != NULL) {
+-        IWMPControls_stop(&This->IWMPControls_iface);
+-        IWMPMedia_Release(&This->media->IWMPMedia_iface);
+-    }
+-    update_state(This, DISPID_WMPCOREEVENT_OPENSTATECHANGE, wmposPlaylistChanged);
+-    update_state(This, DISPID_WMPCOREEVENT_OPENSTATECHANGE, wmposPlaylistOpenNoMedia);
++    if (!(media = unsafe_impl_from_IWMPMedia(pMedia)))
++        return E_INVALIDARG;
+ 
+-    IWMPMedia_AddRef(pMedia);
+-    This->media = unsafe_impl_from_IWMPMedia(pMedia);
+-    return S_OK;
++    hres = set_media(This, media);
++    if (SUCCEEDED(hres) && This->auto_start && *media->url)
++        IWMPControls_play(&This->IWMPControls_iface);
++    return hres;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_mediaCollection(IWMPPlayer4 *iface, IWMPMediaCollection **ppMediaCollection)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, ppMediaCollection);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, ppMediaCollection);
++
++    return create_media_collection(ppMediaCollection);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_playlistCollection(IWMPPlayer4 *iface, IWMPPlaylistCollection **ppPlaylistCollection)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, ppPlaylistCollection);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, ppPlaylistCollection);
++
++    return create_playlist_collection(ppPlaylistCollection);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_versionInfo(IWMPPlayer4 *iface, BSTR *version)
+@@ -269,8 +403,14 @@ static HRESULT WINAPI WMPPlayer4_get_versionInfo(IWMPPlayer4 *iface, BSTR *versi
+ static HRESULT WINAPI WMPPlayer4_launchURL(IWMPPlayer4 *iface, BSTR url)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%s)\n", This, debugstr_w(url));
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(url));
++
++    if (!url || (wcsnicmp(url, L"http://", 7) && wcsnicmp(url, L"https://", 8)))
++        return E_INVALIDARG;
++    if ((INT_PTR)ShellExecuteW(NULL, NULL, url, NULL, NULL, SW_SHOWNORMAL) <= 32)
++        return E_FAIL;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_network(IWMPPlayer4 *iface, IWMPNetwork **ppQNI)
+@@ -289,26 +429,37 @@ static HRESULT WINAPI WMPPlayer4_get_currentPlaylist(IWMPPlayer4 *iface, IWMPPla
+ 
+     TRACE("(%p)->(%p)\n", This, playlist);
+ 
+-    *playlist = NULL;
+-
+-    if (This->playlist == NULL)
+-        return S_FALSE;
+-
+-    return create_playlist(This->playlist->name, This->playlist->url, This->playlist->count, playlist);
++    /* items that are added to it have to be played, so this can't be a copy */
++    *playlist = &This->playlist->IWMPPlaylist_iface;
++    IWMPPlaylist_AddRef(*playlist);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_put_currentPlaylist(IWMPPlayer4 *iface, IWMPPlaylist *pPL)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, pPL);
+-    return E_NOTIMPL;
++    WMPPlaylist *playlist;
++
++    TRACE("(%p)->(%p)\n", This, pPL);
++
++    if (!pPL)
++        return E_POINTER;
++    if (!(playlist = unsafe_impl_from_IWMPPlaylist(pPL)))
++        return E_INVALIDARG;
++
++    set_playlist(This, playlist);
++    if (This->auto_start && This->media)
++        IWMPControls_play(&This->IWMPControls_iface);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_cdromCollection(IWMPPlayer4 *iface, IWMPCdromCollection **ppCdromCollection)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, ppCdromCollection);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, ppCdromCollection);
++
++    return create_cdrom_collection(ppCdromCollection);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_closedCaption(IWMPPlayer4 *iface, IWMPClosedCaption **ppClosedCaption)
+@@ -321,22 +472,43 @@ static HRESULT WINAPI WMPPlayer4_get_closedCaption(IWMPPlayer4 *iface, IWMPClose
+ static HRESULT WINAPI WMPPlayer4_get_isOnline(IWMPPlayer4 *iface, VARIANT_BOOL *pfOnline)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, pfOnline);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pfOnline);
++
++    if (!pfOnline)
++        return E_POINTER;
++    *pfOnline = VARIANT_TRUE;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_Error(IWMPPlayer4 *iface, IWMPError **ppError)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, ppError);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, ppError);
++
++    return create_error(This, ppError);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_Status(IWMPPlayer4 *iface, BSTR *pbstrStatus)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, pbstrStatus);
+-    return E_NOTIMPL;
++    const WCHAR *status;
++
++    TRACE("(%p)->(%p)\n", This, pbstrStatus);
++
++    process_graph_events(This);
++    switch (This->play_state)
++    {
++    case wmppsStopped: status = L"Stopped"; break;
++    case wmppsPaused: status = L"Paused"; break;
++    case wmppsPlaying: status = L"Playing"; break;
++    case wmppsMediaEnded: status = L"Finished"; break;
++    case wmppsTransitioning: status = L"Opening media"; break;
++    case wmppsReady: status = L"Ready"; break;
++    default: status = L""; break;
++    }
++    return return_bstr(status, pbstrStatus);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_dvd(IWMPPlayer4 *iface, IWMPDVD **ppDVD)
+@@ -349,11 +521,21 @@ static HRESULT WINAPI WMPPlayer4_get_dvd(IWMPPlayer4 *iface, IWMPDVD **ppDVD)
+ static HRESULT WINAPI WMPPlayer4_newPlaylist(IWMPPlayer4 *iface, BSTR name, BSTR url, IWMPPlaylist **playlist)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
++    HRESULT hres;
+ 
+     TRACE("(%p)->(%s %s %p)\n", This, debugstr_w(name), debugstr_w(url), playlist);
+ 
+-    /* FIXME: count should be the number of items in the playlist */
+-    return create_playlist(name, url, 0, playlist);
++    hres = create_playlist(name, url, playlist);
++    if (SUCCEEDED(hres) && url && *url)
++    {
++        hres = load_playlist(unsafe_impl_from_IWMPPlaylist(*playlist), url);
++        if (FAILED(hres))
++        {
++            IWMPPlaylist_Release(*playlist);
++            *playlist = NULL;
++        }
++    }
++    return hres;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_newMedia(IWMPPlayer4 *iface, BSTR url, IWMPMedia **media)
+@@ -368,92 +550,148 @@ static HRESULT WINAPI WMPPlayer4_newMedia(IWMPPlayer4 *iface, BSTR url, IWMPMedi
+ static HRESULT WINAPI WMPPlayer4_get_enabled(IWMPPlayer4 *iface, VARIANT_BOOL *pbEnabled)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, pbEnabled);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pbEnabled);
++
++    if (!pbEnabled)
++        return E_POINTER;
++    *pbEnabled = This->enabled;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_put_enabled(IWMPPlayer4 *iface, VARIANT_BOOL enabled)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%x)\n", This, enabled);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%x)\n", This, enabled);
++
++    This->enabled = enabled;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_fullScreen(IWMPPlayer4 *iface, VARIANT_BOOL *pbFullScreen)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, pbFullScreen);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pbFullScreen);
++
++    if (!pbFullScreen)
++        return E_POINTER;
++    *pbFullScreen = VARIANT_FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_put_fullScreen(IWMPPlayer4 *iface, VARIANT_BOOL fullscreen)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%x)\n", This, fullscreen);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%x)\n", This, fullscreen);
++
++    /* there is no window of our own that could be enlarged */
++    return fullscreen ? E_FAIL : S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_enableContextMenu(IWMPPlayer4 *iface, VARIANT_BOOL *pbEnableContextMenu)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, pbEnableContextMenu);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pbEnableContextMenu);
++
++    if (!pbEnableContextMenu)
++        return E_POINTER;
++    *pbEnableContextMenu = This->context_menu;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_put_enableContextMenu(IWMPPlayer4 *iface, VARIANT_BOOL enable)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%x)\n", This, enable);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%x)\n", This, enable);
++
++    This->context_menu = enable;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_put_uiMode(IWMPPlayer4 *iface, BSTR mode)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%s)\n", This, debugstr_w(mode));
+-    return E_NOTIMPL;
++    unsigned int i;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(mode));
++
++    for (i = 0; i < ARRAY_SIZE(ui_modes); i++)
++    {
++        if (!mode || wcsicmp(mode, ui_modes[i])) continue;
++        This->ui_mode = i;
++        return S_OK;
++    }
++    return E_INVALIDARG;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_uiMode(IWMPPlayer4 *iface, BSTR *pbstrMode)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, pbstrMode);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pbstrMode);
++
++    return return_bstr(ui_modes[This->ui_mode], pbstrMode);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_stretchToFit(IWMPPlayer4 *iface, VARIANT_BOOL *enabled)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, enabled);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, enabled);
++
++    if (!enabled)
++        return E_POINTER;
++    *enabled = This->stretch;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_put_stretchToFit(IWMPPlayer4 *iface, VARIANT_BOOL enabled)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%x)\n", This, enabled);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%x)\n", This, enabled);
++
++    This->stretch = enabled;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_windowlessVideo(IWMPPlayer4 *iface, VARIANT_BOOL *enabled)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, enabled);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, enabled);
++
++    if (!enabled)
++        return E_POINTER;
++    *enabled = This->windowless;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_put_windowlessVideo(IWMPPlayer4 *iface, VARIANT_BOOL enabled)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%x)\n", This, enabled);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%x)\n", This, enabled);
++
++    This->windowless = enabled;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_isRemote(IWMPPlayer4 *iface, VARIANT_BOOL *pvarfIsRemote)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%p)\n", This, pvarfIsRemote);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pvarfIsRemote);
++
++    if (!pvarfIsRemote)
++        return E_POINTER;
++    *pvarfIsRemote = VARIANT_FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer4_get_playerApplication(IWMPPlayer4 *iface, IWMPPlayerApplication **ppIWMPPlayerApplication)
+@@ -466,8 +704,12 @@ static HRESULT WINAPI WMPPlayer4_get_playerApplication(IWMPPlayer4 *iface, IWMPP
+ static HRESULT WINAPI WMPPlayer4_openPlayer(IWMPPlayer4 *iface, BSTR url)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer4(iface);
+-    FIXME("(%p)->(%s)\n", This, debugstr_w(url));
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(url));
++
++    if ((INT_PTR)ShellExecuteW(NULL, NULL, L"wmplayer.exe", url, NULL, SW_SHOWNORMAL) <= 32)
++        return E_FAIL;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer_QueryInterface(IWMPPlayer *iface, REFIID riid, void **ppv)
+@@ -491,7 +733,11 @@ static ULONG WINAPI WMPPlayer_Release(IWMPPlayer *iface)
+ static HRESULT WINAPI WMPPlayer_GetTypeInfoCount(IWMPPlayer *iface, UINT *pctinfo)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer(iface);
+-    return WMPPlayer4_GetTypeInfoCount(&This->IWMPPlayer4_iface, pctinfo);
++
++    TRACE("(%p)->(%p)\n", This, pctinfo);
++
++    *pctinfo = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlayer_GetTypeInfo(IWMPPlayer *iface, UINT iTInfo,
+@@ -499,16 +745,19 @@ static HRESULT WINAPI WMPPlayer_GetTypeInfo(IWMPPlayer *iface, UINT iTInfo,
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer(iface);
+ 
+-    return WMPPlayer4_GetTypeInfo(&This->IWMPPlayer4_iface, iTInfo,
+-        lcid, ppTInfo);
++    TRACE("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
++
++    return disp_get_typeinfo(IWMPPlayer_tid, iTInfo, ppTInfo);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer_GetIDsOfNames(IWMPPlayer *iface, REFIID riid,
+         LPOLESTR *rgszNames, UINT cNames, LCID lcid, DISPID *rgDispId)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer(iface);
+-    return WMPPlayer4_GetIDsOfNames(&This->IWMPPlayer4_iface, riid,
+-        rgszNames, cNames, lcid, rgDispId);
++
++    TRACE("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
++
++    return disp_get_ids(IWMPPlayer_tid, rgszNames, cNames, rgDispId);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer_Invoke(IWMPPlayer *iface, DISPID dispIdMember,
+@@ -516,9 +765,11 @@ static HRESULT WINAPI WMPPlayer_Invoke(IWMPPlayer *iface, DISPID dispIdMember,
+         EXCEPINFO *pExcepInfo, UINT *puArgErr)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPPlayer(iface);
+-    return WMPPlayer4_Invoke(&This->IWMPPlayer4_iface, dispIdMember,
+-        riid, lcid, wFlags, pDispParams, pVarResult,
+-        pExcepInfo, puArgErr);
++
++    TRACE("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
++          wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
++
++    return disp_invoke(IWMPPlayer_tid, iface, dispIdMember, wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+ }
+ 
+ static HRESULT WINAPI WMPPlayer_close(IWMPPlayer *iface)
+@@ -784,72 +1035,103 @@ static IWMPPlayer4Vtbl WMPPlayer4Vtbl = {
+     WMPPlayer4_openPlayer
+ };
+ 
+-static inline WindowsMediaPlayer *impl_from_IWMPSettings(IWMPSettings *iface)
++static inline WindowsMediaPlayer *impl_from_IWMPSettings2(IWMPSettings2 *iface)
+ {
+-    return CONTAINING_RECORD(iface, WindowsMediaPlayer, IWMPSettings_iface);
++    return CONTAINING_RECORD(iface, WindowsMediaPlayer, IWMPSettings2_iface);
+ }
+ 
+-static HRESULT WINAPI WMPSettings_QueryInterface(IWMPSettings *iface, REFIID riid, void **ppv)
++static HRESULT WINAPI WMPSettings_QueryInterface(IWMPSettings2 *iface, REFIID riid, void **ppv)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    /* The other interfaces of the player are reachable from here, but it has to be another object for a script (.NET
++     * keeps one wrapper for each IUnknown). */
++    if(IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IDispatch) ||
++            IsEqualGUID(riid, &IID_IWMPSettings) || IsEqualGUID(riid, &IID_IWMPSettings2)) {
++        *ppv = iface;
++        IWMPSettings2_AddRef(iface);
++        return S_OK;
++    }
+     return IOleObject_QueryInterface(&This->IOleObject_iface, riid, ppv);
+ }
+ 
+-static ULONG WINAPI WMPSettings_AddRef(IWMPSettings *iface)
++static ULONG WINAPI WMPSettings_AddRef(IWMPSettings2 *iface)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
+     return IOleObject_AddRef(&This->IOleObject_iface);
+ }
+ 
+-static ULONG WINAPI WMPSettings_Release(IWMPSettings *iface)
++static ULONG WINAPI WMPSettings_Release(IWMPSettings2 *iface)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
+     return IOleObject_Release(&This->IOleObject_iface);
+ }
+ 
+-static HRESULT WINAPI WMPSettings_GetTypeInfoCount(IWMPSettings *iface, UINT *pctinfo)
++static HRESULT WINAPI WMPSettings_GetTypeInfoCount(IWMPSettings2 *iface, UINT *pctinfo)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%p)\n", This, pctinfo);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%p)\n", This, pctinfo);
++
++    *pctinfo = 1;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_GetTypeInfo(IWMPSettings *iface, UINT iTInfo,
++static HRESULT WINAPI WMPSettings_GetTypeInfo(IWMPSettings2 *iface, UINT iTInfo,
+         LCID lcid, ITypeInfo **ppTInfo)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
++
++    return disp_get_typeinfo(IWMPSettings2_tid, iTInfo, ppTInfo);
+ }
+ 
+-static HRESULT WINAPI WMPSettings_GetIDsOfNames(IWMPSettings *iface, REFIID riid,
++static HRESULT WINAPI WMPSettings_GetIDsOfNames(IWMPSettings2 *iface, REFIID riid,
+         LPOLESTR *rgszNames, UINT cNames, LCID lcid, DISPID *rgDispId)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
++
++    return disp_get_ids(IWMPSettings2_tid, rgszNames, cNames, rgDispId);
+ }
+ 
+-static HRESULT WINAPI WMPSettings_Invoke(IWMPSettings *iface, DISPID dispIdMember,
++static HRESULT WINAPI WMPSettings_Invoke(IWMPSettings2 *iface, DISPID dispIdMember,
+         REFIID riid, LCID lcid, WORD wFlags, DISPPARAMS *pDispParams, VARIANT *pVarResult,
+         EXCEPINFO *pExcepInfo, UINT *puArgErr)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
+           wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+-    return E_NOTIMPL;
++
++    return disp_invoke(IWMPSettings2_tid, iface, dispIdMember, wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+ }
+ 
+-static HRESULT WINAPI WMPSettings_get_isAvailable(IWMPSettings *iface, BSTR item, VARIANT_BOOL *p)
++static HRESULT WINAPI WMPSettings_get_isAvailable(IWMPSettings2 *iface, BSTR item, VARIANT_BOOL *p)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%s %p)\n", This, debugstr_w(item), p);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++    static const WCHAR *names[] =
++    {
++        L"AutoStart", L"Balance", L"BaseURL", L"DefaultFrame", L"EnableErrorDialogs", L"GetMode",
++        L"InvokeURLs", L"Mute", L"PlayCount", L"SetMode", L"Volume"
++    };
++    unsigned int i;
++
++    TRACE("(%p)->(%s %p)\n", This, debugstr_w(item), p);
++
++    if (!p)
++        return E_POINTER;
++    *p = VARIANT_FALSE;
++    for (i = 0; item && i < ARRAY_SIZE(names); i++)
++        if (!wcsicmp(item, names[i])) *p = VARIANT_TRUE;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_get_autoStart(IWMPSettings *iface, VARIANT_BOOL *p)
++static HRESULT WINAPI WMPSettings_get_autoStart(IWMPSettings2 *iface, VARIANT_BOOL *p)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
+     TRACE("(%p)->(%p)\n", This, p);
+     if (!p)
+         return E_POINTER;
+@@ -857,45 +1139,63 @@ static HRESULT WINAPI WMPSettings_get_autoStart(IWMPSettings *iface, VARIANT_BOO
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_put_autoStart(IWMPSettings *iface, VARIANT_BOOL v)
++static HRESULT WINAPI WMPSettings_put_autoStart(IWMPSettings2 *iface, VARIANT_BOOL v)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
+     TRACE("(%p)->(%x)\n", This, v);
+     This->auto_start = v;
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_get_baseURL(IWMPSettings *iface, BSTR *p)
++static HRESULT WINAPI WMPSettings_get_baseURL(IWMPSettings2 *iface, BSTR *p)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%p)\n", This, p);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%p)\n", This, p);
++
++    return return_bstr(This->base_url ? This->base_url : L"", p);
+ }
+ 
+-static HRESULT WINAPI WMPSettings_put_baseURL(IWMPSettings *iface, BSTR v)
++static HRESULT WINAPI WMPSettings_put_baseURL(IWMPSettings2 *iface, BSTR v)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%s)\n", This, debugstr_w(v));
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++    WCHAR *str;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(v));
++
++    if (!(str = wcsdup(v ? v : L"")))
++        return E_OUTOFMEMORY;
++    free(This->base_url);
++    This->base_url = str;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_get_defaultFrame(IWMPSettings *iface, BSTR *p)
++static HRESULT WINAPI WMPSettings_get_defaultFrame(IWMPSettings2 *iface, BSTR *p)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%p)\n", This, p);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%p)\n", This, p);
++
++    return return_bstr(This->default_frame ? This->default_frame : L"", p);
+ }
+ 
+-static HRESULT WINAPI WMPSettings_put_defaultFrame(IWMPSettings *iface, BSTR v)
++static HRESULT WINAPI WMPSettings_put_defaultFrame(IWMPSettings2 *iface, BSTR v)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%s)\n", This, debugstr_w(v));
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++    WCHAR *str;
++
++    TRACE("(%p)->(%s)\n", This, debugstr_w(v));
++
++    if (!(str = wcsdup(v ? v : L"")))
++        return E_OUTOFMEMORY;
++    free(This->default_frame);
++    This->default_frame = str;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_get_invokeURLs(IWMPSettings *iface, VARIANT_BOOL *p)
++static HRESULT WINAPI WMPSettings_get_invokeURLs(IWMPSettings2 *iface, VARIANT_BOOL *p)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
+ 
+     TRACE("(%p)->(%p)\n", This, p);
+ 
+@@ -905,114 +1205,166 @@ static HRESULT WINAPI WMPSettings_get_invokeURLs(IWMPSettings *iface, VARIANT_BO
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_put_invokeURLs(IWMPSettings *iface, VARIANT_BOOL v)
++static HRESULT WINAPI WMPSettings_put_invokeURLs(IWMPSettings2 *iface, VARIANT_BOOL v)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    /* Leaving as FIXME as we don't currently use this */
+-    FIXME("(%p)->(%x)\n", This, v);
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%x)\n", This, v);
++
+     This->invoke_urls = v;
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_get_mute(IWMPSettings *iface, VARIANT_BOOL *p)
++static HRESULT WINAPI WMPSettings_get_mute(IWMPSettings2 *iface, VARIANT_BOOL *p)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%p)\n", This, p);
+-    return E_NOTIMPL;
+-}
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
+ 
+-static HRESULT WINAPI WMPSettings_put_mute(IWMPSettings *iface, VARIANT_BOOL v)
+-{
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%x)\n", This, v);
+-    return E_NOTIMPL;
+-}
++    TRACE("(%p)->(%p)\n", This, p);
+ 
+-static HRESULT WINAPI WMPSettings_get_playCount(IWMPSettings *iface, LONG *p)
+-{
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%p)\n", This, p);
+-    return E_NOTIMPL;
++    if (!p)
++        return E_POINTER;
++    *p = This->mute;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_put_playCount(IWMPSettings *iface, LONG v)
++static HRESULT WINAPI WMPSettings_put_mute(IWMPSettings2 *iface, VARIANT_BOOL v)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%ld)\n", This, v);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%x)\n", This, v);
++
++    This->mute = v ? VARIANT_TRUE : VARIANT_FALSE;
++    update_volume(This);
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_get_rate(IWMPSettings *iface, double *p)
++static HRESULT WINAPI WMPSettings_get_playCount(IWMPSettings2 *iface, LONG *p)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%p)\n", This, p);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%p)\n", This, p);
++
++    if (!p)
++        return E_POINTER;
++    *p = This->play_count;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_put_rate(IWMPSettings *iface, double v)
++static HRESULT WINAPI WMPSettings_put_playCount(IWMPSettings2 *iface, LONG v)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%lf)\n", This, v);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%ld)\n", This, v);
++
++    if (v < 1)
++        return E_INVALIDARG;
++    This->play_count = v;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_get_balance(IWMPSettings *iface, LONG *p)
++static HRESULT WINAPI WMPSettings_get_rate(IWMPSettings2 *iface, double *p)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%p)\n", This, p);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%p)\n", This, p);
++
++    if (!p)
++        return E_POINTER;
++    *p = This->rate;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_put_balance(IWMPSettings *iface, LONG v)
++static HRESULT WINAPI WMPSettings_put_rate(IWMPSettings2 *iface, double v)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%ld)\n", This, v);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%lf)\n", This, v);
++
++    if (!(v > 0))
++        return E_INVALIDARG;
++    if (v != 1.0)
++        FIXME("the media is played with its normal speed\n");
++    This->rate = v;
++    if (This->media_seeking)
++        IMediaSeeking_SetRate(This->media_seeking, v);
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_get_volume(IWMPSettings *iface, LONG *p)
++static HRESULT WINAPI WMPSettings_get_balance(IWMPSettings2 *iface, LONG *p)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
+     TRACE("(%p)->(%p)\n", This, p);
++
+     if (!p)
+         return E_POINTER;
+-    *p = This->volume;
++    *p = This->balance;
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_put_volume(IWMPSettings *iface, LONG v)
++static HRESULT WINAPI WMPSettings_put_balance(IWMPSettings2 *iface, LONG v)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
+     TRACE("(%p)->(%ld)\n", This, v);
+-    This->volume = v;
+-    if (!This->filter_graph)
+-        return S_OK;
+ 
+-    /* IBasicAudio -   [-10000, 0], wmp - [0, 100] */
+-    v = 10000 * v / 100 - 10000;
+-    if (!This->basic_audio)
+-        return S_FALSE;
++    This->balance = min(max(v, -100), 100);
++    update_volume(This);
++    return S_OK;
++}
+ 
+-    return IBasicAudio_put_Volume(This->basic_audio, v);
++static HRESULT WINAPI WMPSettings_get_volume(IWMPSettings2 *iface, LONG *p)
++{
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++    TRACE("(%p)->(%p)\n", This, p);
++    if (!p)
++        return E_POINTER;
++    *p = This->volume;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_getMode(IWMPSettings *iface, BSTR mode, VARIANT_BOOL *p)
++static HRESULT WINAPI WMPSettings_put_volume(IWMPSettings2 *iface, LONG v)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%s %p)\n", This, debugstr_w(mode), p);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%ld)\n", This, v);
++
++    This->volume = min(max(v, 0), 100);
++    update_volume(This);
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_setMode(IWMPSettings *iface, BSTR mode, VARIANT_BOOL v)
++static HRESULT WINAPI WMPSettings_getMode(IWMPSettings2 *iface, BSTR mode, VARIANT_BOOL *p)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    FIXME("(%p)->(%s %x)\n", This, debugstr_w(mode), v);
+-    return E_NOTIMPL;
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++    VARIANT_BOOL *value;
++
++    TRACE("(%p)->(%s %p)\n", This, debugstr_w(mode), p);
++
++    if (!p)
++        return E_POINTER;
++    if (!(value = get_mode(This, mode)))
++        return E_INVALIDARG;
++    *p = *value;
++    return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_get_enableErrorDialogs(IWMPSettings *iface, VARIANT_BOOL *p)
++static HRESULT WINAPI WMPSettings_setMode(IWMPSettings2 *iface, BSTR mode, VARIANT_BOOL v)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++    VARIANT_BOOL *value;
++
++    TRACE("(%p)->(%s %x)\n", This, debugstr_w(mode), v);
++
++    if (!(value = get_mode(This, mode)))
++        return E_INVALIDARG;
++    *value = v ? VARIANT_TRUE : VARIANT_FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI WMPSettings_get_enableErrorDialogs(IWMPSettings2 *iface, VARIANT_BOOL *p)
++{
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
+ 
+     TRACE("(%p)->(%p)\n", This, p);
+ 
+@@ -1022,16 +1374,50 @@ static HRESULT WINAPI WMPSettings_get_enableErrorDialogs(IWMPSettings *iface, VA
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI WMPSettings_put_enableErrorDialogs(IWMPSettings *iface, VARIANT_BOOL v)
++static HRESULT WINAPI WMPSettings_put_enableErrorDialogs(IWMPSettings2 *iface, VARIANT_BOOL v)
+ {
+-    WindowsMediaPlayer *This = impl_from_IWMPSettings(iface);
+-    /* Leaving as FIXME as we don't currently use this */
+-    FIXME("(%p)->(%x)\n", This, v);
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%x)\n", This, v);
++
+     This->enable_error_dialogs = v;
+     return S_OK;
+ }
+ 
+-static const IWMPSettingsVtbl WMPSettingsVtbl = {
++static HRESULT WINAPI WMPSettings_get_defaultAudioLanguage(IWMPSettings2 *iface, LONG *p)
++{
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%p)\n", This, p);
++
++    if (!p)
++        return E_POINTER;
++    *p = GetUserDefaultLCID();
++    return S_OK;
++}
++
++static HRESULT WINAPI WMPSettings_get_mediaAccessRights(IWMPSettings2 *iface, BSTR *p)
++{
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%p)\n", This, p);
++
++    return return_bstr(L"full", p);
++}
++
++static HRESULT WINAPI WMPSettings_requestMediaAccessRights(IWMPSettings2 *iface, BSTR access, VARIANT_BOOL *p)
++{
++    WindowsMediaPlayer *This = impl_from_IWMPSettings2(iface);
++
++    TRACE("(%p)->(%s %p)\n", This, debugstr_w(access), p);
++
++    if (!p)
++        return E_POINTER;
++    *p = VARIANT_TRUE;
++    return S_OK;
++}
++
++static const IWMPSettings2Vtbl WMPSettingsVtbl = {
+     WMPSettings_QueryInterface,
+     WMPSettings_AddRef,
+     WMPSettings_Release,
+@@ -1061,7 +1447,10 @@ static const IWMPSettingsVtbl WMPSettingsVtbl = {
+     WMPSettings_getMode,
+     WMPSettings_setMode,
+     WMPSettings_get_enableErrorDialogs,
+-    WMPSettings_put_enableErrorDialogs
++    WMPSettings_put_enableErrorDialogs,
++    WMPSettings_get_defaultAudioLanguage,
++    WMPSettings_get_mediaAccessRights,
++    WMPSettings_requestMediaAccessRights
+ };
+ 
+ static HRESULT WINAPI WMPNetwork_QueryInterface(IWMPNetwork *iface, REFIID riid, void **ppv)
+@@ -1095,24 +1484,31 @@ static ULONG WINAPI WMPNetwork_Release(IWMPNetwork *iface)
+ static HRESULT WINAPI WMPNetwork_GetTypeInfoCount(IWMPNetwork *iface, UINT *pctinfo)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, pctinfo);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pctinfo);
++
++    *pctinfo = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_GetTypeInfo(IWMPNetwork *iface, UINT iTInfo,
+         LCID lcid, ITypeInfo **ppTInfo)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
++
++    return disp_get_typeinfo(IWMPNetwork_tid, iTInfo, ppTInfo);
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_GetIDsOfNames(IWMPNetwork *iface, REFIID riid,
+         LPOLESTR *rgszNames, UINT cNames, LCID lcid, DISPID *rgDispId)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
++
++    return disp_get_ids(IWMPNetwork_tid, rgszNames, cNames, rgDispId);
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_Invoke(IWMPNetwork *iface, DISPID dispIdMember,
+@@ -1120,58 +1516,96 @@ static HRESULT WINAPI WMPNetwork_Invoke(IWMPNetwork *iface, DISPID dispIdMember,
+         EXCEPINFO *pExcepInfo, UINT *puArgErr)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
++
++    TRACE("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
+           wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+-    return E_NOTIMPL;
++
++    return disp_invoke(IWMPNetwork_tid, iface, dispIdMember, wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_get_bandWidth(IWMPNetwork *iface, LONG *plBandwidth)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plBandwidth);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plBandwidth);
++
++    if (!plBandwidth)
++        return E_POINTER;
++    *plBandwidth = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_get_recoveredPackets(IWMPNetwork *iface, LONG *plRecoveredPackets)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plRecoveredPackets);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plRecoveredPackets);
++
++    if (!plRecoveredPackets)
++        return E_POINTER;
++    *plRecoveredPackets = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_get_sourceProtocol(IWMPNetwork *iface, BSTR *pbstrSourceProtocol)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, pbstrSourceProtocol);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pbstrSourceProtocol);
++
++    if (!This->media || !*This->media->url)
++        return return_bstr(L"", pbstrSourceProtocol);
++    if (!wcsnicmp(This->media->url, L"http", 4))
++        return return_bstr(L"HTTP", pbstrSourceProtocol);
++    return return_bstr(L"File", pbstrSourceProtocol);
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_get_receivedPackets(IWMPNetwork *iface, LONG *plReceivedPackets)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plReceivedPackets);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plReceivedPackets);
++
++    if (!plReceivedPackets)
++        return E_POINTER;
++    *plReceivedPackets = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_get_lostPackets(IWMPNetwork *iface, LONG *plLostPackets)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plLostPackets);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plLostPackets);
++
++    if (!plLostPackets)
++        return E_POINTER;
++    *plLostPackets = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_get_receptionQuality(IWMPNetwork *iface, LONG *plReceptionQuality)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plReceptionQuality);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plReceptionQuality);
++
++    if (!plReceptionQuality)
++        return E_POINTER;
++    *plReceptionQuality = 100;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_get_bufferingCount(IWMPNetwork *iface, LONG *plBufferingCount)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plBufferingCount);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plBufferingCount);
++
++    if (!plBufferingCount)
++        return E_POINTER;
++    *plBufferingCount = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_get_bufferingProgress(IWMPNetwork *iface, LONG *plBufferingProgress)
+@@ -1184,7 +1618,6 @@ static HRESULT WINAPI WMPNetwork_get_bufferingProgress(IWMPNetwork *iface, LONG
+     /* Ideally we would use IAMOpenProgress for URL reader but we don't have it in wine (yet)
+      * For file sources FileAsyncReader->Length should work
+      * */
+-    FIXME("stub: Returning buffering progress 100\n");
+     *plBufferingProgress = 100;
+ 
+     return S_OK;
+@@ -1193,36 +1626,61 @@ static HRESULT WINAPI WMPNetwork_get_bufferingProgress(IWMPNetwork *iface, LONG
+ static HRESULT WINAPI WMPNetwork_get_bufferingTime(IWMPNetwork *iface, LONG *plBufferingTime)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plBufferingTime);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plBufferingTime);
++
++    if (!plBufferingTime)
++        return E_POINTER;
++    *plBufferingTime = This->buffering_time;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_put_bufferingTime(IWMPNetwork *iface, LONG lBufferingTime)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%ld)\n", This, lBufferingTime);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%ld)\n", This, lBufferingTime);
++
++    if (lBufferingTime < 0 || lBufferingTime > 60000)
++        return E_INVALIDARG;
++    This->buffering_time = lBufferingTime;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_get_frameRate(IWMPNetwork *iface, LONG *plFrameRate)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plFrameRate);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plFrameRate);
++
++    if (!plFrameRate)
++        return E_POINTER;
++    *plFrameRate = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_get_maxBitRate(IWMPNetwork *iface, LONG *plBitRate)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plBitRate);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plBitRate);
++
++    if (!plBitRate)
++        return E_POINTER;
++    *plBitRate = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_get_bitRate(IWMPNetwork *iface, LONG *plBitRate)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plBitRate);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plBitRate);
++
++    if (!plBitRate)
++        return E_POINTER;
++    *plBitRate = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_getProxySettings(IWMPNetwork *iface, BSTR bstrProtocol, LONG *plProxySetting)
+@@ -1298,8 +1756,13 @@ static HRESULT WINAPI WMPNetwork_setProxyBypassForLocal(IWMPNetwork *iface, BSTR
+ static HRESULT WINAPI WMPNetwork_get_maxBandwidth(IWMPNetwork *iface, LONG *plMaxBandwidth)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plMaxBandwidth);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plMaxBandwidth);
++
++    if (!plMaxBandwidth)
++        return E_POINTER;
++    *plMaxBandwidth = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_put_maxBandwidth(IWMPNetwork *iface, LONG lMaxBandwidth)
+@@ -1320,7 +1783,6 @@ static HRESULT WINAPI WMPNetwork_get_downloadProgress(IWMPNetwork *iface, LONG *
+      * For file sources FileAsyncReader->Length could work or it should just be
+      * 100
+      * */
+-    FIXME("stub: Returning download progress 100\n");
+     *plDownloadProgress = 100;
+ 
+     return S_OK;
+@@ -1329,15 +1791,25 @@ static HRESULT WINAPI WMPNetwork_get_downloadProgress(IWMPNetwork *iface, LONG *
+ static HRESULT WINAPI WMPNetwork_get_encodedFrameRate(IWMPNetwork *iface, LONG *plFrameRate)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plFrameRate);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plFrameRate);
++
++    if (!plFrameRate)
++        return E_POINTER;
++    *plFrameRate = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPNetwork_get_framesSkipped(IWMPNetwork *iface, LONG *plFrames)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPNetwork(iface);
+-    FIXME("(%p)->(%p)\n", This, plFrames);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plFrames);
++
++    if (!plFrames)
++        return E_POINTER;
++    *plFrames = 0;
++    return S_OK;
+ }
+ 
+ static const IWMPNetworkVtbl WMPNetworkVtbl = {
+@@ -1411,24 +1883,31 @@ static ULONG WINAPI WMPControls_Release(IWMPControls *iface)
+ static HRESULT WINAPI WMPControls_GetTypeInfoCount(IWMPControls *iface, UINT *pctinfo)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)->(%p)\n", This, pctinfo);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pctinfo);
++
++    *pctinfo = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPControls_GetTypeInfo(IWMPControls *iface, UINT iTInfo,
+         LCID lcid, ITypeInfo **ppTInfo)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
++
++    return disp_get_typeinfo(IWMPControls_tid, iTInfo, ppTInfo);
+ }
+ 
+ static HRESULT WINAPI WMPControls_GetIDsOfNames(IWMPControls *iface, REFIID riid,
+         LPOLESTR *rgszNames, UINT cNames, LCID lcid, DISPID *rgDispId)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
++
++    return disp_get_ids(IWMPControls_tid, rgszNames, cNames, rgDispId);
+ }
+ 
+ static HRESULT WINAPI WMPControls_Invoke(IWMPControls *iface, DISPID dispIdMember,
+@@ -1436,271 +1915,247 @@ static HRESULT WINAPI WMPControls_Invoke(IWMPControls *iface, DISPID dispIdMembe
+         EXCEPINFO *pExcepInfo, UINT *puArgErr)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
++
++    TRACE("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
+           wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+-    return E_NOTIMPL;
++
++    return disp_invoke(IWMPControls_tid, iface, dispIdMember, wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+ }
+ 
+ static HRESULT WINAPI WMPControls_get_isAvailable(IWMPControls *iface, BSTR bstrItem, VARIANT_BOOL *pIsAvailable)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
++    BOOL ret = FALSE;
++
+     TRACE("(%p)->(%s %p)\n", This, debugstr_w(bstrItem), pIsAvailable);
+-    if (!This->filter_graph) {
+-        *pIsAvailable = VARIANT_FALSE;
+-    } else if (wcscmp(L"currentPosition", bstrItem) == 0) {
+-        DWORD capabilities;
+-        IMediaSeeking_GetCapabilities(This->media_seeking, &capabilities);
+-        *pIsAvailable = (capabilities & AM_SEEKING_CanSeekAbsolute) ?
+-            VARIANT_TRUE : VARIANT_FALSE;
+-    } else {
+-        FIXME("%s not implemented\n", debugstr_w(bstrItem));
+-        return E_NOTIMPL;
+-    }
+ 
++    if (!pIsAvailable)
++        return E_POINTER;
++
++    process_graph_events(This);
++    if (!bstrItem)
++        ret = FALSE;
++    else if (!wcsicmp(bstrItem, L"currentPosition"))
++    {
++        DWORD capabilities = 0;
++
++        if (This->media_seeking)
++            IMediaSeeking_GetCapabilities(This->media_seeking, &capabilities);
++        ret = !!(capabilities & AM_SEEKING_CanSeekAbsolute);
++    }
++    else if (!wcsicmp(bstrItem, L"play"))
++        ret = (This->media || This->playlist->count) && This->play_state != wmppsPlaying;
++    else if (!wcsicmp(bstrItem, L"pause"))
++        ret = This->play_state == wmppsPlaying;
++    else if (!wcsicmp(bstrItem, L"stop"))
++        ret = This->play_state == wmppsPlaying || This->play_state == wmppsPaused;
++    else if (!wcsicmp(bstrItem, L"currentItem"))
++        ret = This->playlist->count > 0;
++    else if (!wcsicmp(bstrItem, L"next") || !wcsicmp(bstrItem, L"previous"))
++        ret = This->playlist->count > 1;
++
++    *pIsAvailable = ret ? VARIANT_TRUE : VARIANT_FALSE;
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPControls_play(IWMPControls *iface)
+ {
+-    HRESULT hres = S_OK;
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+ 
+     TRACE("(%p)\n", This);
+ 
+-    if (!This->media) {
++    process_graph_events(This);
++    if (!This->media && This->playlist->count)
++        select_item(This, 0);
++    if (!This->media)
+         return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE;
+-    }
+-
+-    if (!This->filter_graph) {
+-        hres = CoCreateInstance(&CLSID_FilterGraph,
+-                NULL,
+-                CLSCTX_INPROC_SERVER,
+-                &IID_IGraphBuilder,
+-                (void **)&This->filter_graph);
+-        update_state(This, DISPID_WMPCOREEVENT_OPENSTATECHANGE, wmposOpeningUnknownURL);
+-
+-        if (SUCCEEDED(hres))
+-            hres = IGraphBuilder_RenderFile(This->filter_graph, This->media->url, NULL);
+-        if (SUCCEEDED(hres))
+-            update_state(This, DISPID_WMPCOREEVENT_OPENSTATECHANGE, wmposMediaOpen);
+-        if (SUCCEEDED(hres))
+-            hres = IGraphBuilder_QueryInterface(This->filter_graph, &IID_IMediaControl,
+-                    (void**)&This->media_control);
+-        if (SUCCEEDED(hres))
+-            hres = IGraphBuilder_QueryInterface(This->filter_graph, &IID_IMediaSeeking,
+-                    (void**)&This->media_seeking);
+-        if (SUCCEEDED(hres))
+-            hres = IMediaSeeking_SetTimeFormat(This->media_seeking, &TIME_FORMAT_MEDIA_TIME);
+-        if (SUCCEEDED(hres))
+-            hres = IGraphBuilder_QueryInterface(This->filter_graph, &IID_IMediaEvent,
+-                    (void**)&This->media_event);
+-        if (SUCCEEDED(hres))
+-        {
+-            IMediaEventEx *media_event_ex = NULL;
+-            hres = IGraphBuilder_QueryInterface(This->filter_graph, &IID_IMediaEventEx,
+-                    (void**)&media_event_ex);
+-            if (SUCCEEDED(hres)) {
+-                hres = IMediaEventEx_SetNotifyWindow(media_event_ex, (OAHWND)This->msg_window,
+-                        WM_WMPEVENT, (LONG_PTR)This);
+-                IMediaEventEx_Release(media_event_ex);
+-            }
+-        }
+-        if (SUCCEEDED(hres))
+-            hres = IGraphBuilder_QueryInterface(This->filter_graph, &IID_IBasicAudio, (void**)&This->basic_audio);
+-        if (SUCCEEDED(hres))
+-            hres = IWMPSettings_put_volume(&This->IWMPSettings_iface, This->volume);
+-
+-        if (FAILED(hres))
+-        {
+-            if (This->filter_graph)
+-            {
+-                IGraphBuilder_Release(This->filter_graph);
+-                This->filter_graph = NULL;
+-            }
+-            if (This->media_control)
+-            {
+-                IMediaControl_Release(This->media_control);
+-                This->media_control = NULL;
+-            }
+-            if (This->media_seeking)
+-            {
+-                IMediaSeeking_Release(This->media_seeking);
+-                This->media_seeking = NULL;
+-            }
+-            if (This->media_event)
+-            {
+-                IMediaEvent_Release(This->media_event);
+-                This->media_event = NULL;
+-            }
+-            if (This->basic_audio)
+-            {
+-                IBasicAudio_Release(This->basic_audio);
+-                This->basic_audio = NULL;
+-            }
+-        }
+-    }
+-
+-    update_state(This, DISPID_WMPCOREEVENT_PLAYSTATECHANGE, wmppsTransitioning);
+-
+-    if (SUCCEEDED(hres))
+-        hres = IMediaControl_Run(This->media_control);
+-
+-    if (hres == S_FALSE) {
+-        hres = S_OK; /* S_FALSE will mean that graph is transitioning and that is fine */
+-    }
+-
+-    if (SUCCEEDED(hres)) {
+-        LONGLONG duration;
+-        update_state(This, DISPID_WMPCOREEVENT_PLAYSTATECHANGE, wmppsPlaying);
+-        if (SUCCEEDED(IMediaSeeking_GetDuration(This->media_seeking, &duration)))
+-            This->media->duration = (DOUBLE)duration / 10000000.0f;
+-    } else {
+-        update_state(This, DISPID_WMPCOREEVENT_PLAYSTATECHANGE, wmppsUndefined);
+-    }
+-
+-    return hres;
++    if (This->play_state == wmppsPlaying)
++        return S_OK;
++    if (This->play_state != wmppsPaused)
++        This->plays = This->items_played = 0;
++    play_media(This);
++    /* like there, where files are opened in the background, failures only show in the state and the error object */
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPControls_stop(IWMPControls *iface)
+ {
+-    HRESULT hres = S_OK;
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
++
+     TRACE("(%p)\n", This);
+-    if (!This->filter_graph) {
++
++    process_graph_events(This);
++    if (!This->filter_graph)
+         return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE;
+-    }
+-    if (This->media_control) {
+-        hres = IMediaControl_Stop(This->media_control);
+-        IMediaControl_Release(This->media_control);
+-    }
+-    if (This->media_event) {
+-        IMediaEvent_Release(This->media_event);
+-    }
+-    if (This->media_seeking) {
+-        IMediaSeeking_Release(This->media_seeking);
+-    }
+-    if (This->basic_audio) {
+-        IBasicAudio_Release(This->basic_audio);
+-    }
+-    IGraphBuilder_Release(This->filter_graph);
+-    This->filter_graph = NULL;
+-    This->media_control = NULL;
+-    This->media_event = NULL;
+-    This->media_seeking = NULL;
+-    This->basic_audio = NULL;
+-
+-    update_state(This, DISPID_WMPCOREEVENT_OPENSTATECHANGE, wmposPlaylistOpenNoMedia);
+-    update_state(This, DISPID_WMPCOREEVENT_PLAYSTATECHANGE, wmppsStopped);
+-    return hres;
++
++    This->generation++;
++    close_graph(This);
++    This->start_position = 0.0;
++    set_play_state(This, wmppsStopped);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPControls_pause(IWMPControls *iface)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)\n", This);
+-    return E_NOTIMPL;
++    HRESULT hres;
++
++    TRACE("(%p)\n", This);
++
++    process_graph_events(This);
++    if (!This->media_control || This->play_state != wmppsPlaying)
++        return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE;
++
++    hres = IMediaControl_Pause(This->media_control);
++    if (FAILED(hres))
++        return hres;
++    set_play_state(This, wmppsPaused);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPControls_fastForward(IWMPControls *iface)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+     FIXME("(%p)\n", This);
+-    return E_NOTIMPL;
++    return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE;
+ }
+ 
+ static HRESULT WINAPI WMPControls_fastReverse(IWMPControls *iface)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+     FIXME("(%p)\n", This);
+-    return E_NOTIMPL;
++    return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE;
+ }
+ 
+ static HRESULT WINAPI WMPControls_get_currentPosition(IWMPControls *iface, DOUBLE *pdCurrentPosition)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    HRESULT hres;
+-    LONGLONG currentPosition;
+ 
+     TRACE("(%p)->(%p)\n", This, pdCurrentPosition);
+-    if (!This->media_seeking)
+-        return S_FALSE;
+ 
+-    hres = IMediaSeeking_GetCurrentPosition(This->media_seeking, &currentPosition);
+-    *pdCurrentPosition = (DOUBLE) currentPosition / 10000000.0f;
+-    TRACE("hres: %ld, pos: %f\n", hres, *pdCurrentPosition);
+-    return hres;
++    if (!pdCurrentPosition)
++        return E_POINTER;
++    process_graph_events(This);
++    *pdCurrentPosition = get_position(This);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPControls_put_currentPosition(IWMPControls *iface, DOUBLE dCurrentPosition)
+ {
+-    LONGLONG Current;
+-    HRESULT hres;
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
++    LONGLONG position;
++
+     TRACE("(%p)->(%f)\n", This, dCurrentPosition);
++
++    if (dCurrentPosition < 0)
++        dCurrentPosition = 0;
++    process_graph_events(This);
+     if (!This->media_seeking)
+-        return S_FALSE;
++    {
++        /* playing starts there then */
++        This->start_position = dCurrentPosition;
++        return S_OK;
++    }
+ 
+-    Current = 10000000 * dCurrentPosition;
+-    hres = IMediaSeeking_SetPositions(This->media_seeking, &Current,
++    position = 10000000 * dCurrentPosition;
++    return IMediaSeeking_SetPositions(This->media_seeking, &position,
+             AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning);
+-
+-    return hres;
+ }
+ 
+ static HRESULT WINAPI WMPControls_get_currentPositionString(IWMPControls *iface, BSTR *pbstrCurrentPosition)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)->(%p)\n", This, pbstrCurrentPosition);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pbstrCurrentPosition);
++
++    process_graph_events(This);
++    return return_time(This->filter_graph ? get_position(This) : 0.0, pbstrCurrentPosition);
+ }
+ 
+ static HRESULT WINAPI WMPControls_next(IWMPControls *iface)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)\n", This);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)\n", This);
++
++    if (This->playlist->count < 2)
++        return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE;
++    return go_to_item(This, (This->current + 1) % This->playlist->count);
+ }
+ 
+ static HRESULT WINAPI WMPControls_previous(IWMPControls *iface)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)\n", This);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)\n", This);
++
++    if (This->playlist->count < 2)
++        return NS_S_WMPCORE_COMMAND_NOT_AVAILABLE;
++    return go_to_item(This, (This->current + This->playlist->count - 1) % This->playlist->count);
+ }
+ 
+ static HRESULT WINAPI WMPControls_get_currentItem(IWMPControls *iface, IWMPMedia **ppIWMPMedia)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)->(%p)\n", This, ppIWMPMedia);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, ppIWMPMedia);
++
++    return IWMPPlayer4_get_currentMedia(&This->IWMPPlayer4_iface, ppIWMPMedia);
+ }
+ 
+ static HRESULT WINAPI WMPControls_put_currentItem(IWMPControls *iface, IWMPMedia *pIWMPMedia)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)->(%p)\n", This, pIWMPMedia);
+-    return E_NOTIMPL;
++    LONG index;
++
++    TRACE("(%p)->(%p)\n", This, pIWMPMedia);
++
++    if (!pIWMPMedia)
++        return E_POINTER;
++    if ((index = playlist_find(This->playlist, pIWMPMedia)) == -1)
++        return E_INVALIDARG;
++    return go_to_item(This, index);
+ }
+ 
+ static HRESULT WINAPI WMPControls_get_currentMarker(IWMPControls *iface, LONG *plMarker)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)->(%p)\n", This, plMarker);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plMarker);
++
++    if (!plMarker)
++        return E_POINTER;
++    *plMarker = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPControls_put_currentMarker(IWMPControls *iface, LONG lMarker)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)->(%ld)\n", This, lMarker);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%ld)\n", This, lMarker);
++
++    return lMarker ? E_INVALIDARG : S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPControls_playItem(IWMPControls *iface, IWMPMedia *pIWMPMedia)
+ {
+     WindowsMediaPlayer *This = impl_from_IWMPControls(iface);
+-    FIXME("(%p)->(%p)\n", This, pIWMPMedia);
+-    return E_NOTIMPL;
++    LONG index;
++
++    TRACE("(%p)->(%p)\n", This, pIWMPMedia);
++
++    if (!pIWMPMedia)
++        return E_POINTER;
++    if ((index = playlist_find(This->playlist, pIWMPMedia)) == -1)
++        return E_INVALIDARG;
++    if (This->filter_graph)
++        close_graph(This);
++    select_item(This, index);
++    set_play_state(This, wmppsTransitioning);
++    This->plays = This->items_played = 0;
++    play_media(This);
++    return S_OK;
+ }
+ 
+ static const IWMPControlsVtbl WMPControlsVtbl = {
+@@ -1781,24 +2236,31 @@ static ULONG WINAPI WMPMedia_Release(IWMPMedia *iface)
+ static HRESULT WINAPI WMPMedia_GetTypeInfoCount(IWMPMedia *iface, UINT *pctinfo)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%p)\n", This, pctinfo);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pctinfo);
++
++    *pctinfo = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPMedia_GetTypeInfo(IWMPMedia *iface, UINT iTInfo,
+         LCID lcid, ITypeInfo **ppTInfo)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
++
++    return disp_get_typeinfo(IWMPMedia_tid, iTInfo, ppTInfo);
+ }
+ 
+ static HRESULT WINAPI WMPMedia_GetIDsOfNames(IWMPMedia *iface, REFIID riid,
+         LPOLESTR *rgszNames, UINT cNames, LCID lcid, DISPID *rgDispId)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
++
++    return disp_get_ids(IWMPMedia_tid, rgszNames, cNames, rgDispId);
+ }
+ 
+ static HRESULT WINAPI WMPMedia_Invoke(IWMPMedia *iface, DISPID dispIdMember,
+@@ -1806,16 +2268,30 @@ static HRESULT WINAPI WMPMedia_Invoke(IWMPMedia *iface, DISPID dispIdMember,
+         EXCEPINFO *pExcepInfo, UINT *puArgErr)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
++
++    TRACE("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
+           wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+-    return E_NOTIMPL;
++
++    return disp_invoke(IWMPMedia_tid, iface, dispIdMember, wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+ }
+ 
+ static HRESULT WINAPI WMPMedia_get_isIdentical(IWMPMedia *iface, IWMPMedia *other, VARIANT_BOOL *pvBool)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%p, %p)\n", This, other, pvBool);
+-    return E_NOTIMPL;
++    BSTR url;
++
++    TRACE("(%p)->(%p, %p)\n", This, other, pvBool);
++
++    if (!pvBool)
++        return E_POINTER;
++    *pvBool = VARIANT_FALSE;
++    if (other && SUCCEEDED(IWMPMedia_get_sourceURL(other, &url)))
++    {
++        if (url && !wcsicmp(url, This->url))
++            *pvBool = VARIANT_TRUE;
++        SysFreeString(url);
++    }
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPMedia_get_sourceURL(IWMPMedia *iface, BSTR *url)
+@@ -1852,22 +2328,37 @@ static HRESULT WINAPI WMPMedia_put_name(IWMPMedia *iface, BSTR name)
+ static HRESULT WINAPI WMPMedia_get_imageSourceWidth(IWMPMedia *iface, LONG *pWidth)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%p)\n", This, pWidth);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pWidth);
++
++    if (!pWidth)
++        return E_POINTER;
++    *pWidth = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPMedia_get_imageSourceHeight(IWMPMedia *iface, LONG *pHeight)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%p)\n", This, pHeight);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pHeight);
++
++    if (!pHeight)
++        return E_POINTER;
++    *pHeight = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPMedia_get_markerCount(IWMPMedia *iface, LONG* pMarkerCount)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%p)\n", This, pMarkerCount);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pMarkerCount);
++
++    if (!pMarkerCount)
++        return E_POINTER;
++    *pMarkerCount = 0;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPMedia_getMarkerTime(IWMPMedia *iface, LONG MarkerNum, DOUBLE *pMarkerTime)
+@@ -1886,46 +2377,66 @@ static HRESULT WINAPI WMPMedia_getMarkerName(IWMPMedia *iface, LONG MarkerNum, B
+ 
+ static HRESULT WINAPI WMPMedia_get_duration(IWMPMedia *iface, DOUBLE *pDuration)
+ {
+-    /* MSDN: If this property is used with a media item other than the one
+-     * specified in Player.currentMedia, it may not contain a valid value. */
+     WMPMedia *This = impl_from_IWMPMedia(iface);
++
+     TRACE("(%p)->(%p)\n", This, pDuration);
+-    *pDuration = This->duration;
++
++    if (!pDuration)
++        return E_POINTER;
++    *pDuration = get_media_duration(This);
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPMedia_get_durationString(IWMPMedia *iface, BSTR *pbstrDuration)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%p)\n", This, pbstrDuration);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pbstrDuration);
++
++    return return_time(get_media_duration(This), pbstrDuration);
+ }
+ 
+ static HRESULT WINAPI WMPMedia_get_attributeCount(IWMPMedia *iface, LONG *plCount)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%p)\n", This, plCount);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, plCount);
++
++    if (!plCount)
++        return E_POINTER;
++    *plCount = ARRAY_SIZE(media_attributes);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPMedia_getAttributeName(IWMPMedia *iface, LONG lIndex, BSTR *pbstrItemName)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%ld, %p)\n", This, lIndex, pbstrItemName);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%ld, %p)\n", This, lIndex, pbstrItemName);
++
++    if (lIndex < 0 || lIndex >= ARRAY_SIZE(media_attributes))
++        return E_INVALIDARG;
++    return return_bstr(media_attributes[lIndex], pbstrItemName);
+ }
+ 
+ static HRESULT WINAPI WMPMedia_getItemInfo(IWMPMedia *iface, BSTR item_name, BSTR *value)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%s, %p)\n", This, debugstr_w(item_name), value);
+-    return return_bstr(NULL, value);
++
++    TRACE("(%p)->(%s, %p)\n", This, debugstr_w(item_name), value);
++
++    return get_item_info(This, item_name, value);
+ }
+ 
+ static HRESULT WINAPI WMPMedia_setItemInfo(IWMPMedia *iface, BSTR bstrItemName, BSTR bstrVal)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%s, %s)\n", This, debugstr_w(bstrItemName), debugstr_w(bstrVal));
++
++    TRACE("(%p)->(%s, %s)\n", This, debugstr_w(bstrItemName), debugstr_w(bstrVal));
++
++    if (bstrItemName && (!wcsicmp(bstrItemName, L"Title") || !wcsicmp(bstrItemName, L"Name")))
++        return IWMPMedia_put_name(iface, bstrVal ? bstrVal : (BSTR)L"");
++    FIXME("%s isn't stored\n", debugstr_w(bstrItemName));
+     return E_NOTIMPL;
+ }
+ 
+@@ -1939,15 +2450,30 @@ static HRESULT WINAPI WMPMedia_getItemInfoByAtom(IWMPMedia *iface, LONG lAtom, B
+ static HRESULT WINAPI WMPMedia_isMemberOf(IWMPMedia *iface, IWMPPlaylist *pPlaylist, VARIANT_BOOL *pvarfIsMemberOf)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%p, %p)\n", This, pPlaylist, pvarfIsMemberOf);
+-    return E_NOTIMPL;
++    WMPPlaylist *playlist;
++
++    TRACE("(%p)->(%p, %p)\n", This, pPlaylist, pvarfIsMemberOf);
++
++    if (!pvarfIsMemberOf)
++        return E_POINTER;
++    if (!(playlist = pPlaylist ? unsafe_impl_from_IWMPPlaylist(pPlaylist) : NULL))
++        return E_INVALIDARG;
++    *pvarfIsMemberOf = playlist_find(playlist, iface) != -1 ? VARIANT_TRUE : VARIANT_FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPMedia_isReadOnlyItem(IWMPMedia *iface, BSTR bstrItemName, VARIANT_BOOL *pvarfIsReadOnly)
+ {
+     WMPMedia *This = impl_from_IWMPMedia(iface);
+-    FIXME("(%p)->(%s, %p)\n", This, debugstr_w(bstrItemName), pvarfIsReadOnly);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%s, %p)\n", This, debugstr_w(bstrItemName), pvarfIsReadOnly);
++
++    if (!pvarfIsReadOnly)
++        return E_POINTER;
++    *pvarfIsReadOnly = VARIANT_TRUE;
++    if (bstrItemName && (!wcsicmp(bstrItemName, L"Title") || !wcsicmp(bstrItemName, L"Name")))
++        *pvarfIsReadOnly = VARIANT_FALSE;
++    return S_OK;
+ }
+ 
+ static const IWMPMediaVtbl WMPMediaVtbl = {
+@@ -2019,6 +2545,9 @@ static ULONG WINAPI WMPPlaylist_Release(IWMPPlaylist *iface)
+     TRACE("(%p) ref=%ld\n", This, ref);
+ 
+     if(!ref) {
++        while (This->count)
++            IWMPMedia_Release(&This->items[--This->count]->IWMPMedia_iface);
++        free(This->items);
+         free(This->url);
+         free(This->name);
+         free(This);
+@@ -2030,24 +2559,31 @@ static ULONG WINAPI WMPPlaylist_Release(IWMPPlaylist *iface)
+ static HRESULT WINAPI WMPPlaylist_GetTypeInfoCount(IWMPPlaylist *iface, UINT *pctinfo)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%p)\n", This, pctinfo);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, pctinfo);
++
++    *pctinfo = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_GetTypeInfo(IWMPPlaylist *iface, UINT iTInfo,
+         LCID lcid, ITypeInfo **ppTInfo)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%u %ld %p)\n", This, iTInfo, lcid, ppTInfo);
++
++    return disp_get_typeinfo(IWMPPlaylist_tid, iTInfo, ppTInfo);
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_GetIDsOfNames(IWMPPlaylist *iface, REFIID riid,
+         LPOLESTR *rgszNames, UINT cNames, LCID lcid, DISPID *rgDispId)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%s %p %u %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
++
++    return disp_get_ids(IWMPPlaylist_tid, rgszNames, cNames, rgDispId);
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_Invoke(IWMPPlaylist *iface, DISPID dispIdMember,
+@@ -2055,9 +2591,11 @@ static HRESULT WINAPI WMPPlaylist_Invoke(IWMPPlaylist *iface, DISPID dispIdMembe
+         EXCEPINFO *pExcepInfo, UINT *puArgErr)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
++
++    TRACE("(%p)->(%ld %s %ld %x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid), lcid,
+           wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+-    return E_NOTIMPL;
++
++    return disp_invoke(IWMPPlaylist_tid, iface, dispIdMember, wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_get_count(IWMPPlaylist *iface, LONG *count)
+@@ -2097,78 +2635,139 @@ static HRESULT WINAPI WMPPlaylist_put_name(IWMPPlaylist *iface, BSTR name)
+ static HRESULT WINAPI WMPPlaylist_get_attributeCount(IWMPPlaylist *iface, LONG *count)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%p)\n", This, count);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p)\n", This, count);
++
++    if (!count)
++        return E_POINTER;
++    *count = ARRAY_SIZE(playlist_attributes);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_get_attributeName(IWMPPlaylist *iface, LONG index, BSTR *attribute_name)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%ld %p)\n", This, index, attribute_name);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%ld %p)\n", This, index, attribute_name);
++
++    if (index < 0 || index >= ARRAY_SIZE(playlist_attributes))
++        return E_INVALIDARG;
++    return return_bstr(playlist_attributes[index], attribute_name);
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_get_Item(IWMPPlaylist *iface, LONG index, IWMPMedia **media)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%ld %p)\n", This, index, media);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%ld %p)\n", This, index, media);
++
++    if (!media)
++        return E_POINTER;
++    *media = NULL;
++    if (index < 0 || index >= This->count)
++        return E_INVALIDARG;
++    *media = &This->items[index]->IWMPMedia_iface;
++    IWMPMedia_AddRef(*media);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_getItemInfo(IWMPPlaylist *iface, BSTR name, BSTR *value)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%s %p)\n", This, debugstr_w(name), value);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%s %p)\n", This, debugstr_w(name), value);
++
++    if (name && (!wcsicmp(name, L"Title") || !wcsicmp(name, L"Name")))
++        return return_bstr(This->name, value);
++    if (name && !wcsicmp(name, L"SourceURL"))
++        return return_bstr(This->url, value);
++    return return_bstr(L"", value);
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_setItemInfo(IWMPPlaylist *iface, BSTR name, BSTR value)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%s %s)\n", This, debugstr_w(name), debugstr_w(value));
++
++    TRACE("(%p)->(%s %s)\n", This, debugstr_w(name), debugstr_w(value));
++
++    if (name && value && (!wcsicmp(name, L"Title") || !wcsicmp(name, L"Name")))
++        return IWMPPlaylist_put_name(iface, value);
++    FIXME("%s isn't stored\n", debugstr_w(name));
+     return E_NOTIMPL;
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_get_isIdentical(IWMPPlaylist *iface, IWMPPlaylist *playlist, VARIANT_BOOL *var)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%p %p)\n", This, playlist, var);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%p %p)\n", This, playlist, var);
++
++    if (!var)
++        return E_POINTER;
++    *var = playlist == iface ? VARIANT_TRUE : VARIANT_FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_clear(IWMPPlaylist *iface)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)\n", This);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)\n", This);
++
++    while (This->count)
++        IWMPMedia_Release(&This->items[--This->count]->IWMPMedia_iface);
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_insertItem(IWMPPlaylist *iface, LONG index, IWMPMedia *media)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%ld %p)\n", This, index, media);
+-    return E_NOTIMPL;
++
++    TRACE("(%p)->(%ld %p)\n", This, index, media);
++
++    return playlist_insert(This, index, media);
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_appendItem(IWMPPlaylist *iface, IWMPMedia *media)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%p)\n", This, media);
+-    return S_OK;
++
++    TRACE("(%p)->(%p)\n", This, media);
++
++    return playlist_insert(This, This->count, media);
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_removeItem(IWMPPlaylist *iface, IWMPMedia *media)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%p)\n", This, media);
+-    return E_NOTIMPL;
++    LONG index;
++
++    TRACE("(%p)->(%p)\n", This, media);
++
++    if ((index = playlist_find(This, media)) == -1)
++        return E_INVALIDARG;
++    IWMPMedia_Release(&This->items[index]->IWMPMedia_iface);
++    This->count--;
++    memmove(This->items + index, This->items + index + 1, (This->count - index) * sizeof(*This->items));
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI WMPPlaylist_moveItem(IWMPPlaylist *iface, LONG old_index, LONG new_index)
+ {
+     WMPPlaylist *This = impl_from_IWMPPlaylist(iface);
+-    FIXME("(%p)->(%ld %ld)\n", This, old_index, new_index);
+-    return E_NOTIMPL;
++    WMPMedia *item;
++
++    TRACE("(%p)->(%ld %ld)\n", This, old_index, new_index);
++
++    if (old_index < 0 || old_index >= This->count || new_index < 0 || new_index >= This->count)
++        return E_INVALIDARG;
++    item = This->items[old_index];
++    if (new_index > old_index)
++        memmove(This->items + old_index, This->items + old_index + 1, (new_index - old_index) * sizeof(*This->items));
++    else
++        memmove(This->items + new_index + 1, This->items + new_index, (old_index - new_index) * sizeof(*This->items));
++    This->items[new_index] = item;
++    return S_OK;
+ }
+ 
+ static const IWMPPlaylistVtbl WMPPlaylistVtbl = {
+@@ -2197,29 +2796,8 @@ static const IWMPPlaylistVtbl WMPPlaylistVtbl = {
+ 
+ static LRESULT WINAPI player_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+ {
+-    if (msg == WM_WMPEVENT && wParam == 0) {
+-        WindowsMediaPlayer *wmp = (WindowsMediaPlayer*)lParam;
+-        LONG event_code;
+-        LONG_PTR p1, p2;
+-        HRESULT hr;
+-        if (wmp->media_event) {
+-            do {
+-                hr = IMediaEvent_GetEvent(wmp->media_event, &event_code, &p1, &p2, 0);
+-                if (SUCCEEDED(hr)) {
+-                    TRACE("got event_code = 0x%02lx\n", event_code);
+-                    IMediaEvent_FreeEventParams(wmp->media_event, event_code, p1, p2);
+-                    /* For now we only handle EC_COMPLETE */
+-                    if (event_code == EC_COMPLETE) {
+-                        update_state(wmp, DISPID_WMPCOREEVENT_PLAYSTATECHANGE, wmppsMediaEnded);
+-                        update_state(wmp, DISPID_WMPCOREEVENT_PLAYSTATECHANGE, wmppsTransitioning);
+-                        update_state(wmp, DISPID_WMPCOREEVENT_PLAYSTATECHANGE, wmppsStopped);
+-                    }
+-                }
+-            } while (hr == S_OK);
+-        } else {
+-            FIXME("Got event from quartz when interfaces are already released\n");
+-        }
+-    }
++    if (msg == WM_WMPEVENT && wParam == 0)
++        process_graph_events((WindowsMediaPlayer *)lParam);
+     return DefWindowProcW(hwnd, msg, wParam, lParam);
+ }
+ 
+@@ -2244,7 +2822,6 @@ void unregister_player_msg_class(void) {
+ BOOL init_player(WindowsMediaPlayer *wmp)
+ {
+     IWMPPlaylist *playlist;
+-    BSTR name;
+ 
+     InitOnceExecuteOnce(&class_init_once, register_player_msg_class, NULL, NULL);
+     wmp->msg_window = CreateWindowW( MAKEINTRESOURCEW(player_msg_class), NULL, 0, 0,
+@@ -2260,30 +2837,39 @@ BOOL init_player(WindowsMediaPlayer *wmp)
+ 
+     wmp->IWMPPlayer4_iface.lpVtbl = &WMPPlayer4Vtbl;
+     wmp->IWMPPlayer_iface.lpVtbl = &WMPPlayerVtbl;
+-    wmp->IWMPSettings_iface.lpVtbl = &WMPSettingsVtbl;
++    wmp->IWMPSettings2_iface.lpVtbl = &WMPSettingsVtbl;
+     wmp->IWMPControls_iface.lpVtbl = &WMPControlsVtbl;
+     wmp->IWMPNetwork_iface.lpVtbl = &WMPNetworkVtbl;
+ 
+-    name = SysAllocString(L"Playlist1");
+-    if (SUCCEEDED(create_playlist(name, NULL, 0, &playlist)))
+-        wmp->playlist = unsafe_impl_from_IWMPPlaylist(playlist);
+-    else
+-        wmp->playlist = NULL;
+-    SysFreeString(name);
++    if (FAILED(create_playlist(L"Playlist1", NULL, &playlist)))
++    {
++        DestroyWindow(wmp->msg_window);
++        return FALSE;
++    }
++    wmp->playlist = unsafe_impl_from_IWMPPlaylist(playlist);
+ 
+     wmp->invoke_urls = VARIANT_TRUE;
+     wmp->auto_start = VARIANT_TRUE;
++    wmp->auto_rewind = VARIANT_TRUE;
++    wmp->enabled = VARIANT_TRUE;
++    wmp->context_menu = VARIANT_TRUE;
+     wmp->volume = 100;
++    wmp->rate = 1.0;
++    wmp->play_count = 1;
++    wmp->buffering_time = 5000;
+     return TRUE;
+ }
+ 
+ void destroy_player(WindowsMediaPlayer *wmp)
+ {
+-    IWMPControls_stop(&wmp->IWMPControls_iface);
++    close_graph(wmp);
++    clear_errors(wmp);
+     if (wmp->media)
+         IWMPMedia_Release(&wmp->media->IWMPMedia_iface);
+     if (wmp->playlist)
+         IWMPPlaylist_Release(&wmp->playlist->IWMPPlaylist_iface);
++    free(wmp->base_url);
++    free(wmp->default_frame);
+     DestroyWindow(wmp->msg_window);
+ }
+ 
+@@ -2303,7 +2889,7 @@ WMPPlaylist *unsafe_impl_from_IWMPPlaylist(IWMPPlaylist *iface)
+     return NULL;
+ }
+ 
+-HRESULT create_media_from_url(BSTR url, double duration, IWMPMedia **ppMedia)
++HRESULT create_media_from_url(const WCHAR *url, double duration, IWMPMedia **ppMedia)
+ {
+     WMPMedia *media;
+     IUri *uri;
+@@ -2316,6 +2902,7 @@ HRESULT create_media_from_url(BSTR url, double duration, IWMPMedia **ppMedia)
+         return E_OUTOFMEMORY;
+ 
+     media->IWMPMedia_iface.lpVtbl = &WMPMediaVtbl;
++    media->ref = 1;
+ 
+     if (url)
+     {
+@@ -2357,9 +2944,8 @@ HRESULT create_media_from_url(BSTR url, double duration, IWMPMedia **ppMedia)
+     }
+ 
+     media->duration = duration;
+-    media->ref = 1;
+ 
+-    if (media->url) {
++    if (media->url && media->name) {
+         *ppMedia = &media->IWMPMedia_iface;
+ 
+         return S_OK;
+@@ -2368,7 +2954,27 @@ HRESULT create_media_from_url(BSTR url, double duration, IWMPMedia **ppMedia)
+     return E_OUTOFMEMORY;
+ }
+ 
+-HRESULT create_playlist(BSTR name, BSTR url, LONG count, IWMPPlaylist **ppPlaylist)
++HRESULT clone_media(WMPMedia *media, IWMPMedia **ret)
++{
++    WMPMedia *clone;
++    HRESULT hr;
++
++    hr = create_media_from_url(media->url, media->duration, ret);
++    if (FAILED(hr))
++        return hr;
++    clone = unsafe_impl_from_IWMPMedia(*ret);
++    clone->probed = media->probed;
++    free(clone->name);
++    if (!(clone->name = wcsdup(media->name)))
++    {
++        IWMPMedia_Release(*ret);
++        *ret = NULL;
++        return E_OUTOFMEMORY;
++    }
++    return S_OK;
++}
++
++HRESULT create_playlist(const WCHAR *name, const WCHAR *url, IWMPPlaylist **ppPlaylist)
+ {
+     WMPPlaylist *playlist;
+ 
+@@ -2380,9 +2986,8 @@ HRESULT create_playlist(BSTR name, BSTR url, LONG count, IWMPPlaylist **ppPlayli
+     playlist->url = wcsdup(url ? url : L"");
+     playlist->name = wcsdup(name ? name : L"");
+     playlist->ref = 1;
+-    playlist->count = count;
+ 
+-    if (playlist->url)
++    if (playlist->url && playlist->name)
+     {
+         *ppPlaylist = &playlist->IWMPPlaylist_iface;
+         return S_OK;
+diff --git a/dlls/wmp/playlist.c b/dlls/wmp/playlist.c
+new file mode 100644
+index 00000000..dba52c11
+--- /dev/null
++++ b/dlls/wmp/playlist.c
+@@ -0,0 +1,253 @@
++/*
++ * Playlist files
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "wmp_private.h"
++
++#include <nserror.h>
++#include "shlwapi.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wmp);
++
++#define MAX_PLAYLIST_SIZE (1024 * 1024)
++
++/* the attribute with the address of an item for each type */
++static const struct playlist_type
++{
++    const WCHAR *ext;
++    const WCHAR *element;
++    const WCHAR *attribute;
++}
++playlist_types[] =
++{
++    { L".m3u" },
++    { L".m3u8" },
++    { L".wpl", L"<media", L"src" },
++    { L".asx", L"<ref",   L"href" },
++    { L".wax", L"<ref",   L"href" },
++    { L".wvx", L"<ref",   L"href" },
++};
++
++static const struct playlist_type *get_playlist_type(const WCHAR *url)
++{
++    const WCHAR *ext;
++    unsigned int i;
++
++    if (!url) return NULL;
++    ext = PathFindExtensionW(url);
++    for (i = 0; i < ARRAY_SIZE(playlist_types); i++)
++        if (!wcsicmp(ext, playlist_types[i].ext)) return &playlist_types[i];
++    return NULL;
++}
++
++static HRESULT read_text(const WCHAR *path, WCHAR **ret)
++{
++    DWORD size, read = 0;
++    HRESULT hr = S_OK;
++    char *data = NULL;
++    WCHAR *text;
++    HANDLE file;
++    UINT cp;
++    int len;
++
++    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
++    if (file == INVALID_HANDLE_VALUE)
++        return HRESULT_FROM_WIN32(GetLastError());
++    size = GetFileSize(file, NULL);
++    if (size > MAX_PLAYLIST_SIZE)
++        hr = NS_E_WMP_UNSUPPORTED_FORMAT;
++    else if (!(data = calloc(1, size + 2)))
++        hr = E_OUTOFMEMORY;
++    else if (!ReadFile(file, data, size, &read, NULL))
++        hr = HRESULT_FROM_WIN32(GetLastError());
++    CloseHandle(file);
++    if (FAILED(hr))
++    {
++        free(data);
++        return hr;
++    }
++
++    if (read >= 2 && (BYTE)data[0] == 0xff && (BYTE)data[1] == 0xfe)
++    {
++        memmove(data, data + 2, read);
++        *ret = (WCHAR *)data;
++        return S_OK;
++    }
++
++    cp = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data, -1, NULL, 0) ? CP_UTF8 : CP_ACP;
++    len = MultiByteToWideChar(cp, 0, data, -1, NULL, 0);
++    if ((text = malloc((len + 1) * sizeof(*text))))
++    {
++        MultiByteToWideChar(cp, 0, data, -1, text, len);
++        text[len] = 0;
++        if (text[0] == 0xfeff) memmove(text, text + 1, len * sizeof(*text));
++    }
++    free(data);
++    *ret = text;
++    return text ? S_OK : E_OUTOFMEMORY;
++}
++
++/* Relative names are meant relative to the place of the playlist. */
++static HRESULT add_item(WMPPlaylist *playlist, const WCHAR *base, const WCHAR *name)
++{
++    const WCHAR *end = NULL;
++    IWMPMedia *media;
++    WCHAR *url;
++    HRESULT hr;
++    size_t len = 0;
++
++    if (!wcsstr(name, L"://") && PathIsRelativeW(name))
++    {
++        if ((end = PathFindFileNameW(base))) len = end - base;
++    }
++    if (!(url = malloc((len + wcslen(name) + 1) * sizeof(*url))))
++        return E_OUTOFMEMORY;
++    memcpy(url, base, len * sizeof(*url));
++    wcscpy(url + len, name);
++
++    hr = create_media_from_url(url, 0.0, &media);
++    free(url);
++    if (FAILED(hr))
++        return hr;
++    hr = playlist_insert(playlist, playlist->count, media);
++    IWMPMedia_Release(media);
++    return hr;
++}
++
++static void decode_entities(WCHAR *str)
++{
++    static const struct { const WCHAR *name; WCHAR ch; } entities[] =
++        { { L"&amp;", '&' }, { L"&lt;", '<' }, { L"&gt;", '>' }, { L"&quot;", '"' }, { L"&apos;", '\'' } };
++    WCHAR *dst = str;
++    unsigned int i;
++
++    while (*str)
++    {
++        for (i = 0; i < ARRAY_SIZE(entities); i++)
++            if (!wcsnicmp(str, entities[i].name, wcslen(entities[i].name))) break;
++        if (i < ARRAY_SIZE(entities))
++        {
++            *dst++ = entities[i].ch;
++            str += wcslen(entities[i].name);
++        }
++        else *dst++ = *str++;
++    }
++    *dst = 0;
++}
++
++static HRESULT parse_lines(WMPPlaylist *playlist, const WCHAR *base, WCHAR *text)
++{
++    WCHAR *line, *end, *ctx;
++    HRESULT hr = S_OK;
++
++    for (line = wcstok(text, L"\r\n", &ctx); line && SUCCEEDED(hr); line = wcstok(NULL, L"\r\n", &ctx))
++    {
++        while (*line == ' ' || *line == '\t') line++;
++        for (end = line + wcslen(line); end > line && (end[-1] == ' ' || end[-1] == '\t');) *--end = 0;
++        if (*line && *line != '#')
++            hr = add_item(playlist, base, line);
++    }
++    return hr;
++}
++
++static HRESULT parse_elements(WMPPlaylist *playlist, const WCHAR *base, WCHAR *text, const struct playlist_type *type)
++{
++    size_t element = wcslen(type->element), attribute = wcslen(type->attribute);
++    WCHAR *p = text, *end, *value, quote;
++    HRESULT hr = S_OK;
++
++    while (SUCCEEDED(hr) && (p = wcschr(p, '<')))
++    {
++        if (wcsnicmp(p, type->element, element))
++        {
++            p++;
++            continue;
++        }
++        p += element;
++        if (!iswspace(*p) || !(end = wcschr(p, '>'))) continue;
++        for (; p < end; p++)
++        {
++            if (!iswspace(p[0]) || wcsnicmp(p + 1, type->attribute, attribute)) continue;
++            value = p + 1 + attribute;
++            while (iswspace(*value)) value++;
++            if (*value++ != '=') continue;
++            while (iswspace(*value)) value++;
++            quote = *value++;
++            if ((quote != '"' && quote != '\'') || !(p = wcschr(value, quote))) return NS_E_WMP_INVALID_ASX;
++            *p++ = 0;
++            decode_entities(value);
++            if (*value) hr = add_item(playlist, base, value);
++            break;
++        }
++    }
++    return hr;
++}
++
++HRESULT load_playlist(WMPPlaylist *playlist, const WCHAR *url)
++{
++    const struct playlist_type *type;
++    WCHAR *path, *text = NULL;
++    HRESULT hr;
++
++    TRACE("%s\n", debugstr_w(url));
++
++    if (!(type = get_playlist_type(url)))
++        return add_item(playlist, L"", url);
++    if (!(path = get_media_path(url)))
++        return E_OUTOFMEMORY;
++    hr = read_text(path, &text);
++    if (SUCCEEDED(hr))
++    {
++        hr = type->element ? parse_elements(playlist, path, text, type) : parse_lines(playlist, path, text);
++        free(text);
++    }
++    free(path);
++    return hr;
++}
++
++/* The playlist for player.URL: the items of a playlist file or only the file itself. */
++HRESULT create_playlist_from_url(const WCHAR *url, IWMPPlaylist **ret)
++{
++    WMPPlaylist *playlist;
++    IWMPMedia *media;
++    HRESULT hr;
++
++    if (FAILED(hr = create_media_from_url(url, 0.0, &media)))
++        return hr;
++    if (SUCCEEDED(hr = create_playlist(unsafe_impl_from_IWMPMedia(media)->name, url, ret)))
++    {
++        playlist = unsafe_impl_from_IWMPPlaylist(*ret);
++
++        /* opening something that can't be read as a playlist reports the error like for any other file */
++        if (!get_playlist_type(url) || FAILED(load_playlist(playlist, url)) || !playlist->count)
++        {
++            IWMPPlaylist_clear(*ret);
++            hr = playlist_insert(playlist, 0, media);
++        }
++        if (FAILED(hr))
++        {
++            IWMPPlaylist_Release(*ret);
++            *ret = NULL;
++        }
++    }
++    IWMPMedia_Release(media);
++    return hr;
++}
+diff --git a/dlls/wmp/silent.c b/dlls/wmp/silent.c
+new file mode 100644
+index 00000000..bf73af05
+--- /dev/null
++++ b/dlls/wmp/silent.c
+@@ -0,0 +1,60 @@
++/*
++ * Renderer for sound on systems without a sound device
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "wmp_private.h"
++
++#include "wine/strmbase.h"
++
++static const GUID CLSID_SilentRenderer = {0x5a3d7f1c,0x8d0e,0x4f0b,{0x9c,0x62,0x1e,0x57,0x3b,0xa4,0xd0,0x86}};
++
++static HRESULT silent_renderer_query_accept(struct strmbase_renderer *iface, const AM_MEDIA_TYPE *mt)
++{
++    return IsEqualGUID(&mt->majortype, &MEDIATYPE_Audio) ? S_OK : S_FALSE;
++}
++
++static HRESULT silent_renderer_render(struct strmbase_renderer *iface, IMediaSample *sample)
++{
++    /* the base class waits for the time of the sample */
++    return S_OK;
++}
++
++static void silent_renderer_destroy(struct strmbase_renderer *iface)
++{
++    strmbase_renderer_cleanup(iface);
++    free(iface);
++}
++
++static const struct strmbase_renderer_ops silent_renderer_ops =
++{
++    .renderer_query_accept = silent_renderer_query_accept,
++    .renderer_render = silent_renderer_render,
++    .renderer_destroy = silent_renderer_destroy,
++};
++
++HRESULT create_silent_renderer(IBaseFilter **ret)
++{
++    struct strmbase_renderer *renderer;
++
++    if (!(renderer = calloc(1, sizeof(*renderer))))
++        return E_OUTOFMEMORY;
++    strmbase_renderer_init(renderer, NULL, &CLSID_SilentRenderer, L"In", &silent_renderer_ops);
++    *ret = &renderer->filter.IBaseFilter_iface;
++    return S_OK;
++}
+diff --git a/dlls/wmp/tests/media.c b/dlls/wmp/tests/media.c
+index f78e741a..d50e8974 100644
+--- a/dlls/wmp/tests/media.c
++++ b/dlls/wmp/tests/media.c
+@@ -128,7 +128,7 @@ static HRESULT WINAPI WMPOCXEvents_QueryInterface(IDispatch *iface, REFIID riid,
+ {
+     *ppv = NULL;
+ 
+-    if(IsEqualGUID(&IID__WMPOCXEvents, riid) || IsEqualGUID(&IID_IDispatch, riid)) {
++    if(IsEqualGUID(&DIID__WMPOCXEvents, riid) || IsEqualGUID(&IID_IDispatch, riid)) {
+         *ppv = iface;
+         return S_OK;
+     }
+@@ -234,7 +234,7 @@ static void test_completion_event(void)
+     if(FAILED(hres))
+         return;
+ 
+-    hres = IConnectionPointContainer_FindConnectionPoint(container, &IID__WMPOCXEvents, &point);
++    hres = IConnectionPointContainer_FindConnectionPoint(container, &DIID__WMPOCXEvents, &point);
+     IConnectionPointContainer_Release(container);
+     ok(hres == S_OK, "FindConnectionPoint failed: %08lx\n", hres);
+ 
+@@ -320,7 +320,7 @@ static BOOL test_wmp(void)
+     hres = IOleObject_QueryInterface(oleobj, &IID_IConnectionPointContainer, (void**)&container);
+     ok(hres == S_OK, "QueryInterface(IID_IConnectionPointContainer) failed: %08lx\n", hres);
+ 
+-    hres = IConnectionPointContainer_FindConnectionPoint(container, &IID__WMPOCXEvents, &point);
++    hres = IConnectionPointContainer_FindConnectionPoint(container, &DIID__WMPOCXEvents, &point);
+     IConnectionPointContainer_Release(container);
+     ok(hres == S_OK, "FindConnectionPoint failed: %08lx\n", hres);
+ 
+@@ -436,28 +436,26 @@ static BOOL test_wmp(void)
+     IWMPNetwork_Release(network);
+ 
+     SET_EXPECT(PLAYSTATE, wmppsStopped);
+-    /* The following happens on wine only since we close media on stop */
+     SET_EXPECT(OPENSTATE, wmposPlaylistOpenNoMedia);
+     hres = IWMPControls_stop(controls);
+     ok(hres == S_OK, "IWMPControls_stop failed: %08lx\n", hres);
+     CHECK_CALLED(PLAYSTATE, wmppsStopped);
+-    todo_wine CHECK_NOT_CALLED(OPENSTATE, wmposPlaylistOpenNoMedia);
++    CHECK_NOT_CALLED(OPENSTATE, wmposPlaylistOpenNoMedia);
+ 
+     /* Already Stopped */
+     hres = IWMPControls_stop(controls);
+     ok(hres == NS_S_WMPCORE_COMMAND_NOT_AVAILABLE, "IWMPControls_stop is available: %08lx\n", hres);
+ 
+     SET_EXPECT(PLAYSTATE, wmppsPlaying);
+-    /* The following happens on wine only since we close media on stop */
+     SET_EXPECT(OPENSTATE, wmposOpeningUnknownURL);
+     SET_EXPECT(OPENSTATE, wmposMediaOpen);
+     SET_EXPECT(PLAYSTATE, wmppsTransitioning);
+     hres = IWMPControls_play(controls);
+     ok(hres == S_OK, "IWMPControls_play failed: %08lx\n", hres);
+     CHECK_CALLED(PLAYSTATE, wmppsPlaying);
+-    todo_wine CHECK_NOT_CALLED(OPENSTATE, wmposOpeningUnknownURL);
+-    todo_wine CHECK_NOT_CALLED(OPENSTATE, wmposMediaOpen);
+-    todo_wine CHECK_NOT_CALLED(PLAYSTATE, wmppsTransitioning);
++    CHECK_NOT_CALLED(OPENSTATE, wmposOpeningUnknownURL);
++    CHECK_NOT_CALLED(OPENSTATE, wmposMediaOpen);
++    CHECK_NOT_CALLED(PLAYSTATE, wmppsTransitioning);
+ 
+ playback_skip:
+     hres = IConnectionPoint_Unadvise(point, dw);
+@@ -725,6 +723,436 @@ static void test_playlist(void)
+     IWMPPlayer4_Release(player);
+ }
+ 
++static const GUID no_iid;
++
++static HRESULT invoke(IDispatch *disp, const WCHAR *name, WORD flags, UINT count, VARIANT *args, VARIANT *result)
++{
++    DISPID id, named = DISPID_PROPERTYPUT;
++    DISPPARAMS params = {args, NULL, count, 0};
++    VARIANT tmp;
++    HRESULT hr;
++    UINT i;
++
++    hr = IDispatch_GetIDsOfNames(disp, &no_iid, (WCHAR **)&name, 1, LOCALE_USER_DEFAULT, &id);
++    ok(hr == S_OK, "%s: got %#lx\n", wine_dbgstr_w(name), hr);
++    if (hr != S_OK) return hr;
++    if (flags & (DISPATCH_PROPERTYPUT | DISPATCH_PROPERTYPUTREF))
++    {
++        params.rgdispidNamedArgs = &named;
++        params.cNamedArgs = 1;
++    }
++    VariantInit(&tmp);
++    hr = IDispatch_Invoke(disp, id, &no_iid, LOCALE_USER_DEFAULT, flags, &params, result ? result : &tmp, NULL, NULL);
++    VariantClear(&tmp);
++    for (i = 0; i < count; i++) VariantClear(&args[i]);
++    return hr;
++}
++
++static VARIANT str_arg(const WCHAR *str)
++{
++    VARIANT v;
++    V_VT(&v) = VT_BSTR;
++    V_BSTR(&v) = SysAllocString(str);
++    return v;
++}
++
++static VARIANT int_arg(LONG value)
++{
++    VARIANT v;
++    V_VT(&v) = VT_I4;
++    V_I4(&v) = value;
++    return v;
++}
++
++static VARIANT bool_arg(BOOL value)
++{
++    VARIANT v;
++    V_VT(&v) = VT_BOOL;
++    V_BOOL(&v) = value ? VARIANT_TRUE : VARIANT_FALSE;
++    return v;
++}
++
++static VARIANT disp_arg(IDispatch *disp)
++{
++    VARIANT v;
++    V_VT(&v) = VT_DISPATCH;
++    V_DISPATCH(&v) = disp;
++    IDispatch_AddRef(disp);
++    return v;
++}
++
++static IDispatch *get_disp(IDispatch *disp, const WCHAR *name, UINT count, VARIANT *args)
++{
++    VARIANT v;
++    HRESULT hr;
++
++    VariantInit(&v);
++    hr = invoke(disp, name, DISPATCH_PROPERTYGET | DISPATCH_METHOD, count, args, &v);
++    ok(hr == S_OK, "%s: got %#lx\n", wine_dbgstr_w(name), hr);
++    ok(V_VT(&v) == VT_DISPATCH, "%s: got type %d\n", wine_dbgstr_w(name), V_VT(&v));
++    return V_VT(&v) == VT_DISPATCH ? V_DISPATCH(&v) : NULL;
++}
++
++#define check_int(a,b,c) check_int_(__LINE__,a,b,c)
++static void check_int_(unsigned int line, IDispatch *disp, const WCHAR *name, LONG expect)
++{
++    VARIANT v;
++    HRESULT hr;
++
++    VariantInit(&v);
++    hr = invoke(disp, name, DISPATCH_PROPERTYGET, 0, NULL, &v);
++    ok_(__FILE__,line)(hr == S_OK, "%s: got %#lx\n", wine_dbgstr_w(name), hr);
++    hr = VariantChangeType(&v, &v, 0, VT_I4);
++    ok_(__FILE__,line)(hr == S_OK, "%s: got %#lx, type %d\n", wine_dbgstr_w(name), hr, V_VT(&v));
++    ok_(__FILE__,line)(V_I4(&v) == expect, "%s: got %ld, expected %ld\n", wine_dbgstr_w(name), V_I4(&v), expect);
++}
++
++#define check_str(a,b,c) check_str_(__LINE__,a,b,c)
++static void check_str_(unsigned int line, IDispatch *disp, const WCHAR *name, const WCHAR *expect)
++{
++    VARIANT v;
++    HRESULT hr;
++
++    VariantInit(&v);
++    hr = invoke(disp, name, DISPATCH_PROPERTYGET, 0, NULL, &v);
++    ok_(__FILE__,line)(hr == S_OK, "%s: got %#lx\n", wine_dbgstr_w(name), hr);
++    ok_(__FILE__,line)(V_VT(&v) == VT_BSTR, "%s: got type %d\n", wine_dbgstr_w(name), V_VT(&v));
++    if (V_VT(&v) == VT_BSTR)
++        ok_(__FILE__,line)(!wcscmp(V_BSTR(&v), expect), "%s: got %s, expected %s\n", wine_dbgstr_w(name),
++                wine_dbgstr_w(V_BSTR(&v)), wine_dbgstr_w(expect));
++    VariantClear(&v);
++}
++
++static HRESULT put(IDispatch *disp, const WCHAR *name, VARIANT v)
++{
++    return invoke(disp, name, DISPATCH_PROPERTYPUT, 1, &v, NULL);
++}
++
++static double get_duration(IDispatch *media)
++{
++    VARIANT v;
++    HRESULT hr;
++
++    VariantInit(&v);
++    hr = invoke(media, L"duration", DISPATCH_PROPERTYGET, 0, NULL, &v);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(V_VT(&v) == VT_R8, "got type %d\n", V_VT(&v));
++    return V_R8(&v);
++}
++
++/* waits like a script does, without a look at the messages */
++static LONG wait_state(IDispatch *player, LONG state)
++{
++    DWORD start = GetTickCount();
++    VARIANT v;
++    HRESULT hr;
++
++    do
++    {
++        VariantInit(&v);
++        hr = invoke(player, L"playState", DISPATCH_PROPERTYGET, 0, NULL, &v);
++        ok(hr == S_OK, "got %#lx\n", hr);
++        if (V_I4(&v) == state) break;
++        Sleep(20);
++    } while (GetTickCount() - start < 10000);
++    return V_I4(&v);
++}
++
++static void write_wav(const WCHAR *path, DWORD samples)
++{
++#pragma pack(push,1)
++    struct
++    {
++        DWORD riff, size, wave, fmt, fmt_size;
++        WORD format, channels;
++        DWORD rate, bytes_per_sec;
++        WORD align, bits;
++        DWORD data, data_size;
++    } header = {0x46464952, 36 + samples * 2, 0x45564157, 0x20746d66, 16, 1, 1, 8000, 16000, 2, 16, 0x61746164, samples * 2};
++#pragma pack(pop)
++    DWORD written;
++    HANDLE file;
++    void *data;
++
++    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0);
++    ok(file != INVALID_HANDLE_VALUE, "failed to create %s\n", wine_dbgstr_w(path));
++    data = calloc(samples, 2);
++    WriteFile(file, &header, sizeof(header), &written, NULL);
++    WriteFile(file, data, samples * 2, &written, NULL);
++    free(data);
++    CloseHandle(file);
++}
++
++static void test_dispatch(void)
++{
++    static const WCHAR *ids[] = { L"URL", L"playState", L"controls", L"settings", L"currentMedia", L"close" };
++    IDispatch *player, *settings, *controls, *media, *playlist, *error, *item, *disp;
++    WCHAR dir[MAX_PATH], wav[MAX_PATH], missing[MAX_PATH], list[MAX_PATH], url[MAX_PATH + 10];
++    IProvideClassInfo2 *info;
++    ITypeInfo *typeinfo;
++    VARIANT args[2], v;
++    TYPEATTR *attr;
++    double duration;
++    HRESULT hr;
++    HANDLE file;
++    unsigned int i;
++    DWORD size;
++    UINT count;
++    CLSID clsid;
++    DISPID id;
++    const char *p;
++
++    hr = CLSIDFromProgID(L"WMPlayer.OCX", &clsid);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(IsEqualGUID(&clsid, &CLSID_WindowsMediaPlayer), "got %s\n", wine_dbgstr_guid(&clsid));
++    hr = CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&player);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    if (hr != S_OK) return;
++
++    count = 0;
++    hr = IDispatch_GetTypeInfoCount(player, &count);
++    ok(hr == S_OK && count == 1, "got %#lx, %u\n", hr, count);
++    hr = IDispatch_GetTypeInfo(player, 0, 0, &typeinfo);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = ITypeInfo_GetTypeAttr(typeinfo, &attr);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(IsEqualGUID(&attr->guid, &IID_IWMPPlayer4), "got %s\n", wine_dbgstr_guid(&attr->guid));
++    ITypeInfo_ReleaseTypeAttr(typeinfo, attr);
++    ITypeInfo_Release(typeinfo);
++    for (i = 0; i < ARRAY_SIZE(ids); i++)
++    {
++        hr = IDispatch_GetIDsOfNames(player, &no_iid, (WCHAR **)&ids[i], 1, 0, &id);
++        ok(hr == S_OK, "%s: got %#lx\n", wine_dbgstr_w(ids[i]), hr);
++    }
++
++    /* the events have names */
++    hr = IDispatch_QueryInterface(player, &IID_IProvideClassInfo2, (void **)&info);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IProvideClassInfo2_GetClassInfo(info, &typeinfo);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    if (hr == S_OK)
++    {
++        ITypeInfo *events;
++        ITypeLib *typelib;
++        BSTR name;
++
++        hr = ITypeInfo_GetContainingTypeLib(typeinfo, &typelib, &count);
++        ok(hr == S_OK, "got %#lx\n", hr);
++        hr = ITypeLib_GetTypeInfoOfGuid(typelib, &DIID__WMPOCXEvents, &events);
++        ok(hr == S_OK, "got %#lx\n", hr);
++        hr = ITypeInfo_GetNames(events, DISPID_WMPCOREEVENT_PLAYSTATECHANGE, &name, 1, &count);
++        ok(hr == S_OK && count == 1, "got %#lx, %u\n", hr, count);
++        if (hr == S_OK)
++        {
++            ok(!wcscmp(name, L"PlayStateChange"), "got %s\n", wine_dbgstr_w(name));
++            SysFreeString(name);
++        }
++        ITypeInfo_Release(events);
++        ITypeLib_Release(typelib);
++        ITypeInfo_Release(typeinfo);
++    }
++    IProvideClassInfo2_Release(info);
++
++    check_int(player, L"playState", wmppsUndefined);
++    check_int(player, L"openState", wmposUndefined);
++    check_str(player, L"URL", L"");
++    check_str(player, L"uiMode", L"full");
++    check_int(player, L"enabled", VARIANT_TRUE);
++    check_int(player, L"fullScreen", VARIANT_FALSE);
++    check_int(player, L"stretchToFit", VARIANT_FALSE);
++    check_int(player, L"isRemote", VARIANT_FALSE);
++    hr = put(player, L"uiMode", str_arg(L"none"));
++    ok(hr == S_OK, "got %#lx\n", hr);
++    check_str(player, L"uiMode", L"none");
++
++    settings = get_disp(player, L"settings", 0, NULL);
++    check_int(settings, L"autoStart", VARIANT_TRUE);
++    check_int(settings, L"mute", VARIANT_FALSE);
++    check_int(settings, L"playCount", 1);
++    check_int(settings, L"rate", 1);
++    check_int(settings, L"balance", 0);
++    hr = put(settings, L"mute", bool_arg(TRUE));
++    ok(hr == S_OK, "got %#lx\n", hr);
++    check_int(settings, L"mute", VARIANT_TRUE);
++    hr = put(settings, L"volume", int_arg(30));
++    ok(hr == S_OK, "got %#lx\n", hr);
++    check_int(settings, L"volume", 30);
++    hr = put(settings, L"balance", int_arg(-50));
++    ok(hr == S_OK, "got %#lx\n", hr);
++    check_int(settings, L"balance", -50);
++    args[0] = str_arg(L"loop");
++    VariantInit(&v);
++    hr = invoke(settings, L"getMode", DISPATCH_METHOD, 1, args, &v);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(V_VT(&v) == VT_BOOL && !V_BOOL(&v), "got type %d, %x\n", V_VT(&v), V_BOOL(&v));
++
++    /* a sound is played, first with looking after messages, then without */
++    GetTempPathW(ARRAY_SIZE(dir), dir);
++    wcscpy(wav, dir);
++    wcscat(wav, L"wmptest.wav");
++    write_wav(wav, 4000);
++    wcscpy(missing, dir);
++    wcscat(missing, L"wmpmissing.wav");
++    DeleteFileW(missing);
++
++    args[0] = str_arg(wav);
++    media = get_disp(player, L"newMedia", 1, args);
++    duration = get_duration(media);
++    ok(duration > 0.45 && duration < 0.55, "got %f\n", duration);
++    check_str(media, L"durationString", L"00:00");
++    check_str(media, L"name", L"wmptest");
++    check_str(media, L"sourceURL", wav);
++
++    hr = put(player, L"URL", str_arg(wav));
++    ok(hr == S_OK, "got %#lx\n", hr);
++    check_str(player, L"URL", wav);
++    ok(wait_state(player, wmppsPlaying) == wmppsPlaying, "not playing\n");
++    check_int(player, L"openState", wmposMediaOpen);
++    disp = get_disp(player, L"currentMedia", 0, NULL);
++    duration = get_duration(disp);
++    ok(duration > 0.45 && duration < 0.55, "got %f\n", duration);
++    IDispatch_Release(disp);
++    ok(wait_state(player, wmppsStopped) == wmppsStopped, "not stopped\n");
++
++    controls = get_disp(player, L"controls", 0, NULL);
++    hr = invoke(controls, L"play", DISPATCH_METHOD, 0, NULL, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(wait_state(player, wmppsPlaying) == wmppsPlaying, "not playing\n");
++    hr = invoke(controls, L"pause", DISPATCH_METHOD, 0, NULL, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(wait_state(player, wmppsPaused) == wmppsPaused, "not paused\n");
++    hr = invoke(controls, L"stop", DISPATCH_METHOD, 0, NULL, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(wait_state(player, wmppsStopped) == wmppsStopped, "not stopped\n");
++    check_int(controls, L"currentPosition", 0);
++
++    /* files that can't be played only lead to an error in the error object */
++    error = get_disp(player, L"Error", 0, NULL);
++    check_int(error, L"errorCount", 0);
++    hr = put(player, L"URL", str_arg(missing));
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(wait_state(player, wmppsReady) == wmppsReady, "not ready\n");
++    check_int(error, L"errorCount", 1);
++    args[0] = int_arg(0);
++    item = get_disp(error, L"Item", 1, args);
++    check_int(item, L"errorCode", NS_E_WMP_CANNOT_FIND_FILE);
++    IDispatch_Release(item);
++    hr = invoke(error, L"clearErrorQueue", DISPATCH_METHOD, 0, NULL, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    check_int(error, L"errorCount", 0);
++    IDispatch_Release(error);
++
++    /* playlists */
++    args[0] = str_arg(L"");
++    args[1] = str_arg(L"test list");
++    playlist = get_disp(player, L"newPlaylist", 2, args);
++    check_int(playlist, L"count", 0);
++    check_str(playlist, L"name", L"test list");
++    for (i = 0; i < 2; i++)
++    {
++        args[0] = disp_arg(media);
++        hr = invoke(playlist, L"appendItem", DISPATCH_METHOD, 1, args, NULL);
++        ok(hr == S_OK, "got %#lx\n", hr);
++    }
++    check_int(playlist, L"count", 2);
++    args[0] = int_arg(1);
++    disp = get_disp(playlist, L"Item", 1, args);
++    check_str(disp, L"name", L"wmptest");
++    IDispatch_Release(disp);
++    args[0] = int_arg(2);
++    VariantInit(&v);
++    hr = invoke(playlist, L"Item", DISPATCH_PROPERTYGET, 1, args, &v);
++    ok(FAILED(hr), "got %#lx\n", hr);
++
++    size = GetTickCount();
++    hr = put(player, L"currentPlaylist", disp_arg(playlist));
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(wait_state(player, wmppsPlaying) == wmppsPlaying, "not playing\n");
++    ok(wait_state(player, wmppsStopped) == wmppsStopped, "not stopped\n");
++    ok(GetTickCount() - size > 900, "stopped after %lu ms\n", GetTickCount() - size);
++    IDispatch_Release(playlist);
++
++    /* items of files are found next to them */
++    wcscpy(list, dir);
++    wcscat(list, L"wmptest.m3u");
++    file = CreateFileW(list, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0);
++    ok(file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError());
++    p = "#EXTM3U\r\n#EXTINF:1,Test\r\nwmptest.wav\r\n\r\n  C:\\dir\\other.wav \r\nhttp://localhost/third.mp3";
++    WriteFile(file, p, strlen(p), &size, NULL);
++    CloseHandle(file);
++    args[0] = str_arg(list);
++    args[1] = str_arg(L"m3u");
++    playlist = get_disp(player, L"newPlaylist", 2, args);
++    check_int(playlist, L"count", 3);
++    args[0] = int_arg(0);
++    disp = get_disp(playlist, L"Item", 1, args);
++    check_str(disp, L"sourceURL", wav);
++    IDispatch_Release(disp);
++    args[0] = int_arg(1);
++    disp = get_disp(playlist, L"Item", 1, args);
++    check_str(disp, L"sourceURL", L"C:\\dir\\other.wav");
++    IDispatch_Release(disp);
++    IDispatch_Release(playlist);
++    DeleteFileW(list);
++
++    wcscpy(list, dir);
++    wcscat(list, L"wmptest.wpl");
++    file = CreateFileW(list, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0);
++    ok(file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError());
++    p = "<?wpl version=\"1.0\"?>\r\n<smil><head><title>x</title></head><body><seq>\r\n"
++        "<media src=\"wmptest.wav\"/><media cid=\"{1}\" src=\"a &amp; b.wav\" tid=\"{2}\"/></seq></body></smil>";
++    WriteFile(file, p, strlen(p), &size, NULL);
++    CloseHandle(file);
++    args[0] = str_arg(list);
++    args[1] = str_arg(L"wpl");
++    playlist = get_disp(player, L"newPlaylist", 2, args);
++    check_int(playlist, L"count", 2);
++    args[0] = int_arg(1);
++    disp = get_disp(playlist, L"Item", 1, args);
++    check_str(disp, L"name", L"a & b");
++    IDispatch_Release(disp);
++    IDispatch_Release(playlist);
++    DeleteFileW(list);
++
++    /* addresses of files */
++    hr = put(settings, L"autoStart", bool_arg(FALSE));
++    ok(hr == S_OK, "got %#lx\n", hr);
++    wcscpy(url, L"file:///");
++    wcscat(url, wav);
++    for (i = 0; url[i]; i++) if (url[i] == '\\') url[i] = '/';
++    hr = put(player, L"URL", str_arg(url));
++    ok(hr == S_OK, "got %#lx\n", hr);
++    check_int(player, L"playState", wmppsReady);
++    args[0] = str_arg(L"play");
++    VariantInit(&v);
++    hr = invoke(controls, L"isAvailable", DISPATCH_PROPERTYGET, 1, args, &v);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(V_VT(&v) == VT_BOOL && V_BOOL(&v), "got type %d, %x\n", V_VT(&v), V_BOOL(&v));
++    hr = invoke(controls, L"play", DISPATCH_METHOD, 0, NULL, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(wait_state(player, wmppsPlaying) == wmppsPlaying, "not playing\n");
++    ok(wait_state(player, wmppsStopped) == wmppsStopped, "not stopped\n");
++
++    /* nothing keeps the file open afterwards */
++    ok(DeleteFileW(wav), "got error %lu\n", GetLastError());
++
++    hr = invoke(player, L"close", DISPATCH_METHOD, 0, NULL, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    check_str(player, L"URL", L"");
++    check_int(player, L"playState", wmppsUndefined);
++
++    disp = get_disp(player, L"cdromCollection", 0, NULL);
++    VariantInit(&v);
++    hr = invoke(disp, L"count", DISPATCH_PROPERTYGET, 0, NULL, &v);
++    ok(hr == S_OK && V_VT(&v) == VT_I4, "got %#lx, type %d\n", hr, V_VT(&v));
++    IDispatch_Release(disp);
++
++    IDispatch_Release(media);
++    IDispatch_Release(controls);
++    IDispatch_Release(settings);
++    IDispatch_Release(player);
++}
++
+ START_TEST(media)
+ {
+     CoInitialize(NULL);
+@@ -736,6 +1164,7 @@ START_TEST(media)
+     test_playlist();
+     test_media_item();
+     test_player_url();
++    test_dispatch();
+     if (test_wmp()) {
+         test_completion_event();
+     } else {
+diff --git a/dlls/wmp/tests/oleobj.c b/dlls/wmp/tests/oleobj.c
+index 614434e7..1a4b0caa 100644
+--- a/dlls/wmp/tests/oleobj.c
++++ b/dlls/wmp/tests/oleobj.c
+@@ -534,7 +534,7 @@ static HRESULT WINAPI WMPOCXEvents_QueryInterface(IDispatch *iface, REFIID riid,
+ {
+     *ppv = NULL;
+ 
+-    if(IsEqualGUID(&IID__WMPOCXEvents, riid) || IsEqualGUID(&IID_IDispatch, riid)) {
++    if(IsEqualGUID(&DIID__WMPOCXEvents, riid) || IsEqualGUID(&IID_IDispatch, riid)) {
+         *ppv = iface;
+         return S_OK;
+     }
+@@ -873,7 +873,7 @@ static void test_ConnectionPoint(IOleObject *unk)
+     if(FAILED(hres))
+         return;
+ 
+-    hres = IConnectionPointContainer_FindConnectionPoint(container, &IID__WMPOCXEvents, &point);
++    hres = IConnectionPointContainer_FindConnectionPoint(container, &DIID__WMPOCXEvents, &point);
+     IConnectionPointContainer_Release(container);
+     ok(hres == S_OK, "FindConnectionPoint failed: %08lx\n", hres);
+     if(FAILED(hres))
+@@ -1144,7 +1144,7 @@ static void test_IConnectionPointContainer(IOleObject *oleobj)
+         IConnectionPoint_Release(point);
+ 
+     point = NULL;
+-    hres = IConnectionPointContainer_FindConnectionPoint(container, &IID__WMPOCXEvents, &point);
++    hres = IConnectionPointContainer_FindConnectionPoint(container, &DIID__WMPOCXEvents, &point);
+     ok(hres == S_OK, "got: %08lx\n", hres);
+     if(point)
+         IConnectionPoint_Release(point);
+@@ -1244,7 +1244,7 @@ static void test_wmp(void)
+ 
+     hres = IProvideClassInfo2_GetGUID(class_info, GUIDKIND_DEFAULT_SOURCE_DISP_IID, &guid);
+     ok(hres == S_OK, "GetGUID failed: %08lx\n", hres);
+-    ok(IsEqualGUID(&guid, &IID__WMPOCXEvents), "guid = %s\n", wine_dbgstr_guid(&guid));
++    ok(IsEqualGUID(&guid, &DIID__WMPOCXEvents), "guid = %s\n", wine_dbgstr_guid(&guid));
+ 
+     hres = IProvideClassInfo2_GetClassInfo(class_info, &ti);
+     ok(hres == S_OK, "Failed to get class info, hr %#lx.\n", hres);
+diff --git a/dlls/wmp/wmp_main.c b/dlls/wmp/wmp_main.c
+index 2edaaf46..ada5fe39 100644
+--- a/dlls/wmp/wmp_main.c
++++ b/dlls/wmp/wmp_main.c
+@@ -81,6 +81,43 @@ HRESULT get_typeinfo(typeinfo_id tid, ITypeInfo **typeinfo)
+     return S_OK;
+ }
+ 
++HRESULT disp_get_typeinfo(typeinfo_id tid, UINT index, ITypeInfo **typeinfo)
++{
++    *typeinfo = NULL;
++    if (index)
++        return DISP_E_BADINDEX;
++    return get_typeinfo(tid, typeinfo);
++}
++
++HRESULT disp_get_ids(typeinfo_id tid, OLECHAR **names, UINT count, DISPID *ids)
++{
++    ITypeInfo *typeinfo;
++    HRESULT hr;
++
++    if (FAILED(hr = get_typeinfo(tid, &typeinfo)))
++        return hr;
++    hr = ITypeInfo_GetIDsOfNames(typeinfo, names, count, ids);
++    ITypeInfo_Release(typeinfo);
++    return hr;
++}
++
++HRESULT disp_invoke(typeinfo_id tid, void *obj, DISPID id, WORD flags, DISPPARAMS *params, VARIANT *result,
++        EXCEPINFO *excepinfo, UINT *arg_err)
++{
++    ITypeInfo *typeinfo;
++    HRESULT hr;
++
++    /* "Set player.currentMedia = item" is the same as without Set */
++    if (flags == DISPATCH_PROPERTYPUTREF)
++        flags = DISPATCH_PROPERTYPUT;
++
++    if (FAILED(hr = get_typeinfo(tid, &typeinfo)))
++        return hr;
++    hr = ITypeInfo_Invoke(typeinfo, obj, id, flags, params, result, excepinfo, arg_err);
++    ITypeInfo_Release(typeinfo);
++    return hr;
++}
++
+ static void release_typelib(void)
+ {
+     unsigned int i;
+@@ -158,6 +195,7 @@ BOOL WINAPI DllMain(HINSTANCE hInstDLL, DWORD fdwReason, LPVOID lpv)
+         if (lpv) break;
+         unregister_wmp_class();
+         unregister_player_msg_class();
++        release_library();
+         release_typelib();
+         break;
+     }
+diff --git a/dlls/wmp/wmp_private.h b/dlls/wmp/wmp_private.h
+index b5e580d9..aed1328b 100644
+--- a/dlls/wmp/wmp_private.h
++++ b/dlls/wmp/wmp_private.h
+@@ -25,6 +25,20 @@
+ 
+ #define TID_LIST \
+     XIID(NULL) \
++    XIID(IWMPCdrom) \
++    XIID(IWMPCdromCollection) \
++    XIID(IWMPControls) \
++    XIID(IWMPError) \
++    XIID(IWMPErrorItem) \
++    XIID(IWMPMedia) \
++    XIID(IWMPMediaCollection) \
++    XIID(IWMPNetwork) \
++    XIID(IWMPPlayer) \
++    XIID(IWMPPlayer4) \
++    XIID(IWMPPlaylist) \
++    XIID(IWMPPlaylistArray) \
++    XIID(IWMPPlaylistCollection) \
++    XIID(IWMPSettings2) \
+     CTID(WindowsMediaPlayer)
+ 
+ typedef enum {
+@@ -37,6 +51,10 @@ TID_LIST
+ } typeinfo_id;
+ 
+ HRESULT get_typeinfo(typeinfo_id tid, ITypeInfo **typeinfo);
++HRESULT disp_get_typeinfo(typeinfo_id tid, UINT index, ITypeInfo **typeinfo);
++HRESULT disp_get_ids(typeinfo_id tid, OLECHAR **names, UINT count, DISPID *ids);
++HRESULT disp_invoke(typeinfo_id tid, void *obj, DISPID id, WORD flags, DISPPARAMS *params, VARIANT *result,
++        EXCEPINFO *excepinfo, UINT *arg_err);
+ 
+ typedef struct {
+     IConnectionPoint IConnectionPoint_iface;
+@@ -58,6 +76,7 @@ typedef struct {
+     WCHAR *name;
+ 
+     DOUBLE duration;
++    BOOL probed;
+ } WMPMedia;
+ 
+ typedef struct {
+@@ -68,6 +87,8 @@ typedef struct {
+ 
+     WCHAR *url;
+     WCHAR *name;
++
++    WMPMedia **items;
+ } WMPPlaylist;
+ 
+ struct WindowsMediaPlayer {
+@@ -79,7 +100,7 @@ struct WindowsMediaPlayer {
+     IOleControl IOleControl_iface;
+     IWMPPlayer4 IWMPPlayer4_iface;
+     IWMPPlayer IWMPPlayer_iface;
+-    IWMPSettings IWMPSettings_iface;
++    IWMPSettings2 IWMPSettings2_iface;
+     IWMPControls IWMPControls_iface;
+     IWMPNetwork IWMPNetwork_iface;
+ 
+@@ -94,11 +115,45 @@ struct WindowsMediaPlayer {
+     VARIANT_BOOL invoke_urls;
+     VARIANT_BOOL enable_error_dialogs;
+     LONG volume;
++    LONG balance;
++    VARIANT_BOOL mute;
++    LONG play_count;
++    double rate;
++    VARIANT_BOOL auto_rewind;
++    VARIANT_BOOL loop;
++    VARIANT_BOOL show_frame;
++    VARIANT_BOOL shuffle;
++    WCHAR *base_url;
++    WCHAR *default_frame;
++    LONG buffering_time;
++
++    /* Properties of the window */
++    VARIANT_BOOL enabled;
++    VARIANT_BOOL context_menu;
++    VARIANT_BOOL stretch;
++    VARIANT_BOOL windowless;
++    unsigned int ui_mode;
+ 
+     ConnectionPoint *wmpocx;
+ 
+     WMPMedia *media;
+     WMPPlaylist *playlist;
++    LONG current;               /* index of the media in the playlist */
++    LONG plays;                 /* how often the playlist was played */
++    LONG items_played;
++    BOOL media_open;            /* the file was opened before */
++    double start_position;
++
++    LONG open_state;
++    LONG play_state;
++    DWORD generation;           /* changes when something else is played or it is stopped */
++
++    struct
++    {
++        HRESULT code;
++        WCHAR *url;
++    } errors[16];
++    LONG error_count;
+ 
+     /* DirectShow stuff */
+     IGraphBuilder* filter_graph;
+@@ -115,8 +170,42 @@ BOOL init_player(WindowsMediaPlayer*);
+ void destroy_player(WindowsMediaPlayer*);
+ WMPMedia *unsafe_impl_from_IWMPMedia(IWMPMedia *iface);
+ WMPPlaylist *unsafe_impl_from_IWMPPlaylist(IWMPPlaylist *iface);
+-HRESULT create_media_from_url(BSTR url, double duration, IWMPMedia **ppMedia);
+-HRESULT create_playlist(BSTR name, BSTR url, LONG count, IWMPPlaylist **ppPlaylist);
++HRESULT create_media_from_url(const WCHAR *url, double duration, IWMPMedia **ppMedia);
++HRESULT clone_media(WMPMedia *media, IWMPMedia **ret);
++HRESULT create_playlist(const WCHAR *name, const WCHAR *url, IWMPPlaylist **ppPlaylist);
++LONG playlist_find(WMPPlaylist *playlist, IWMPMedia *media);
++HRESULT playlist_insert(WMPPlaylist *playlist, LONG index, IWMPMedia *media);
++
++/* playlist.c */
++HRESULT create_playlist_from_url(const WCHAR *url, IWMPPlaylist **ret);
++HRESULT load_playlist(WMPPlaylist *playlist, const WCHAR *url);
++
++/* playback.c */
++void clear_errors(WindowsMediaPlayer *wmp);
++void close_graph(WindowsMediaPlayer *wmp);
++void close_media(WindowsMediaPlayer *wmp);
++WCHAR *get_media_path(const WCHAR *url);
++double get_position(WindowsMediaPlayer *wmp);
++HRESULT go_to_item(WindowsMediaPlayer *wmp, LONG index);
++void play_media(WindowsMediaPlayer *wmp);
++double probe_duration(const WCHAR *url);
++void process_graph_events(WindowsMediaPlayer *wmp);
++void select_item(WindowsMediaPlayer *wmp, LONG index);
++HRESULT set_media(WindowsMediaPlayer *wmp, WMPMedia *media);
++void set_play_state(WindowsMediaPlayer *wmp, LONG state);
++void set_playlist(WindowsMediaPlayer *wmp, WMPPlaylist *playlist);
++void update_volume(WindowsMediaPlayer *wmp);
++
++/* silent.c */
++HRESULT create_silent_renderer(IBaseFilter **ret);
++
++/* collections.c */
++HRESULT create_cdrom_collection(IWMPCdromCollection **ret);
++HRESULT create_error(WindowsMediaPlayer *wmp, IWMPError **ret);
++HRESULT create_media_collection(IWMPMediaCollection **ret);
++HRESULT create_playlist_collection(IWMPPlaylistCollection **ret);
++void release_library(void);
++
+ void ConnectionPointContainer_Init(WindowsMediaPlayer *wmp);
+ void ConnectionPointContainer_Destroy(WindowsMediaPlayer *wmp);
+ void call_sink(ConnectionPoint *This, DISPID dispid, DISPPARAMS *dispparams);
+@@ -127,6 +216,7 @@ void unregister_wmp_class(void);
+ void unregister_player_msg_class(void);
+ 
+ extern HINSTANCE wmp_instance;
++extern UINT WM_WMPEVENT;
+ 
+ static inline HRESULT return_bstr(const WCHAR *value, BSTR *p)
+ {
+diff --git a/include/wmp.idl b/include/wmp.idl
+index ac2fa27e..285310af 100644
+--- a/include/wmp.idl
++++ b/include/wmp.idl
+@@ -463,6 +463,26 @@ library WMPLib {
+         HRESULT enableErrorDialogs([in] VARIANT_BOOL pfEnableErrorDialogs);
+     }
+ 
++    [
++        odl,
++        uuid(fda937a4-eece-4da5-a0b6-39bf89ade2c2),
++        dual,
++        oleautomation
++    ]
++    interface IWMPSettings2 : IWMPSettings
++    {
++        [id(0x0072), propget]
++        HRESULT defaultAudioLanguage([out, retval] long *plLangID);
++
++        [id(0x0073), propget]
++        HRESULT mediaAccessRights([out, retval] BSTR *pbstrRights);
++
++        [id(0x0074)]
++        HRESULT requestMediaAccessRights(
++            [in] BSTR bstrDesiredAccess,
++            [out, retval] VARIANT_BOOL *pvbAccepted);
++    }
++
+     [
+         odl,
+         uuid(4a976298-8c0d-11d3-b389-00c04f68574b),
+@@ -1471,8 +1491,101 @@ library WMPLib {
+         hidden,
+         uuid(6bf52a51-394a-11d3-b153-00c04f79faa6)
+     ]
+-    interface _WMPOCXEvents : IDispatch
+-    {}
++    dispinterface _WMPOCXEvents
++    {
++        properties:
++        methods:
++            [id(5001)]
++            void OpenStateChange([in] long NewState);
++            [id(5101)]
++            void PlayStateChange([in] long NewState);
++            [id(5102)]
++            void AudioLanguageChange([in] long LangID);
++            [id(5002)]
++            void StatusChange();
++            [id(5301)]
++            void ScriptCommand([in] BSTR scType, [in] BSTR Param);
++            [id(5403)]
++            void NewStream();
++            [id(5401)]
++            void Disconnect([in] long Result);
++            [id(5402)]
++            void Buffering([in] VARIANT_BOOL Start);
++            [id(5501)]
++            void Error();
++            [id(5601)]
++            void Warning([in] long WarningType, [in] long Param, [in] BSTR Description);
++            [id(5201)]
++            void EndOfStream([in] long Result);
++            [id(5202)]
++            void PositionChange([in] double oldPosition, [in] double newPosition);
++            [id(5203)]
++            void MarkerHit([in] long MarkerNum);
++            [id(5204)]
++            void DurationUnitChange([in] long NewDurationUnit);
++            [id(5701)]
++            void CdromMediaChange([in] long CdromNum);
++            [id(5801)]
++            void PlaylistChange([in] IDispatch *Playlist, [in] WMPPlaylistChangeEventType change);
++            [id(5804)]
++            void CurrentPlaylistChange([in] WMPPlaylistChangeEventType change);
++            [id(5805)]
++            void CurrentPlaylistItemAvailable([in] BSTR bstrItemName);
++            [id(5802)]
++            void MediaChange([in] IDispatch *Item);
++            [id(5803)]
++            void CurrentMediaItemAvailable([in] BSTR bstrItemName);
++            [id(5806)]
++            void CurrentItemChange([in] IDispatch *pdispMedia);
++            [id(5807)]
++            void MediaCollectionChange();
++            [id(5808)]
++            void MediaCollectionAttributeStringAdded([in] BSTR bstrAttribName, [in] BSTR bstrAttribVal);
++            [id(5809)]
++            void MediaCollectionAttributeStringRemoved([in] BSTR bstrAttribName, [in] BSTR bstrAttribVal);
++            [id(5820)]
++            void MediaCollectionAttributeStringChanged([in] BSTR bstrAttribName, [in] BSTR bstrOldAttribVal, [in] BSTR bstrNewAttribVal);
++            [id(5810)]
++            void PlaylistCollectionChange();
++            [id(5811)]
++            void PlaylistCollectionPlaylistAdded([in] BSTR bstrPlaylistName);
++            [id(5812)]
++            void PlaylistCollectionPlaylistRemoved([in] BSTR bstrPlaylistName);
++            [id(5818)]
++            void PlaylistCollectionPlaylistSetAsDeleted([in] BSTR bstrPlaylistName, [in] VARIANT_BOOL varfIsDeleted);
++            [id(5819)]
++            void ModeChange([in] BSTR ModeName, [in] VARIANT_BOOL NewValue);
++            [id(5821)]
++            void MediaError([in] IDispatch *pMediaObject);
++            [id(5823)]
++            void OpenPlaylistSwitch([in] IDispatch *pItem);
++            [id(5822)]
++            void DomainChange([in] BSTR strDomain);
++            [id(6501)]
++            void SwitchedToPlayerApplication();
++            [id(6502)]
++            void SwitchedToControl();
++            [id(6503)]
++            void PlayerDockedStateChange();
++            [id(6504)]
++            void PlayerReconnect();
++            [id(6505)]
++            void Click([in] short nButton, [in] short nShiftState, [in] long fX, [in] long fY);
++            [id(6506)]
++            void DoubleClick([in] short nButton, [in] short nShiftState, [in] long fX, [in] long fY);
++            [id(6507)]
++            void KeyDown([in] short nKeyCode, [in] short nShiftState);
++            [id(6508)]
++            void KeyPress([in] short nKeyAscii);
++            [id(6509)]
++            void KeyUp([in] short nKeyCode, [in] short nShiftState);
++            [id(6510)]
++            void MouseDown([in] short nButton, [in] short nShiftState, [in] long fX, [in] long fY);
++            [id(6511)]
++            void MouseMove([in] short nButton, [in] short nShiftState, [in] long fX, [in] long fY);
++            [id(6512)]
++            void MouseUp([in] short nButton, [in] short nShiftState, [in] long fX, [in] long fY);
++    }
+ 
+     [
+         helpstring("Windows Media Player"),
+-- 
+2.43.0
+

@@ -624,6 +624,24 @@ a client as authenticated.
 one table of kinds each instead of a class for every extension. `enrollment.c` keeps the request as a certificate in the store `REQUEST` until the answer comes, like Windows, so another process can install it (`certreq -accept`). `certcli` only has the
 classes and the errors of a computer that doesn't reach an authority.
 
+## Pictures and sounds from scripts (`wiaaut.dll`, `wmp.dll`)
+
+`picture.c` reads and writes files with WIC and puts the frames of animations together, `tags.c` has its own reader and writer for the tags, so that filters which only change them don't touch the pixels. `process.c` runs the filters over
+a list of frames: moving pixels (RotateFlip, Crop) keeps their format, palettes and 16-bit channels included, and what isn't converted keeps the format of the file. If nothing changes, the result has the same bytes.
+
+`player.c` has the interfaces, `playback.c` the graph of quartz and the states. The events of the graph are looked at in the window procedure and when a script asks for a state, so a loop that never looks after messages sees the end of a sound, too.
+A handler can change the media while its event is sent; `generation` in the player tells the code that sent it to stop there. `silent.c` is a renderer that throws the sound away in time; it is used when quartz can't make one for the sound device.
+
+## Directories that a program provides (`server/virtfs.c`, `dlls/ntdll/unix/virtfile.c`)
+
+A provider (`projectedfslib.dll`) says what is in a directory, and all programs see it. A program that misses a file, or
+data of a file, leaves a command in the server and waits; the provider gets it from there and creates or fills the file on
+the Linux file system. The server itself never waits, and as soon as a provider is gone everybody gets an error. Which
+files are complete is in extended attributes (`user.LSWVIRT`), together with the sticky bit, so that nobody has to look for the
+attribute of other files; where these don't exist, or have no more space, it is in files in the prefix directory. While there are no such directories this
+costs nothing: a number in the shared user data says so. While there are some, files aren't closed late (see "Handles are
+closed without waiting" above), because the provider wants to know when it happens. Linux programs see what is on the disk.
+
 ## Kernel drivers (`dlls/ntoskrnl.exe`)
 
 Wine runs drivers in `winedevice.exe`, where its `ntoskrnl.exe` stands in for the kernel

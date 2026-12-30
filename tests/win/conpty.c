@@ -552,6 +552,29 @@ static int run_child( int argc, char **argv )
     }
 }
 
+/* the program that conhost.exe starts: writes the size of the console until it is 50 columns wide */
+static int run_size_child( void )
+{
+    HANDLE out = GetStdHandle( STD_OUTPUT_HANDLE );
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    char text[64];
+    DWORD count;
+    int i;
+
+    for (i = 0; i < 500; i++)
+    {
+        if (!GetConsoleScreenBufferInfo( out, &info )) return 1;
+        if (!i || info.dwSize.X == 50)
+        {
+            sprintf( text, "size %dx%d\r\n", info.dwSize.X, info.dwSize.Y );
+            if (!WriteFile( out, text, strlen( text ), &count, NULL )) return 2;
+        }
+        if (info.dwSize.X == 50) return 5;
+        Sleep( 20 );
+    }
+    return 3;
+}
+
 /* ------------------------------------------------------------------------- */
 /* the parent process */
 
@@ -1340,11 +1363,78 @@ static void test_close( void )
     UnmapViewOfFile( shared );
 }
 
+/* programs like the SSH server start conhost.exe themselves, with pipes and with the program for the new console */
+static void test_conhost( const char *size_args, const char *first_size )
+{
+    HANDLE child_in, child_out, signal_read, signal;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    unsigned short packet[3] = { 8, 50, 20 };
+    char path[MAX_PATH], system[MAX_PATH], cmdline[MAX_PATH * 3];
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    DWORD count, code = 0;
+    BOOL ret;
+    int i;
+
+    CreatePipe( &child_in, &pty_in, &sa, 0 );
+    SetHandleInformation( pty_in, HANDLE_FLAG_INHERIT, 0 );
+    CreatePipe( &pty_out, &child_out, &sa, 1 << 20 );
+    SetHandleInformation( pty_out, HANDLE_FLAG_INHERIT, 0 );
+    CreatePipe( &signal_read, &signal, &sa, 0 );
+    SetHandleInformation( signal, HANDLE_FLAG_INHERIT, 0 );
+
+    si.dwFlags    = STARTF_USESTDHANDLES;
+    si.hStdInput  = child_in;
+    si.hStdOutput = child_out;
+    si.hStdError  = child_out;
+    GetModuleFileNameA( NULL, path, sizeof(path) );
+    /* there is no 32-bit conhost.exe */
+    GetWindowsDirectoryA( system, sizeof(system) );
+    strcat( system, sizeof(void *) == 4 ? "\\sysnative" : "\\system32" );
+    sprintf( cmdline, "%s\\conhost.exe --headless %s --signal 0x%lx -- \"%s\" size", system, size_args,
+             (long)(ULONG_PTR)signal_read, path );
+    ret = CreateProcessA( NULL, cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi );
+    CHECK( ret, "CreateProcess failed %lu", GetLastError() );
+    CloseHandle( child_in );
+    CloseHandle( child_out );
+    CloseHandle( signal_read );
+
+    output_len = 0;
+    t_init( &shown, 120, 40, 0 );
+    for (i = 0; i < 1000 && !strstr( output, first_size ); i++)
+    {
+        Sleep( 10 );
+        read_output();
+    }
+    CHECK( strstr( output, first_size ) != NULL, "got %s", escaped( output, output_len ) );
+    output_len = 0;
+    ret = WriteFile( signal, packet, sizeof(packet), &count, NULL );
+    CHECK( ret && count == sizeof(packet), "WriteFile failed %lu", GetLastError() );
+    for (i = 0; i < 1000 && WaitForSingleObject( pi.hProcess, 10 ); i++) read_output();
+    read_output();
+    CHECK( i < 1000, "conhost.exe is still running" );
+    CHECK( strstr( output, "size 50x20" ) != NULL, "got %s", escaped( output, output_len ) );
+    GetExitCodeProcess( pi.hProcess, &code );
+    CHECK( code == 5, "exit code %lu", code );
+    CloseHandle( pi.hProcess );
+    CloseHandle( pi.hThread );
+    CloseHandle( signal );
+    CloseHandle( pty_in );
+    CloseHandle( pty_out );
+}
+
+static void test_conhost_command( void )
+{
+    test_conhost( "--width 70 --height 12", "size 70x12" );
+    test_conhost( "--width 0 --height 0", "size 80x25" );
+}
+
 int main( int argc, char **argv )
 {
     HMODULE kernel32 = GetModuleHandleA( "kernel32.dll" );
 
     if (argc == 5 && !strcmp( argv[1], "child" )) return run_child( argc, argv );
+    if (argc == 2 && !strcmp( argv[1], "size" )) return run_size_child();
 
     pCreatePseudoConsole = (void *)GetProcAddress( kernel32, "CreatePseudoConsole" );
     pResizePseudoConsole = (void *)GetProcAddress( kernel32, "ResizePseudoConsole" );
@@ -1364,5 +1454,6 @@ int main( int argc, char **argv )
     RUN( test_resize );
     RUN( test_ctrl );
     RUN( test_close );
+    RUN( test_conhost_command );
     return finish( "conpty" );
 }

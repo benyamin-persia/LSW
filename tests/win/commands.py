@@ -33,6 +33,7 @@ import threading
 import time
 import uuid
 import zipfile
+import zlib
 
 # where it was when the time was up
 faulthandler.register(signal.SIGTERM, chain=True)
@@ -269,6 +270,13 @@ def test_sc(d):
     check(text.strip() == sddl, 'sc sdshow: %r' % text)
     expect(0, rx(r'^D:\(A;'), 'sc', 'sdshow', 'scmanager')
 
+    # privileges and the SID
+    expect(0, rx(r'^\[SC\] ChangeServiceConfig2 SUCCESS'), 'sc', 'privs', name, 'SeBackupPrivilege/SeRestorePrivilege')
+    expect(0, rx(r'^\[SC\] QueryServiceConfig2 SUCCESS\s+SERVICE_NAME: ' + name + r'\s+PRIVILEGES       : SeBackupPrivilege\r?\n'
+                 r'                         : SeRestorePrivilege\r?\n$'), 'sc', 'qprivs', name)
+    expect(0, rx(r'NAME: TrustedInstaller\r?\nSERVICE SID: S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464\r?\n'),
+           'sc', 'showsid', 'TrustedInstaller')
+
     # quotation marks around the path of the program, as installers do it
     write(d + '/create.bat', '@sc create %s2 binPath= "\\"C:\\Program Files\\x.exe\\" -s" start= auto\r\n'
                              '@sc qc %s2 | find "BINARY"\r\n@sc delete %s2\r\n' % (name, name, name))
@@ -496,6 +504,17 @@ def test_scripts(d):
     write(d + '/loop.vbs', b'WScript.Timeout = 2\r\nDo\r\nLoop\r\n')
     expect(1, rx('^Script execution time was exceeded'), 'cscript.exe', '//nologo', windows(d + '/loop.vbs'))
     expect(1, rx('^Input Error: '), 'cscript.exe', '//nologo', windows(d + '/none.vbs'))
+
+    # searches don't get into /dev and /proc, but files there have complete names
+    write(d + '/names.vbs', '''
+        With CreateObject("Scripting.FileSystemObject")
+            WScript.Echo .GetFolder("Z:\\DEV").Path, .FolderExists("Z:\\dev\\shm")
+            For Each f In .GetFolder("Z:\\").SubFolders
+                If LCase(f.Name) = "dev" Or LCase(f.Name) = "proc" Then WScript.Echo "found " & f.Name
+            Next
+        End With
+    ''')
+    expect(0, rx(r'\AZ:\\dev -1\n\Z', re.I), 'cscript.exe', '//nologo', windows(d + '/names.vbs'))
 
     # objects that ask where they are, although a script host is no web page
     write(d + '/objects.vbs', '''
@@ -5013,6 +5032,479 @@ CertificateTemplate = WebServer
     expect(0, '0 -1\n80070103\n0 0 0\n1CE\n800706BA 0x800706ba (WIN32: 1722)\n', 'cscript', '//nologo', 'ask.vbs', cwd=d)
 
 
+def write_png(path, width, height, pixel, depth=8, color=6, palette=None):
+    """pixel(x, y) returns the channels of a pixel, or its number in the palette, a list of tuples with four numbers"""
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    lines = b''
+    for y in range(height):
+        values = [value for x in range(width) for value in pixel(x, y)]
+        lines += b'\0' + (struct.pack('>%dH' % len(values), *values) if depth == 16 else bytes(values))
+    data = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, depth, color, 0, 0, 0))
+    if palette:
+        data += chunk(b'PLTE', bytes(value for entry in palette for value in entry[:3])) + chunk(b'tRNS', bytes(entry[3] for entry in palette))
+    write(path, data + chunk(b'IDAT', zlib.compress(lines)) + chunk(b'IEND', b''))
+
+
+def read_png(path):
+    """Returns the size, the bits per channel, the kind of colors, and the channels of the pixels as lines."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    pos, packed, palette, alpha = 8, b'', b'', b''
+    while pos < len(data):
+        size, kind = struct.unpack('>I4s', data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + size]
+        if kind == b'IHDR':
+            width, height, depth, color = struct.unpack('>IIBB', body[:10])
+        elif kind == b'PLTE':
+            palette = body
+        elif kind == b'tRNS':
+            alpha = body
+        elif kind == b'IDAT':
+            packed += body
+        pos += size + 12
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+    step = max(channels * depth // 8, 1)
+    stride = (width * channels * depth + 7) // 8
+    raw = zlib.decompress(packed)
+    lines, above = [], bytearray(stride)
+    for y in range(height):
+        kind = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            left, up, corner = line[i - step] if i >= step else 0, above[i], above[i - step] if i >= step else 0
+            if kind == 4:
+                guess = left + up - corner
+                left = min((left, up, corner), key=lambda value: abs(guess - value))
+            line[i] = line[i] + (0, left, up, (left + up) // 2, left)[kind] & 255
+        above = line
+        if depth < 8:
+            values = [line[x * depth // 8] >> 8 - depth - x * depth % 8 & (1 << depth) - 1 for x in range(width)]
+        else:
+            values = list(line) if depth == 8 else list(struct.unpack('>%dH' % (stride // 2), line))
+        if palette:
+            entries = [tuple(palette[i:i + 3]) + ((alpha + b'\xff' * 256)[i // 3],) * bool(alpha) for i in range(0, len(palette), 3)]
+            lines.append([entries[value] for value in values])
+        else:
+            lines.append([tuple(values[x * channels:(x + 1) * channels]) for x in range(width)])
+    return width, height, depth, color, lines
+
+
+def jpeg_segments(path):
+    with open(path, 'rb') as f:
+        data = f.read()
+    ret, pos = [], 2
+    while data[pos + 1] != 0xda:
+        size = struct.unpack('>H', data[pos + 2:pos + 4])[0]
+        ret.append((data[pos + 1], data[pos + 4:pos + 2 + size]))
+        pos += size + 2
+    return ret
+
+
+def test_pictures(d):
+    """Pictures that scripts change with WIA.ImageFile and WIA.ImageProcess"""
+    def near(name, expected, tolerance=0):
+        width, height, depth, color, lines = read_png(d + '/' + name)
+        fine = (width, height) == (len(expected[0]), len(expected)) and depth == 8
+        worst = max(abs(a - b) for line, other in zip(lines, expected) for p, q in zip(line, other) for a, b in zip(p, q)) if fine else 0
+        check(fine and worst <= tolerance, '%s is %dx%d with %d bits, and up to %d away from what it should be' % (name, width, height, depth, worst))
+
+    colors = [[(x * 4, y * 5, 128) for x in range(60)] for y in range(40)]
+    write_png(d + '/colors.png', 60, 40, lambda x, y: colors[y][x], color=2)
+    write_png(d + '/deep.png', 5, 4, lambda x, y: (x * 1000, y * 1000, 30000, 65535 if x else 0), depth=16)
+    write_png(d + '/icons.png', 8, 8, lambda x, y: (int(x == y),), color=3, palette=[(1, 2, 3, 0), (200, 100, 50, 255)])
+    write_png(d + '/mark.png', 10, 4, lambda x, y: (255, 255, 255, 0 if y in (0, 3) else 51 * 2 if x < 5 else 255))
+    write(d + '/no.jpg', b'this is only text\n')
+
+    common = """
+        Option Explicit
+        Dim fso: Set fso = CreateObject("Scripting.FileSystemObject")
+        Const wiaFormatBMP = "{B96B3CAB-0728-11D3-9D7B-0000F81EF32E}"
+        Const wiaFormatPNG = "{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}"
+        Const wiaFormatGIF = "{B96B3CB0-0728-11D3-9D7B-0000F81EF32E}"
+        Const wiaFormatJPEG = "{B96B3CAE-0728-11D3-9D7B-0000F81EF32E}"
+        Const wiaFormatTIFF = "{B96B3CB1-0728-11D3-9D7B-0000F81EF32E}"
+        Function Load(name)
+            Set Load = CreateObject("WIA.ImageFile")
+            Load.LoadFile name
+        End Function
+        Sub Save(image, name)
+            If fso.FileExists(name) Then fso.DeleteFile name
+            image.SaveFile name
+        End Sub
+        Sub SaveAsPng(image, name)
+            Dim ip: Set ip = CreateObject("WIA.ImageProcess")
+            ip.Filters.Add ip.FilterInfos("Convert").FilterID
+            ip.Filters(1).Properties("FormatID").Value = wiaFormatPNG
+            Save ip.Apply(image), name
+        End Sub
+        Function Tell(image)
+            Tell = image.Width & "x" & image.Height & " " & image.FileExtension & " " & image.PixelDepth & " bits"
+            If image.IsIndexedPixelFormat Then Tell = Tell & ", indexed"
+            If image.IsAlphaPixelFormat Then Tell = Tell & ", alpha"
+            If image.IsExtendedPixelFormat Then Tell = Tell & ", extended"
+            If image.IsAnimated Then Tell = Tell & ", animated"
+            If image.FrameCount <> 1 Then Tell = Tell & ", " & image.FrameCount & " frames"
+        End Function
+        Dim image, ip, other, i, v, p
+    """
+
+    # how programs make thumbnails
+    write(d + '/thumb.vbs', common + """
+        Set image = Load("colors.png")
+        WScript.Echo Tell(image)
+        Set ip = CreateObject("WIA.ImageProcess")
+        ip.Filters.Add ip.FilterInfos("Scale").FilterID
+        ip.Filters(1).Properties("MaximumWidth") = 30
+        ip.Filters(1).Properties("MaximumHeight") = 30
+        ip.Filters.Add ip.FilterInfos("Convert").FilterID
+        ip.Filters(2).Properties("FormatID").Value = wiaFormatJPEG
+        ip.Filters(2).Properties("Quality").Value = 95
+        Set image = ip.Apply(image)
+        WScript.Echo Tell(image)
+        Save image, "thumb.jpg"
+        SaveAsPng Load("thumb.jpg"), "thumb.png"
+        ip.Filters(2).Properties("Quality").Value = 10
+        Save ip.Apply(Load("colors.png")), "small.jpg"
+        ip.Filters.Remove 2
+        ip.Filters(1).Properties("PreserveAspectRatio") = False
+        ip.Filters(1).Properties("MaximumWidth") = 120
+        WScript.Echo Tell(ip.Apply(image)), ip.Filters.Count
+    """)
+    expect(0, '60x40 png 24 bits\n30x20 jpg 24 bits\n120x30 jpg 24 bits 1\n', 'cscript', '//nologo', 'thumb.vbs', cwd=d)
+    near('thumb.png', [[(x * 8 + 2, y * 10 + 2.5, 128) for x in range(30)] for y in range(20)], 8)
+    check(os.path.getsize(d + '/small.jpg') < os.path.getsize(d + '/thumb.jpg'), 'The quality makes no difference')
+
+    # the pixels stay what they are when they only move
+    write(d + '/move.vbs', common + """
+        Set ip = CreateObject("WIA.ImageProcess")
+        ip.Filters.Add ip.FilterInfos("Crop").FilterID
+        ip.Filters(1).Properties("Left") = 10
+        ip.Filters(1).Properties("Top") = 5
+        ip.Filters(1).Properties("Right") = 20
+        ip.Filters(1).Properties("Bottom") = 15
+        ip.Filters.Add ip.FilterInfos("RotateFlip").FilterID
+        ip.Filters(2).Properties("RotationAngle") = 90
+        ip.Filters(2).Properties("FlipVertical") = True
+        Set image = ip.Apply(Load("colors.png"))
+        WScript.Echo Tell(image)
+        Save image, "moved.png"
+        For Each i In Array("deep.png", "icons.png")
+            Set ip = CreateObject("WIA.ImageProcess")
+            ip.Filters.Add ip.FilterInfos("RotateFlip").FilterID
+            ip.Filters(1).Properties("FlipHorizontal") = True
+            WScript.Echo Tell(Load(i))
+            Set image = ip.Apply(Load(i))
+            WScript.Echo Tell(image)
+            Save image, "moved-" & i
+        Next
+    """)
+    expect(0, '20x30 png 24 bits\n5x4 png 64 bits, alpha, extended\n5x4 png 64 bits, alpha, extended\n8x8 png 8 bits, indexed\n'
+           '8x8 png 8 bits, indexed\n', 'cscript', '//nologo', 'move.vbs', cwd=d)
+    near('moved.png', [[colors[5 + 19 - x][10 + 29 - y] for x in range(20)] for y in range(30)])
+    check(read_png(d + '/moved-deep.png') == (5, 4, 16, 6, [[((4 - x) * 1000, y * 1000, 30000, 65535 if x != 4 else 0) for x in range(5)]
+                                                          for y in range(4)]), 'A picture with 16 bits per channel changed')
+    check(read_png(d + '/moved-icons.png') == (8, 8, 8, 3, [[(200, 100, 50, 255) if 7 - x == y else (1, 2, 3, 0) for x in range(8)] for y in range(8)]),
+          'A picture with a palette changed')
+
+    # a stamp, and every pixel by hand
+    write(d + '/stamp.vbs', common + """
+        Set ip = CreateObject("WIA.ImageProcess")
+        ip.Filters.Add ip.FilterInfos("Stamp").FilterID
+        Set ip.Filters(1).Properties("ImageFile").Value = Load("mark.png")
+        ip.Filters(1).Properties("Left") = 45
+        ip.Filters(1).Properties("Top") = 30
+        Set image = ip.Apply(Load("colors.png"))
+        Save image, "stamped.png"
+        Set v = image.ARGBData
+        WScript.Echo v.Count, TypeName(v(1)), Hex(v(2))
+        For i = 1 To v.Count
+            v(i) = v(i) Xor &HFFFFFF
+        Next
+        Set ip = CreateObject("WIA.ImageProcess")
+        ip.Filters.Add ip.FilterInfos("ARGB").FilterID
+        Set ip.Filters(1).Properties("ARGBData").Value = v
+        Save ip.Apply(image), "inverse.png"
+        Set v = CreateObject("WIA.Vector")
+        For i = 0 To 99
+            If i Mod 10 < 5 Then v.Add &HFFFF0000 Else v.Add &H8000FF00
+        Next
+        SaveAsPng v.ImageFile(10, 10), "drawn.png"
+    """)
+    expect(0, '2400 Long FF040080\n', 'cscript', '//nologo', 'stamp.vbs', cwd=d)
+    stamped = [line[:] for line in colors]
+    for y in range(31, 33):
+        for x in range(45, 55):
+            stamped[y][x] = tuple(round(value + (255 - value) * (0.4 if x < 50 else 1)) for value in stamped[y][x])
+    near('stamped.png', stamped, 1)
+    near('inverse.png', [[tuple(255 - value for value in pixel) for pixel in line] for line in stamped], 1)
+    near('drawn.png', [[(255, 0, 0, 255) if x < 5 else (0, 255, 0, 128) for x in range(10)] for y in range(10)])
+
+    # what is written into photos
+    write(d + '/exif.vbs', common + """
+        Sub Add(id, kind, value)
+            ip.Filters.Add ip.FilterInfos("Exif").FilterID
+            With ip.Filters(ip.Filters.Count)
+                .Properties("ID") = id
+                .Properties("Type") = kind
+                If IsObject(value) Then Set .Properties("Value").Value = value Else .Properties("Value") = value
+            End With
+        End Sub
+        Set ip = CreateObject("WIA.ImageProcess")
+        ip.Filters.Add ip.FilterInfos("Convert").FilterID
+        ip.Filters(1).Properties("FormatID").Value = wiaFormatJPEG
+        Save ip.Apply(Load("colors.png")), "photo.jpg"
+
+        Set ip = CreateObject("WIA.ImageProcess")
+        Add 274, 1003, 6
+        Add 271, 1002, "Example"
+        Add 36867, 1002, "2024:01:02 03:04:05"
+        Set v = CreateObject("WIA.Rational")
+        v.Numerator = 1: v.Denominator = 125
+        Add 33434, 1007, v
+        Set v = CreateObject("WIA.Vector")
+        v.SetFromString "A title", True, True
+        Add 40091, 1101, v
+        Save ip.Apply(Load("photo.jpg")), "tagged.jpg"
+
+        ' turns the photo in the way that the camera was held
+        Set image = Load("tagged.jpg")
+        Set ip = CreateObject("WIA.ImageProcess")
+        If image.Properties.Exists("Orientation") Then
+            WScript.Echo image.Properties("Orientation").Value
+            If image.Properties("Orientation").Value = 6 Then
+                ip.Filters.Add ip.FilterInfos("RotateFlip").FilterID
+                ip.Filters(1).Properties("RotationAngle") = 90
+                Add 274, 1003, 1
+            End If
+        End If
+        Save ip.Apply(image), "turned.jpg"
+        Set image = Load("turned.jpg")
+        WScript.Echo Tell(image), image.Properties("274").Value
+        WScript.Echo image.Properties("EquipMake"), image.Properties("ExifDTOrig").Value
+        With image.Properties("ExifExposureTime")
+            WScript.Echo .Name, .PropertyID, .Type, .Value.Numerator & "/" & .Value.Denominator, .Value.Value, .IsReadOnly
+        End With
+        WScript.Echo image.Properties("40091").Value.String
+        ip.Filters.Remove 2
+        ip.Filters.Remove 1
+        Add 282, 1007, 300
+        Add 283, 1007, 72
+        WScript.Echo ip.Apply(image).HorizontalResolution, ip.Apply(image).VerticalResolution, image.HorizontalResolution
+        SaveAsPng image, "turned.png"
+    """)
+    expect(0, '6\n40x60 jpg 24 bits 1\nExample 2024:01:02 03:04:05\nExifExposureTime 33434 1007 1/125 0.008 -1\nA title\n300 72 96\n',
+           'cscript', '//nologo', 'exif.vbs', cwd=d)
+    before, tagged = jpeg_segments(d + '/photo.jpg'), jpeg_segments(d + '/tagged.jpg')
+    exif = [data for kind, data in tagged if kind == 0xe1]
+    check(len(exif) == 1 and exif[0][:6] == b'Exif\0\0' and b'2024:01:02 03:04:05\0' in exif[0], 'There are no Exif data in the photo')
+    check([part for part in tagged if part[0] != 0xe1] == [part for part in before if part[0] != 0xe1], 'More than the tags changed')
+    near('turned.png', [[colors[39 - x][y] for x in range(40)] for y in range(60)], 8)
+    if shutil.which('identify'):
+        output = subprocess.run(['identify', '-format', '%m %w %h %[EXIF:Orientation] %[EXIF:ExposureTime] %[EXIF:Make]', d + '/turned.jpg'],
+                                stdout=subprocess.PIPE).stdout.decode()
+        check(output == 'JPEG 40 60 1 1/125 Example', 'identify finds %r in the photo' % output)
+
+    # documents with pages
+    write(d + '/pages.vbs', common + """
+        Set ip = CreateObject("WIA.ImageProcess")
+        For Each i In Array("mark.png", "icons.png")
+            ip.Filters.Add ip.FilterInfos("Frame").FilterID
+            Set ip.Filters(ip.Filters.Count).Properties("ImageFile").Value = Load(i)
+        Next
+        ip.Filters.Add ip.FilterInfos("Convert").FilterID
+        ip.Filters(3).Properties("FormatID") = wiaFormatTIFF
+        For Each i In Array("LZW", "Uncompressed", "CCITT4")
+            ip.Filters(3).Properties("Compression") = i
+            Set image = ip.Apply(Load("colors.png"))
+            Save image, i & ".tif"
+            WScript.Echo Tell(image)
+        Next
+        Set image = Load("LZW.tif")
+        WScript.Echo image.ActiveFrame
+        SaveAsPng image, "page1.png"
+        image.ActiveFrame = 2
+        WScript.Echo Tell(image)
+        SaveAsPng image, "page2.png"
+    """)
+    expect(0, '60x40 tif 24 bits, 3 frames\n60x40 tif 24 bits, 3 frames\n60x40 tif 1 bits, indexed, 3 frames\n1\n'
+           '10x4 tif 32 bits, alpha, 3 frames\n', 'cscript', '//nologo', 'pages.vbs', cwd=d)
+    near('page1.png', colors)
+    near('page2.png', [[(255, 255, 255, 102 if x < 5 else 255) if y in (1, 2) else (255, 255, 255, 0) for x in range(10)] for y in range(4)])
+    if shutil.which('identify'):
+        for name, compression in ('LZW', 'LZW'), ('Uncompressed', 'None'), ('CCITT4', 'Group4'):
+            output = subprocess.run(['identify', '-format', '%w %h %C\n', d + '/' + name + '.tif'], stdout=subprocess.PIPE).stdout.decode()
+            check(output == ''.join('%s %s\n' % (size, compression) for size in ('60 40', '10 4', '8 8')),
+                  'identify finds %r in the pages with %s' % (output, name))
+
+    # a movie, the second picture only changes a part of the first one
+    def frame(left, top, width, height, pixels, disposal=1):
+        codes, bits, pos = b'', 0, 0
+        for pixel in pixels:                    # with a clear code before each one all codes have three bits
+            for code in 4, pixel:
+                bits |= code << pos
+                pos += 3
+        bits |= 5 << pos
+        codes = bits.to_bytes((pos + 10) // 8, 'little')
+        return (b'\x21\xf9\x04' + struct.pack('<BHBB', disposal << 2 | 1, 10, 0, 0) + b'\x2c' + struct.pack('<HHHHB', left, top, width, height, 0) +
+                b'\x02' + bytes([len(codes)]) + codes + b'\0')
+    write(d + '/movie.gif', b'GIF89a' + struct.pack('<HHBBB', 4, 2, 0x91, 0, 0) + bytes([9, 9, 9, 255, 0, 0, 0, 255, 0, 0, 0, 255]) +
+          b'\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0' + frame(0, 0, 4, 2, [1] * 8) + frame(1, 0, 2, 2, [2, 0, 0, 3]) + b';')
+    write(d + '/movie.vbs', common + """
+        Set image = Load("movie.gif")
+        WScript.Echo Tell(image)
+        For i = 1 To image.FrameCount
+            image.ActiveFrame = i
+            SaveAsPng image, "movie" & i & ".png"
+        Next
+        WScript.Echo image.Properties("FrameDelay").Value(2)
+        Set ip = CreateObject("WIA.ImageProcess")
+        ip.Filters.Add ip.FilterInfos("Convert").FilterID
+        ip.Filters(1).Properties("FormatID") = wiaFormatGIF
+        Set image = ip.Apply(Load("mark.png"))
+        WScript.Echo Tell(image)
+        SaveAsPng image, "gif.png"
+    """)
+    expect(0, '4x2 gif 8 bits, indexed, animated, 2 frames\n10\n10x4 gif 8 bits, indexed\n', 'cscript', '//nologo', 'movie.vbs', cwd=d)
+    red, green, blue = (255, 0, 0), (0, 255, 0), (0, 0, 255)
+    near('movie1.png', [[red] * 4] * 2)
+    near('movie2.png', [[red, green, red, red], [red, red, blue, red]])
+    check([[pixel[3] for pixel in line] for line in read_png(d + '/gif.png')[4]] == [[0] * 10, [0] * 5 + [255] * 5, [0] * 5 + [255] * 5, [0] * 10],
+          'The transparent pixels of a GIF picture are wrong')
+
+    # data without files, and what goes wrong
+    write(d + '/errors.vbs', common + """
+        Dim stream
+        Set v = CreateObject("WIA.Vector")
+        Set stream = CreateObject("ADODB.Stream")
+        stream.Type = 1: stream.Open: stream.LoadFromFile "colors.png"
+        v.BinaryData = stream.Read
+        WScript.Echo v.Count = fso.GetFile("colors.png").Size, Tell(v.ImageFile)
+        stream.Close: stream.Open
+        stream.Write Load("icons.png").FileData.BinaryData
+        stream.SaveToFile "copy.png", 2
+        Set ip = CreateObject("WIA.ImageProcess")
+        ip.Filters.Add ip.FilterInfos("Convert").FilterID
+        On Error Resume Next
+        Load "nothing.jpg": WScript.Echo Hex(Err.Number): Err.Clear
+        Set image = Load("no.jpg"): WScript.Echo Hex(Err.Number), image.FileExtension, image.FileData.Count: Err.Clear
+        WScript.Echo image.Width: WScript.Echo Hex(Err.Number): Err.Clear
+        Load("colors.png").SaveFile "no.jpg": WScript.Echo Hex(Err.Number): Err.Clear
+        ip.Filters(1).Properties("Quality") = 0: WScript.Echo Hex(Err.Number): Err.Clear
+        ip.Filters(1).Properties("Size") = 0: WScript.Echo Err.Number <> 0: Err.Clear
+        ip.Filters.Add "{4EBB0166-C18B-4065-9332-000000000000}": WScript.Echo Hex(Err.Number): Err.Clear
+
+        ' no scanner, no camera
+        WScript.Echo CreateObject("WIA.DeviceManager").DeviceInfos.Count
+        Set v = CreateObject("WIA.CommonDialog")
+        v.ShowAcquireImage: WScript.Echo Hex(Err.Number), Err.Source: Err.Clear
+        v.ShowSelectDevice 1, True, False: WScript.Echo Hex(Err.Number), Err.Description: Err.Clear
+    """)
+    expect(0, '-1 60x40 png 24 bits\n80070002\n0 jpg 18\n8007000D\n80070050\n80070057\n-1\n80070057\n0\n80210015 WIA.CommonDialog.1\n'
+           '80210015 No imaging device of the selected type is available.\n', 'cscript', '//nologo', 'errors.vbs', cwd=d)
+    with open(d + '/icons.png', 'rb') as f, open(d + '/copy.png', 'rb') as g:
+        check(f.read() == g.read(), 'The bytes of a picture changed')
+
+
+def test_player(d):
+    """Sounds that scripts play with WMPlayer.OCX (without a sound device they play silently)"""
+    def sound(name, seconds, rate=8000):
+        data = b''.join(struct.pack('<h', (i % 18 - 9) * 300) for i in range(int(seconds * rate)))
+        write(d + '/' + name, b'RIFF' + struct.pack('<I', 36 + len(data)) + b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, 1, 1, rate, rate * 2, 2, 16) +
+              b'data' + struct.pack('<I', len(data)) + data)
+
+    sound('one.wav', 1)
+    sound('half.wav', 0.5)
+    write(d + '/no.wav', b'this is only text\n')
+    write(d + '/both.m3u', b'#EXTM3U\r\nhalf.wav\r\none.wav\r\n')
+
+    # the usual ways to wait for the end of a sound
+    write(d + '/play.vbs', """
+        Option Explicit
+        Dim player, start, folder
+        folder = CreateObject("Scripting.FileSystemObject").GetParentFolderName(WScript.ScriptFullName) & "\\"
+        Set player = CreateObject("WMPlayer.OCX")
+        WScript.Echo "length", player.newMedia(folder & "one.wav").duration, player.newMedia(folder & "one.wav").durationString
+        start = Timer
+        player.URL = folder & "one.wav"
+        player.controls.play
+        Do While player.currentMedia.duration = 0
+            WScript.Sleep 100
+        Loop
+        WScript.Echo "playing", player.currentMedia.name, player.currentMedia.duration, player.playState, player.openState
+        Do While player.playState <> 1
+            WScript.Sleep 100
+        Loop
+        WScript.Echo "took one second", Timer - start >= 0.9 And Timer - start < 4
+        start = Timer
+        player.settings.volume = 20
+        player.controls.play
+        While player.playState = 3
+        Wend
+        WScript.Echo "and again", Timer - start >= 0.9 And Timer - start < 4, player.playState, player.settings.volume
+        player.URL = folder & "missing.wav"
+        WScript.Echo "missing", player.playState, player.Error.errorCount, Hex(player.Error.Item(0).errorCode)
+        player.URL = folder & "no.wav"
+        WScript.Echo "no sound", player.playState, player.Error.errorCount, Hex(player.Error.Item(1).errorCode)
+        player.close
+        WScript.Echo "closed", player.playState, "[" & player.URL & "]"
+        CreateObject("Scripting.FileSystemObject").DeleteFile folder & "one.wav"
+        """)
+    expect(0, rx(r"length 1 00:01\r?\nplaying one 1 3 13\r?\ntook one second -1\r?\nand again -1 1 20\r?\nmissing 10 1 C00D1197\r?\n"
+                 r"no sound 10 2 C00D1199\r?\nclosed 0 \[\]\s*$"), 'cscript', '//nologo', windows(d + '/play.vbs'))
+    check(not os.path.exists(d + '/one.wav'), 'the script could not delete the sound after it was closed')
+
+    sound('one.wav', 1)
+    write(d + '/events.vbs', """
+        Dim states, items, folder, player, song, list
+        folder = CreateObject("Scripting.FileSystemObject").GetParentFolderName(WScript.ScriptFullName) & "\\"
+        Set player = WScript.CreateObject("WMPlayer.OCX", "player_")
+        Sub player_PlayStateChange(NewState)
+            states = states & " " & NewState
+        End Sub
+        Sub player_CurrentItemChange(item)
+            items = items & " " & item.name
+        End Sub
+        Sub player_Error()
+            states = states & " error"
+        End Sub
+        Sub WaitForEnd(what)
+            Do
+                WScript.Sleep 50
+            Loop Until Right(states, 2) = " 1"
+            WScript.Echo what & ":" & states & " /" & items
+            states = "": items = ""
+        End Sub
+        player.URL = folder & "half.wav"
+        WaitForEnd "one"
+        player.settings.playCount = 2
+        player.controls.play
+        WaitForEnd "twice"
+        player.settings.playCount = 1
+        Set list = player.newPlaylist("mine", "")
+        For Each song In Array("half.wav", "missing.wav", "one.wav")
+            list.appendItem player.newMedia(folder & song)
+        Next
+        WScript.Echo list.count, list.name, list.Item(2).name
+        player.currentPlaylist = list
+        WaitForEnd "list"
+        player.settings.autoStart = False
+        player.URL = folder & "both.m3u"
+        WScript.Echo player.playState, player.currentPlaylist.count, player.currentPlaylist.Item(1).sourceURL = folder & "one.wav"
+        states = "": items = ""
+        player.controls.play
+        player.controls.pause
+        WScript.Echo player.playState, player.controls.isAvailable("play")
+        player.controls.play
+        player.controls.next
+        WScript.Sleep 100
+        player.controls.stop
+        WaitForEnd "m3u"
+        """)
+    expect(0, rx(r"one: 9 10 9 3 8 9 1 / half\r?\ntwice: 3 8 9 3 8 9 1 /\r?\n3 mine one\r?\nlist: 9 3 8 9 error 3 8 9 1 / half missing one half\r?\n"
+                 r"10 2 -1\r?\n2 -1\r?\nm3u: 9 3 2 3 9 3 1 / one\s*$"), 'cscript', '//nologo', windows(d + '/events.vbs'))
+
+
 def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
@@ -5020,7 +5512,8 @@ def main():
                              'bcdedit', 'wmic', 'wmiscripts', 'wmiobjects', 'wmiperf', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
-                             'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet', 'mail', 'discs', 'certificates']
+                             'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet', 'mail', 'discs', 'certificates',
+                             'pictures', 'player']
     for name in names:
         test = globals()['test_' + name]
         before = failures
