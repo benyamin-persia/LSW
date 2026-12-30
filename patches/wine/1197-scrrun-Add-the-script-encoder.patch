@@ -1,0 +1,773 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 22:25:53 +0000
+Subject: [PATCH] scrrun: Add the script encoder.
+
+Scripting.Encoder makes .vbe and .jse files and encodes the scripts in pages
+and script components. The engines could only decode them so far.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/scrrun/Makefile.in       |   1 +
+ dlls/scrrun/encoder.c         | 478 ++++++++++++++++++++++++++++++++++
+ dlls/scrrun/scrrun.c          |  17 +-
+ dlls/scrrun/scrrun_private.h  |   2 +
+ dlls/scrrun/tests/Makefile.in |   1 +
+ dlls/scrrun/tests/encoder.c   | 172 ++++++++++++
+ 6 files changed, 670 insertions(+), 1 deletion(-)
+ create mode 100644 dlls/scrrun/encoder.c
+ create mode 100644 dlls/scrrun/tests/encoder.c
+
+diff --git a/dlls/scrrun/Makefile.in b/dlls/scrrun/Makefile.in
+index 81d9622a..569b1535 100644
+--- a/dlls/scrrun/Makefile.in
++++ b/dlls/scrrun/Makefile.in
+@@ -7,6 +7,7 @@ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+ SOURCES = \
+ 	dictionary.c \
++	encoder.c \
+ 	filesystem.c \
+ 	scrrun.c \
+ 	scrrun.idl \
+diff --git a/dlls/scrrun/encoder.c b/dlls/scrrun/encoder.c
+new file mode 100644
+index 00000000..1f92b6e4
+--- /dev/null
++++ b/dlls/scrrun/encoder.c
+@@ -0,0 +1,478 @@
++/*
++ * Script encoder
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++#include <wchar.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "olectl.h"
++#include "scrrun.h"
++#include "scrrun_private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(scrrun);
++
++/* The opposite of decode.c in jscript and vbscript: every character is replaced through one of three tables, a fixed
++ * sequence of 64 says which one is next. */
++static const BYTE table_sequence[64] =
++{
++    1,2,0,1,2,0,2,0,0,2,0,2,1,0,2,0,
++    1,0,2,0,1,1,2,0,0,2,1,0,2,0,0,2,
++    1,1,0,2,0,2,0,1,0,1,1,2,0,1,0,2,
++    1,0,2,0,1,1,2,0,0,1,1,2,0,1,0,2
++};
++
++static const BYTE encoded_tab[3] = {0x64,0x37,0x69};
++
++static const BYTE encoded_chars[96][3] = /* from the space on */
++{
++    {0x50,0x7e,0x2c}, {0x22,0x5a,0x65}, {0x4a,0x45,0x72}, {0x61,0x3a,0x5b},
++    {0x5e,0x79,0x66}, {0x5d,0x59,0x75}, {0x5b,0x27,0x4c}, {0x42,0x76,0x45},
++    {0x60,0x63,0x76}, {0x23,0x62,0x2a}, {0x65,0x4d,0x43}, {0x5f,0x51,0x33},
++    {0x7e,0x53,0x42}, {0x4f,0x52,0x20}, {0x52,0x20,0x63}, {0x7a,0x26,0x4a},
++    {0x21,0x54,0x5a}, {0x46,0x71,0x38}, {0x20,0x2b,0x79}, {0x26,0x66,0x32},
++    {0x63,0x2a,0x57}, {0x2a,0x58,0x6c}, {0x76,0x7f,0x2b}, {0x47,0x7b,0x46},
++    {0x25,0x30,0x52}, {0x2c,0x31,0x4f}, {0x29,0x6c,0x3d}, {0x69,0x49,0x70},
++    {0x00,0x00,0x00}, {0x27,0x78,0x7b}, {0x00,0x00,0x00}, {0x67,0x5f,0x51},
++    {0x00,0x00,0x00}, {0x62,0x29,0x7a}, {0x41,0x24,0x7e}, {0x5a,0x2f,0x3b},
++    {0x66,0x39,0x47}, {0x32,0x33,0x41}, {0x73,0x6f,0x77}, {0x4d,0x21,0x56},
++    {0x43,0x75,0x5f}, {0x71,0x28,0x26}, {0x39,0x42,0x78}, {0x7c,0x46,0x6e},
++    {0x53,0x4a,0x64}, {0x48,0x5c,0x74}, {0x31,0x48,0x67}, {0x72,0x36,0x7d},
++    {0x6e,0x4b,0x68}, {0x70,0x7d,0x35}, {0x49,0x5d,0x22}, {0x3f,0x6a,0x55},
++    {0x4b,0x50,0x3a}, {0x6a,0x69,0x60}, {0x2e,0x23,0x6a}, {0x7f,0x09,0x71},
++    {0x28,0x70,0x6f}, {0x35,0x65,0x49}, {0x7d,0x74,0x5c}, {0x24,0x2c,0x5d},
++    {0x2d,0x77,0x27}, {0x54,0x44,0x59}, {0x37,0x3f,0x25}, {0x7b,0x6d,0x7c},
++    {0x3d,0x7c,0x23}, {0x6c,0x43,0x6d}, {0x34,0x38,0x28}, {0x6d,0x5e,0x31},
++    {0x4e,0x5b,0x39}, {0x2b,0x6e,0x7f}, {0x30,0x57,0x36}, {0x6f,0x4c,0x54},
++    {0x74,0x34,0x34}, {0x6b,0x72,0x62}, {0x4c,0x25,0x4e}, {0x33,0x56,0x30},
++    {0x56,0x73,0x5e}, {0x3a,0x68,0x73}, {0x78,0x55,0x09}, {0x57,0x47,0x4b},
++    {0x77,0x32,0x61}, {0x3b,0x35,0x24}, {0x44,0x2e,0x4d}, {0x2f,0x64,0x6b},
++    {0x59,0x4f,0x44}, {0x45,0x3b,0x21}, {0x5c,0x2d,0x37}, {0x68,0x41,0x53},
++    {0x36,0x61,0x58}, {0x58,0x7a,0x48}, {0x79,0x22,0x2e}, {0x09,0x60,0x50},
++    {0x75,0x6b,0x2d}, {0x38,0x4e,0x29}, {0x55,0x3d,0x3f}, {0x51,0x67,0x2f}
++};
++
++struct buffer
++{
++    WCHAR *data;
++    size_t len, size;
++    BOOL failed;
++};
++
++static void append( struct buffer *buffer, const WCHAR *str, size_t len )
++{
++    if (buffer->failed) return;
++    if (len > buffer->size - buffer->len)
++    {
++        size_t size = max( buffer->size * 2, buffer->len + len + 256 );
++        WCHAR *data = realloc( buffer->data, size * sizeof(*data) );
++
++        if (!data)
++        {
++            buffer->failed = TRUE;
++            return;
++        }
++        buffer->data = data;
++        buffer->size = size;
++    }
++    memcpy( buffer->data + buffer->len, str, len * sizeof(*str) );
++    buffer->len += len;
++}
++
++static void append_str( struct buffer *buffer, const WCHAR *str )
++{
++    append( buffer, str, wcslen( str ));
++}
++
++/* four bytes in base64 */
++static void put_number( WCHAR *dst, DWORD value )
++{
++    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    BYTE bytes[6] = { value, value >> 8, value >> 16, value >> 24 };
++    int i;
++
++    for (i = 0; i < 2; i++)
++    {
++        const BYTE *src = bytes + 3 * i;
++
++        dst[4 * i] = digits[src[0] >> 2];
++        dst[4 * i + 1] = digits[(src[0] & 3) << 4 | src[1] >> 4];
++        dst[4 * i + 2] = digits[(src[1] & 15) << 2 | src[2] >> 6];
++        dst[4 * i + 3] = digits[src[2] & 63];
++    }
++    dst[6] = dst[7] = '=';
++}
++
++/* The sum is about the bytes of a file in the code page of the system. */
++static DWORD get_checksum( const WCHAR *text, size_t len )
++{
++    DWORD sum = 0;
++    char bytes[8];
++    size_t i;
++    int count;
++
++    for (i = 0; i < len; i++)
++    {
++        if (text[i] < 128) sum += text[i];
++        else for (count = WideCharToMultiByte( CP_ACP, 0, text + i, 1, bytes, sizeof(bytes), NULL, NULL ); count > 0; count--)
++            sum += (BYTE)bytes[count - 1];
++    }
++    return sum;
++}
++
++static void encode_block( struct buffer *buffer, const WCHAR *text, size_t len )
++{
++    unsigned int pos = 0; /* in the sequence; characters outside of ASCII are left as they are and don't count */
++    size_t i, start;
++    WCHAR number[8];
++
++    append_str( buffer, L"#@~^" );
++    start = buffer->len;
++    append( buffer, L"AAAAAA==", 8 );
++
++    for (i = 0; i < len; i++)
++    {
++        const BYTE *table = NULL;
++        WCHAR out[2] = { '@' };
++
++        switch (text[i])
++        {
++        case '\r': out[1] = '#'; break;
++        case '\n': out[1] = '&'; break;
++        case '<': out[1] = '!'; break;
++        case '>': out[1] = '*'; break;
++        case '@': out[1] = '$'; break;
++        case '\t': table = encoded_tab; break;
++        default:
++            if (text[i] >= ' ' && text[i] < 128) table = encoded_chars[text[i] - ' '];
++            else out[0] = text[i];
++            break;
++        }
++        if (table) out[0] = table[table_sequence[pos % ARRAY_SIZE(table_sequence)]];
++        if (text[i] < 128) pos++;
++        append( buffer, out, out[1] ? 2 : 1 );
++    }
++
++    if (!buffer->failed)
++    {
++        put_number( number, buffer->len - start - 8 );
++        memcpy( buffer->data + start, number, sizeof(number) );
++    }
++    put_number( number, get_checksum( text, len ));
++    append( buffer, number, ARRAY_SIZE(number) );
++    append_str( buffer, L"^#~@" );
++}
++
++static const WCHAR *find( const WCHAR *start, const WCHAR *end, const WCHAR *str )
++{
++    size_t len = wcslen( str );
++
++    for (; end - start >= len; start++) if (!wcsnicmp( start, str, len )) return start;
++    return NULL;
++}
++
++/* A mark leaves what is before it readable, usually a comment with the author's name. */
++static void encode_script( struct buffer *buffer, const WCHAR *text, const WCHAR *end )
++{
++    static const WCHAR mark[] = L"**Start Encode**";
++    const WCHAR *start = find( text, end, mark );
++
++    start = start ? start + wcslen( mark ) : text;
++    append( buffer, text, start - text );
++    if (start < end) encode_block( buffer, start, end - start );
++}
++
++/* the engine that decodes scripts of a language */
++static const WCHAR *get_encoded_language( const WCHAR *name, size_t len )
++{
++    static const struct { const WCHAR *name, *encoded; } languages[] =
++    {
++        { L"vbscript", L"VBScript.Encode" }, { L"vbs", L"VBScript.Encode" },
++        { L"jscript", L"JScript.Encode" }, { L"javascript", L"JScript.Encode" }, { L"ecmascript", L"JScript.Encode" },
++        { L"livescript", L"JScript.Encode" }, { L"javascript1.1", L"JScript.Encode" },
++        { L"javascript1.2", L"JScript.Encode" }, { L"javascript1.3", L"JScript.Encode" },
++    };
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(languages); i++)
++        if (wcslen( languages[i].name ) == len && !wcsnicmp( languages[i].name, name, len )) return languages[i].encoded;
++    return NULL;
++}
++
++/* finds an attribute in a tag; value is empty if there's only the name */
++static BOOL get_attribute( const WCHAR *tag, const WCHAR *end, const WCHAR *name, const WCHAR **value, size_t *len )
++{
++    const WCHAR *start, *stop;
++    WCHAR quote;
++
++    for (;;)
++    {
++        while (tag < end && (iswspace( *tag ) || *tag == '/')) tag++;
++        for (start = tag; tag < end && !iswspace( *tag ) && *tag != '=';) tag++;
++        stop = tag;
++        while (tag < end && iswspace( *tag )) tag++;
++        *value = tag;
++        *len = 0;
++        if (tag < end && *tag == '=')
++        {
++            for (tag++; tag < end && iswspace( *tag );) tag++;
++            quote = tag < end && (*tag == '"' || *tag == '\'') ? *tag++ : 0;
++            for (*value = tag; tag < end && (quote ? *tag != quote : !iswspace( *tag ));) tag++;
++            *len = tag - *value;
++            if (quote && tag < end) tag++;
++        }
++        if (stop - start == wcslen( name ) && !wcsnicmp( start, name, stop - start )) return TRUE;
++        if (start == stop && !*len && tag >= end) return FALSE;
++    }
++}
++
++/* Encodes a script in <script> and writes its tag with the changed language. Scripts in other languages and in other files
++ * stay as they are. */
++static void encode_element( struct buffer *buffer, const WCHAR *tag, const WCHAR *tag_end, const WCHAR *end, const WCHAR *language )
++{
++    const WCHAR *value, *attributes = tag + wcslen( L"<script" ), *encoded = NULL, *text = tag_end + 1, *data;
++    size_t len;
++
++    if (!get_attribute( attributes, tag_end, L"src", &value, &len ))
++    {
++        if (get_attribute( attributes, tag_end, L"language", &value, &len ))
++        {
++            if ((encoded = get_encoded_language( value, len )))
++            {
++                append( buffer, tag, value - tag );
++                append_str( buffer, encoded );
++                append( buffer, value + len, text - value - len );
++            }
++        }
++        else
++        {
++            if (!get_attribute( attributes, tag_end, L"type", &value, &len ))
++                encoded = get_encoded_language( language, wcslen( language ));
++            else if (len > 5 && !wcsnicmp( value, L"text/", 5 ))
++                encoded = get_encoded_language( value + 5, len - 5 );
++            if (encoded)
++            {
++                append( buffer, tag, attributes - tag );
++                append_str( buffer, L" language=\"" );
++                append_str( buffer, encoded );
++                append_str( buffer, L"\"" );
++                append( buffer, attributes, text - attributes );
++            }
++        }
++    }
++    if (!encoded)
++    {
++        append( buffer, tag, end - tag );
++        return;
++    }
++
++    /* script components are XML */
++    if ((data = find( text, end, L"<![CDATA[" )) && (value = find( data, end, L"]]>" )))
++    {
++        data += wcslen( L"<![CDATA[" );
++        append( buffer, text, data - text );
++        encode_script( buffer, data, value );
++        append( buffer, value, end - value );
++    }
++    else encode_script( buffer, text, end );
++}
++
++static void encode_page( struct buffer *buffer, const WCHAR *text, const WCHAR *end, const WCHAR *language )
++{
++    const WCHAR *tag, *tag_end, *script_end;
++
++    while ((tag = find( text, end, L"<script" )))
++    {
++        if (!(tag_end = find( tag, end, L">" ))) break;
++        if (tag_end[-1] == '/' || (tag[7] != '>' && !iswspace( tag[7] )))
++        {
++            append( buffer, text, tag_end + 1 - text );
++            text = tag_end + 1;
++            continue;
++        }
++        if (!(script_end = find( tag_end, end, L"</script" ))) break;
++        append( buffer, text, tag - text );
++        encode_element( buffer, tag, tag_end, script_end, language );
++        text = script_end;
++    }
++    append( buffer, text, end - text );
++}
++
++struct encoder
++{
++    struct provideclassinfo classinfo;
++    IScriptEncoder IScriptEncoder_iface;
++    LONG ref;
++};
++
++static inline struct encoder *impl_from_IScriptEncoder( IScriptEncoder *iface )
++{
++    return CONTAINING_RECORD( iface, struct encoder, IScriptEncoder_iface );
++}
++
++static HRESULT WINAPI encoder_QueryInterface( IScriptEncoder *iface, REFIID riid, void **obj )
++{
++    struct encoder *encoder = impl_from_IScriptEncoder( iface );
++
++    TRACE( "%p, %s, %p.\n", iface, debugstr_guid( riid ), obj );
++
++    if (IsEqualGUID( riid, &IID_IScriptEncoder ) || IsEqualGUID( riid, &IID_IDispatch ) || IsEqualGUID( riid, &IID_IUnknown ))
++        *obj = iface;
++    else if (IsEqualGUID( riid, &IID_IProvideClassInfo ))
++        *obj = &encoder->classinfo.IProvideClassInfo_iface;
++    else
++    {
++        WARN( "%s is not supported.\n", debugstr_guid( riid ));
++        *obj = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*obj );
++    return S_OK;
++}
++
++static ULONG WINAPI encoder_AddRef( IScriptEncoder *iface )
++{
++    struct encoder *encoder = impl_from_IScriptEncoder( iface );
++    return InterlockedIncrement( &encoder->ref );
++}
++
++static ULONG WINAPI encoder_Release( IScriptEncoder *iface )
++{
++    struct encoder *encoder = impl_from_IScriptEncoder( iface );
++    ULONG ref = InterlockedDecrement( &encoder->ref );
++
++    if (!ref) free( encoder );
++    return ref;
++}
++
++static HRESULT WINAPI encoder_GetTypeInfoCount( IScriptEncoder *iface, UINT *count )
++{
++    TRACE( "%p, %p.\n", iface, count );
++
++    *count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI encoder_GetTypeInfo( IScriptEncoder *iface, UINT index, LCID lcid, ITypeInfo **ret )
++{
++    TRACE( "%p, %u, %lx, %p.\n", iface, index, lcid, ret );
++
++    *ret = NULL;
++    if (index) return DISP_E_BADINDEX;
++    return get_typeinfo( IScriptEncoder_tid, ret );
++}
++
++static HRESULT WINAPI encoder_GetIDsOfNames( IScriptEncoder *iface, REFIID riid, LPOLESTR *names, UINT count,
++                                             LCID lcid, DISPID *dispid )
++{
++    ITypeInfo *typeinfo;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p, %u, %lx, %p.\n", iface, debugstr_guid( riid ), names, count, lcid, dispid );
++
++    if (FAILED(hr = get_typeinfo( IScriptEncoder_tid, &typeinfo ))) return hr;
++    hr = ITypeInfo_GetIDsOfNames( typeinfo, names, count, dispid );
++    ITypeInfo_Release( typeinfo );
++    return hr;
++}
++
++static HRESULT WINAPI encoder_Invoke( IScriptEncoder *iface, DISPID dispid, REFIID riid, LCID lcid, WORD flags,
++                                      DISPPARAMS *params, VARIANT *result, EXCEPINFO *ei, UINT *arg_err )
++{
++    ITypeInfo *typeinfo;
++    HRESULT hr;
++
++    TRACE( "%p, %ld, %s, %lx, %d, %p, %p, %p, %p.\n", iface, dispid, debugstr_guid( riid ), lcid, flags,
++           params, result, ei, arg_err );
++
++    if (FAILED(hr = get_typeinfo( IScriptEncoder_tid, &typeinfo ))) return hr;
++    hr = ITypeInfo_Invoke( typeinfo, iface, dispid, flags, params, result, ei, arg_err );
++    ITypeInfo_Release( typeinfo );
++    return hr;
++}
++
++static HRESULT WINAPI encoder_EncodeScriptFile( IScriptEncoder *iface, BSTR extension, BSTR input, LONG flags,
++                                                BSTR language, BSTR *output )
++{
++    static const WCHAR *const pages[] = { L"htm", L"html", L"sct" };
++    const WCHAR *end = input + SysStringLen( input );
++    struct buffer buffer = { 0 };
++    int i;
++
++    TRACE( "%p, %s, %s, %#lx, %s, %p.\n", iface, debugstr_w( extension ), debugstr_w( input ), flags,
++           debugstr_w( language ), output );
++
++    if (!output) return E_POINTER;
++    *output = NULL;
++    if (!extension || !input) return CTL_E_ILLEGALFUNCTIONCALL;
++    if (*extension == '.') extension++;
++
++    if (!wcsicmp( extension, L"vbs" ) || !wcsicmp( extension, L"js" )) encode_script( &buffer, input, end );
++    else
++    {
++        for (i = 0; i < ARRAY_SIZE(pages); i++) if (!wcsicmp( extension, pages[i] )) break;
++        if (i == ARRAY_SIZE(pages))
++        {
++            FIXME( "files with the extension %s are not supported.\n", debugstr_w( extension ));
++            return CTL_E_ILLEGALFUNCTIONCALL;
++        }
++        encode_page( &buffer, input, end, language && *language ? language : L"jscript" );
++    }
++
++    if (!buffer.failed) *output = SysAllocStringLen( buffer.data, buffer.len );
++    free( buffer.data );
++    return *output ? S_OK : E_OUTOFMEMORY;
++}
++
++static const IScriptEncoderVtbl encoder_vtbl =
++{
++    encoder_QueryInterface,
++    encoder_AddRef,
++    encoder_Release,
++    encoder_GetTypeInfoCount,
++    encoder_GetTypeInfo,
++    encoder_GetIDsOfNames,
++    encoder_Invoke,
++    encoder_EncodeScriptFile
++};
++
++HRESULT WINAPI Encoder_CreateInstance( IClassFactory *factory, IUnknown *outer, REFIID riid, void **obj )
++{
++    struct encoder *encoder;
++    HRESULT hr;
++
++    TRACE( "%p, %p, %s, %p.\n", factory, outer, debugstr_guid( riid ), obj );
++
++    *obj = NULL;
++    if (outer) return CLASS_E_NOAGGREGATION;
++    if (!(encoder = calloc( 1, sizeof(*encoder) ))) return E_OUTOFMEMORY;
++
++    encoder->IScriptEncoder_iface.lpVtbl = &encoder_vtbl;
++    encoder->ref = 1;
++    init_classinfo( &CLSID_Encoder, (IUnknown *)&encoder->IScriptEncoder_iface, &encoder->classinfo );
++
++    hr = IScriptEncoder_QueryInterface( &encoder->IScriptEncoder_iface, riid, obj );
++    IScriptEncoder_Release( &encoder->IScriptEncoder_iface );
++    return hr;
++}
+diff --git a/dlls/scrrun/scrrun.c b/dlls/scrrun/scrrun.c
+index 117256d6..322ca41d 100644
+--- a/dlls/scrrun/scrrun.c
++++ b/dlls/scrrun/scrrun.c
+@@ -97,8 +97,18 @@ static const struct IClassFactoryVtbl dictcf_vtbl =
+     scrruncf_LockServer
+ };
+ 
++static const struct IClassFactoryVtbl encodercf_vtbl =
++{
++    scrruncf_QueryInterface,
++    scrruncf_AddRef,
++    scrruncf_Release,
++    Encoder_CreateInstance,
++    scrruncf_LockServer
++};
++
+ static IClassFactory FileSystemFactory = { &scrruncf_vtbl };
+ static IClassFactory DictionaryFactory = { &dictcf_vtbl };
++static IClassFactory EncoderFactory = { &encodercf_vtbl };
+ 
+ static ITypeLib *typelib;
+ static ITypeInfo *typeinfos[LAST_tid];
+@@ -113,7 +123,8 @@ static REFIID tid_ids[] = {
+     &IID_IFileSystem3,
+     &IID_IFolder,
+     &IID_IFolderCollection,
+-    &IID_ITextStream
++    &IID_ITextStream,
++    &IID_IScriptEncoder
+ };
+ 
+ static HRESULT load_typelib(void)
+@@ -265,6 +276,10 @@ HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
+         TRACE("(CLSID_Dictionary %s %p)\n", debugstr_guid(riid), ppv);
+         return IClassFactory_QueryInterface(&DictionaryFactory, riid, ppv);
+     }
++    else if(IsEqualGUID(&CLSID_Encoder, rclsid)) {
++        TRACE("(CLSID_Encoder %s %p)\n", debugstr_guid(riid), ppv);
++        return IClassFactory_QueryInterface(&EncoderFactory, riid, ppv);
++    }
+ 
+     FIXME("%s %s %p\n", debugstr_guid(rclsid), debugstr_guid(riid), ppv);
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/scrrun/scrrun_private.h b/dlls/scrrun/scrrun_private.h
+index a186da63..cac416ef 100644
+--- a/dlls/scrrun/scrrun_private.h
++++ b/dlls/scrrun/scrrun_private.h
+@@ -20,6 +20,7 @@
+ 
+ extern HRESULT WINAPI FileSystem_CreateInstance(IClassFactory*,IUnknown*,REFIID,void**);
+ extern HRESULT WINAPI Dictionary_CreateInstance(IClassFactory*,IUnknown*,REFIID,void**);
++extern HRESULT WINAPI Encoder_CreateInstance(IClassFactory*,IUnknown*,REFIID,void**);
+ 
+ typedef enum tid_t
+ {
+@@ -33,6 +34,7 @@ typedef enum tid_t
+     IFolder_tid,
+     IFolderCollection_tid,
+     ITextStream_tid,
++    IScriptEncoder_tid,
+     LAST_tid
+ } tid_t;
+ 
+diff --git a/dlls/scrrun/tests/Makefile.in b/dlls/scrrun/tests/Makefile.in
+index ffd11ea7..43f5bcb1 100644
+--- a/dlls/scrrun/tests/Makefile.in
++++ b/dlls/scrrun/tests/Makefile.in
+@@ -3,5 +3,6 @@ IMPORTS   = ole32 shlwapi uuid oleaut32 user32
+ 
+ SOURCES = \
+ 	dictionary.c \
++	encoder.c \
+ 	filesystem.c \
+ 	scrrun.idl
+diff --git a/dlls/scrrun/tests/encoder.c b/dlls/scrrun/tests/encoder.c
+new file mode 100644
+index 00000000..8d28701f
+--- /dev/null
++++ b/dlls/scrrun/tests/encoder.c
+@@ -0,0 +1,172 @@
++/*
++ * Tests for the script encoder
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdio.h>
++
++#include "windows.h"
++#include "ole2.h"
++#include "olectl.h"
++#include "dispex.h"
++
++#include "scrrun.h"
++
++#include "wine/test.h"
++
++#define check_encoding( ext, text, language, expect ) check_encoding_( __LINE__, ext, text, language, expect )
++static void check_encoding_( int line, const WCHAR *ext, const WCHAR *text, const WCHAR *language, const WCHAR *expect )
++{
++    BSTR extension = SysAllocString( ext ), input = SysAllocString( text ), lang = SysAllocString( language ), output = NULL;
++    IScriptEncoder *encoder;
++    HRESULT hr;
++
++    hr = CoCreateInstance( &CLSID_Encoder, NULL, CLSCTX_INPROC_SERVER, &IID_IScriptEncoder, (void **)&encoder );
++    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx\n", hr );
++
++    hr = IScriptEncoder_EncodeScriptFile( encoder, extension, input, 0, lang, &output );
++    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx\n", hr );
++    ok_(__FILE__, line)( output && !wcscmp( output, expect ), "got %s\n", debugstr_w( output ));
++
++    IScriptEncoder_Release( encoder );
++    SysFreeString( extension );
++    SysFreeString( input );
++    SysFreeString( lang );
++    SysFreeString( output );
++}
++
++#define check_encoding_start( ext, text, expect ) check_encoding_start_( __LINE__, ext, text, expect )
++static void check_encoding_start_( int line, const WCHAR *ext, const WCHAR *text, const WCHAR *expect )
++{
++    BSTR extension = SysAllocString( ext ), input = SysAllocString( text ), output = NULL;
++    IScriptEncoder *encoder;
++    HRESULT hr;
++
++    CoCreateInstance( &CLSID_Encoder, NULL, CLSCTX_INPROC_SERVER, &IID_IScriptEncoder, (void **)&encoder );
++    hr = IScriptEncoder_EncodeScriptFile( encoder, extension, input, 0, NULL, &output );
++    ok_(__FILE__, line)( hr == S_OK, "got hr %#lx\n", hr );
++    ok_(__FILE__, line)( output && !wcsncmp( output, expect, wcslen( expect )), "got %s\n", debugstr_w( output ));
++    IScriptEncoder_Release( encoder );
++    SysFreeString( extension );
++    SysFreeString( input );
++    SysFreeString( output );
++}
++
++static void test_encoding(void)
++{
++    /* the same scripts are in the tests of jscript and vbscript, which decode them */
++    check_encoding( L".js", L"reportSuccess();", L"", L"#@~^EAAAAA==.\x7fwGMYUEm1+kd`*iAQYAAA==^#~@" );
++    check_encoding( L"js", L"\r\n\treportSuccess();\r\n", NULL, L"#@~^GQAAAA==@#@&d.\x7fwKDYUE1^+k/c#p@#@&OAYAAA==^#~@" );
++    check_encoding( L".VBS", L"Call reportSuccess()", L"", L"#@~^FAAAAA==/mVs,D\x7fwWMYU;m1+d/v#YgcAAA==^#~@" );
++    check_encoding( L".vbs", L"", L"", L"" );
++    check_encoding( L".vbs", L"@", L"", L"#@~^AgAAAA==@$QAAAAA==^#~@" );
++
++    /* more than 64 characters */
++    check_encoding( L".js", L"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", L"",
++                    L"#@~^RAAAAA==CmlCmlmllmlmClmlClmlCCmllmClmllmCClmlmlClCCmlClmClmlCCmllCCmlClmCmlCxBkAAA==^#~@" );
++
++    /* outside of ASCII; the checksum depends on the code page */
++    check_encoding_start( L".js", L"\xe4reportSuccess();", L"#@~^EQAAAA==\xe4.\x7fwGMYUEm1+kd`*i" );
++
++    /* what is before the mark stays readable */
++    check_encoding( L".js", L"// me\n//**Start Encode**reportSuccess();", L"",
++                    L"// me\n//**Start Encode**#@~^EAAAAA==.\x7fwGMYUEm1+kd`*iAQYAAA==^#~@" );
++
++    /* only the scripts of pages */
++    check_encoding( L".htm", L"<p><SCRIPT LANGUAGE=\"VBScript\">Call reportSuccess()</SCRIPT></p>", L"",
++                    L"<p><SCRIPT LANGUAGE=\"VBScript.Encode\">#@~^FAAAAA==/mVs,D\x7fwWMYU;m1+d/v#YgcAAA==^#~@</SCRIPT></p>" );
++    check_encoding( L".html", L"<script language=JavaScript defer>reportSuccess();</script>", L"",
++                    L"<script language=JScript.Encode defer>#@~^EAAAAA==.\x7fwGMYUEm1+kd`*iAQYAAA==^#~@</script>" );
++    check_encoding( L".html", L"<script>reportSuccess();</script>", L"",
++                    L"<script language=\"JScript.Encode\">#@~^EAAAAA==.\x7fwGMYUEm1+kd`*iAQYAAA==^#~@</script>" );
++    check_encoding( L".html", L"<script type='text/vbscript'>Call reportSuccess()</script>", L"",
++                    L"<script language=\"VBScript.Encode\" type='text/vbscript'>"
++                    "#@~^FAAAAA==/mVs,D\x7fwWMYU;m1+d/v#YgcAAA==^#~@</script>" );
++    check_encoding( L".html", L"<script>Call reportSuccess()</script><b>", L"VBScript",
++                    L"<script language=\"VBScript.Encode\">#@~^FAAAAA==/mVs,D\x7fwWMYU;m1+d/v#YgcAAA==^#~@</script><b>" );
++    check_encoding( L".html", L"<script language=\"PerlScript\">x</script><script src=\"a.js\"></script><scripts>x", L"",
++                    L"<script language=\"PerlScript\">x</script><script src=\"a.js\"></script><scripts>x" );
++    check_encoding( L".html", L"<b>no script</b>", L"", L"<b>no script</b>" );
++    check_encoding( L".sct", L"<script language=\"JScript\"><![CDATA[reportSuccess();]]></script>", L"",
++                    L"<script language=\"JScript.Encode\"><![CDATA[#@~^EAAAAA==.\x7fwGMYUEm1+kd`*iAQYAAA==^#~@]]></script>" );
++}
++
++static void test_interfaces(void)
++{
++    static const IID *const iids[] = { &IID_IUnknown, &IID_IDispatch, &IID_IScriptEncoder, &IID_IProvideClassInfo };
++    OLECHAR *name = (WCHAR *)L"EncodeScriptFile";
++    IProvideClassInfo *classinfo;
++    IScriptEncoder *encoder;
++    ITypeInfo *typeinfo;
++    BSTR ext, text, ret;
++    TYPEATTR *attr;
++    IUnknown *unk;
++    DISPID id;
++    CLSID clsid;
++    HRESULT hr;
++    int i;
++
++    hr = CLSIDFromProgID( L"Scripting.Encoder", &clsid );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( IsEqualGUID( &clsid, &CLSID_Encoder ), "got %s\n", debugstr_guid( &clsid ));
++
++    hr = CoCreateInstance( &CLSID_Encoder, NULL, CLSCTX_INPROC_SERVER, &IID_IScriptEncoder, (void **)&encoder );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    for (i = 0; i < ARRAY_SIZE(iids); i++)
++    {
++        hr = IScriptEncoder_QueryInterface( encoder, iids[i], (void **)&unk );
++        ok( hr == S_OK, "%d: got hr %#lx\n", i, hr );
++        IUnknown_Release( unk );
++    }
++    hr = IScriptEncoder_QueryInterface( encoder, &IID_IDispatchEx, (void **)&unk );
++    ok( hr == E_NOINTERFACE, "got hr %#lx\n", hr );
++
++    id = 1;
++    hr = IScriptEncoder_GetIDsOfNames( encoder, &IID_NULL, &name, 1, 0, &id );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( id == DISPID_VALUE, "got id %ld\n", id );
++
++    IScriptEncoder_QueryInterface( encoder, &IID_IProvideClassInfo, (void **)&classinfo );
++    hr = IProvideClassInfo_GetClassInfo( classinfo, &typeinfo );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    hr = ITypeInfo_GetTypeAttr( typeinfo, &attr );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( IsEqualGUID( &attr->guid, &CLSID_Encoder ), "got %s\n", debugstr_guid( &attr->guid ));
++    ITypeInfo_ReleaseTypeAttr( typeinfo, attr );
++    ITypeInfo_Release( typeinfo );
++    IProvideClassInfo_Release( classinfo );
++
++    ext = SysAllocString( L".exe" );
++    text = SysAllocString( L"text" );
++    ret = (BSTR)0xdeadbeef;
++    hr = IScriptEncoder_EncodeScriptFile( encoder, ext, text, 0, NULL, &ret );
++    ok( hr == CTL_E_ILLEGALFUNCTIONCALL, "got hr %#lx\n", hr );
++    ok( !ret, "got %p\n", ret );
++    SysFreeString( ext );
++    SysFreeString( text );
++    IScriptEncoder_Release( encoder );
++}
++
++START_TEST(encoder)
++{
++    CoInitialize( NULL );
++    test_interfaces();
++    test_encoding();
++    CoUninitialize();
++}
+-- 
+2.43.0
+

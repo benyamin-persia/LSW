@@ -7,11 +7,14 @@ usage: commands.py <lsw> [test...]
 LSW_TESTS is the directory with fileop64.exe and fileop32.exe.
 """
 import base64
+import contextlib
 import email
 import email.policy
 import faulthandler
 import fcntl
 import fnmatch
+import hashlib
+import hmac
 import http.server
 import io
 import os
@@ -1094,6 +1097,10 @@ class WebServer:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = 'HTTP/1.1'
+
+            def handle(self):
+                with contextlib.suppress(ConnectionError):
+                    super().handle()
 
             def answer(self, status, data=b'', **headers):
                 self.send_response(status)
@@ -5505,6 +5512,475 @@ def test_player(d):
                  r"10 2 -1\r?\n2 -1\r?\nm3u: 9 3 2 3 9 3 1 / one\s*$"), 'cscript', '//nologo', windows(d + '/events.vbs'))
 
 
+def test_dotnet(d):
+    """Classes of .NET that scripts create, like System.Collections.ArrayList"""
+    write(d + '/lists.vbs', """
+        Option Explicit
+        Dim list, x, s, table, queue, stack
+        Set list = CreateObject("System.Collections.ArrayList")
+        For Each x In Array("banana", "cherry", "apple") : list.Add x : Next
+        list.Sort
+        For Each x In list : s = s & " " & x : Next
+        WScript.Echo TypeName(list), list.Count, list(0), list.Item(2) & s
+        list.Reverse : list.Insert 1, "new" : list.Remove "apple" : list(0) = "first"
+        WScript.Echo Join(list.ToArray(), ","), list.Contains("new"), list.IndexOf("banana", 0), list.IndexOf_3("cherry")
+        On Error Resume Next
+        list.RemoveAt 9
+        WScript.Echo Hex(Err.Number), Err.Source, Len(Err.Description) > 0
+        On Error Goto 0
+
+        Set table = CreateObject("System.Collections.SortedList")
+        table.Add "b", 2 : table.Add "a", "one" : table("c") = 3.5
+        s = ""
+        For Each x In table : s = s & " " & x.Key & "=" & x.Value : Next
+        For Each x In table.Keys : s = s & " " & x : Next
+        WScript.Echo table.Count, table.GetKey(1), table.GetByIndex(1), table("a") & s
+        Set table = CreateObject("System.Collections.Hashtable")
+        table.Add "x", 1
+        WScript.Echo table.ContainsKey("x"), table.ContainsKey("y"), table.Item("x"), IsEmpty(table("y"))
+
+        Set queue = CreateObject("System.Collections.Queue")
+        queue.Enqueue "first" : queue.Enqueue 2
+        Set stack = CreateObject("System.Collections.Stack")
+        stack.Push "first" : stack.Push queue
+        WScript.Echo queue.Dequeue(), queue.Count, stack.Pop() Is queue, stack.Peek(), stack.Count
+        """)
+    write(d + '/text.vbs', """
+        Option Explicit
+        Dim utf8, bytes, name, hash, node, o, aes, text
+        Function HexText(data)
+            Dim i
+            For i = 1 To LenB(data)
+                HexText = HexText & LCase(Right("0" & Hex(AscB(MidB(data, i, 1))), 2))
+            Next
+        End Function
+        Set utf8 = CreateObject("System.Text.UTF8Encoding")
+        bytes = utf8.GetBytes_4("gr" & ChrW(252) & "n")
+        WScript.Echo UBound(bytes), HexText(bytes), utf8.GetString((bytes)) = "gr" & ChrW(252) & "n", utf8.GetByteCount_2("abc")
+        For Each name In Array("MD5CryptoServiceProvider", "SHA1Managed", "SHA256Managed", "SHA512Managed")
+            Set hash = CreateObject("System.Security.Cryptography." & name)
+            WScript.Echo name, HexText(hash.ComputeHash_2((bytes)))
+        Next
+        Set hash = CreateObject("System.Security.Cryptography.HMACSHA256")
+        hash.Key = utf8.GetBytes_4("key")
+        hash.ComputeHash_2 bytes
+        WScript.Echo "HMAC", HexText(hash.Hash)
+
+        Set node = CreateObject("Msxml2.DOMDocument").createElement("n")
+        node.dataType = "bin.base64"
+        node.nodeTypedValue = bytes
+        WScript.Echo node.text
+
+        Set aes = CreateObject("System.Security.Cryptography.RijndaelManaged")
+        aes.Key = utf8.GetBytes_4("0123456789abcdef") : aes.IV = utf8.GetBytes_4("fedcba9876543210")
+        bytes = utf8.GetBytes_4("secret message")
+        bytes = aes.CreateEncryptor().TransformFinalBlock((bytes), 0, LenB(bytes))
+        WScript.Echo HexText(bytes), utf8.GetString(aes.CreateDecryptor().TransformFinalBlock((bytes), 0, LenB(bytes)))
+
+        Set o = CreateObject("System.Text.StringBuilder")
+        o.Append_3 "text" : o.AppendFormat_4 " {0}/{1:000}", Array("a", 7) : o.Replace "text", "TEXT"
+        WScript.Echo o.ToString(), o.Length
+        Set o = CreateObject("System.IO.StringWriter")
+        o.Write_12 "one " : o.Write_5 2 : WScript.Echo o.GetStringBuilder().ToString()
+        Set o = CreateObject("System.Random")
+        text = o.Next_2(1, 7) : WScript.Echo text >= 1 And text < 7, o.Next_3(1), o.NextDouble() < 1
+        """)
+    write(d + '/list.js', """
+        var list = new ActiveXObject("System.Collections.ArrayList"), text = "";
+        list.Add(3); list.Add(1); list.Add({ name: "object" }); list.Reverse();
+        for (var e = new Enumerator(list); !e.atEnd(); e.moveNext()) text += (e.item().name || e.item()) + " ";
+        var utf8 = new ActiveXObject("System.Text.UTF8Encoding");
+        WScript.Echo(text + list.Count, new VBArray(utf8.GetBytes_4("ab")).toArray());
+        try { new ActiveXObject("System.Collections.Queue").Dequeue(); } catch (x) { WScript.Echo(x.number & 0xffff, x.message); }
+        """)
+    data = 'gr\u00fcn'.encode()
+    hashes = ''.join('%s %s\r?\n' % (name, hashlib.new(kind, data).hexdigest()) for name, kind in (
+        ('MD5CryptoServiceProvider', 'md5'), ('SHA1Managed', 'sha1'), ('SHA256Managed', 'sha256'), ('SHA512Managed', 'sha512')))
+    for host in 'cscript', 'C:\\windows\\syswow64\\cscript.exe':
+        expect(0, rx(r"ArrayList 3 apple cherry apple banana cherry\r?\nfirst,new,banana -1 2 -1\r?\n80131502 mscorlib -1\r?\n"
+                     r"3 b 2 one a=one b=2 c=3.5 a b c\r?\n-1 0 1 -1\r?\nfirst 1 -1 first 1\s*$"),
+               host, '//nologo', windows(d + '/lists.vbs'))
+        expect(0, rx(r"4 6772c3bc6e -1 3\r?\n" + hashes + "HMAC " + hmac.new(b'key', data, 'sha256').hexdigest() + r"\r?\n"
+                     r"Z3LDvG4=\r?\n121ced52ff960e4df20d1bebc9d36066 secret message\r?\nTEXT a/007 10\r?\none 2\r?\n-1 0 -1\s*$"),
+               host, '//nologo', windows(d + '/text.vbs'))
+        expect(0, rx(r"object 1 3 3 97,98\r?\n5385 Queue empty\.\s*$"), host, '//nologo', windows(d + '/list.js'))
+
+
+
+def test_automation(d):
+    """Objects for the administration: script encoder, list of networks, COM+ applications, favorites"""
+    write(d + '/encode.vbs', """
+        Dim fso, encoder, file
+        Set fso = CreateObject("Scripting.FileSystemObject")
+        Set encoder = CreateObject("Scripting.Encoder")
+        For Each file In Array("plain.vbs", "plain.js")
+            fso.CreateTextFile(Replace(Replace(file, ".vbs", ".vbe"), ".js", ".jse"), True).Write _
+                encoder.EncodeScriptFile(Mid(file, 6), fso.OpenTextFile(file).ReadAll, 0, "")
+        Next
+        WScript.Echo Left(fso.OpenTextFile("plain.vbe").ReadAll, 4), InStr(fso.OpenTextFile("plain.vbe").ReadAll, "hidden")
+        """)
+    write(d + '/plain.vbs', 'WScript.Echo "hidden text", 6 * 7, "<@&>"\r\n')
+    write(d + '/plain.js', 'var s = "hidden";\r\nWScript.Echo(s + " text", 6 * 7, "<@&>");\r\n')
+    write(d + '/networks.vbs', """
+        Option Explicit
+        Dim manager, network, connection, count
+        Set manager = GetObject("new:{DCB00C01-570F-4A9B-8D69-199FDBA5723B}")
+        For Each network In manager.GetNetworks(3)
+            If Len(network.GetName()) > 0 And network.GetCategory() >= 0 And network.GetCategory() <= 2 Then count = count + 1
+            For Each connection In network.GetNetworkConnections()
+                If connection.GetNetwork().GetName() <> network.GetName() Then WScript.Echo "wrong network"
+            Next
+        Next
+        WScript.Echo TypeName(manager), VarType(manager.IsConnected), VarType(manager.IsConnectedToInternet), count >= 0
+        """)
+    write(d + '/favorites.vbs', """
+        CreateObject("Shell.UIHelper").AddFavorite "http://lsw-commands.example/", "LSW: commands"
+        file = CreateObject("WScript.Shell").SpecialFolders("Favorites") & "\\LSW_ commands.url"
+        Set fso = CreateObject("Scripting.FileSystemObject")
+        WScript.Echo InStr(fso.OpenTextFile(file).ReadAll, "URL=http://lsw-commands.example/") > 0
+        fso.DeleteFile file
+        """)
+    write(d + '/applications.vbs', """
+        Option Explicit
+        Dim catalog, apps, app, i, components, component, roles, role, users, e
+        Set catalog = CreateObject("COMAdmin.COMAdminCatalog")
+        Set apps = catalog.GetCollection("Applications")
+        Sub RemoveTest
+            Dim i
+            apps.Populate
+            For i = apps.Count - 1 To 0 Step -1
+                If apps.Item(i).Name = "LSW commands" Then apps.Remove i
+            Next
+            apps.SaveChanges
+        End Sub
+        RemoveTest
+        Set app = apps.Add
+        app.Value("Name") = "LSW commands" : app.Value("Activation") = 0 : app.Value("ShutdownAfter") = "5"
+        WScript.Echo app.Value("ID") = app.Key, apps.SaveChanges, apps.SaveChanges
+        catalog.ImportComponent "LSW commands", "Scripting.Dictionary"
+        Set components = apps.GetCollection("Components", app.Key)
+        components.Populate
+        For Each component In components
+            component.Value("Transaction") = 3
+            WScript.Echo component.Name, component.Value("ApplicationID") = app.Key
+        Next
+        components.SaveChanges
+        components.Populate
+        WScript.Echo components.Count, components.Item(0).Value("JustInTimeActivation"), components.Item(0).Value("Synchronization")
+
+        Set roles = apps.GetCollection("Roles", app.Key)
+        Set role = roles.Add : role.Value("Name") = "Readers" : roles.SaveChanges
+        Set users = roles.GetCollection("UsersInRole", role.Key)
+        users.Add.Value("User") = "DOMAIN\\someone" : users.SaveChanges
+        Set users = catalog.GetCollectionByQuery("UsersInRole", Array(app.Key, "Readers"))
+        users.Populate : WScript.Echo users.Count, users.Item(0).Name
+
+        On Error Resume Next
+        catalog.InstallComponent "LSW commands", "c:\\missing\\file.dll", "", ""
+        WScript.Echo Hex(Err.Number), Len(Err.Description) > 0
+        Set e = catalog.GetCollection("ErrorInfo") : e.Populate
+        WScript.Echo e.Count, Hex(e.Item(0).Value("ErrorCode")), e.Item(0).Value("MajorRef")
+        On Error Goto 0
+        RemoveTest
+        apps.Populate
+        For Each app In apps : WScript.Echo app.Name, app.Value("IsSystem") : Next
+        WScript.Echo TypeName(CreateObject("Scripting.Dictionary"))
+        """)
+    for cscript in 'cscript', 'C:\\windows\\syswow64\\cscript.exe':
+        expect(0, '#@~^ 0\n', cscript, '/nologo', 'encode.vbs', cwd=d)
+        expect(0, 'hidden text 42 <@&>\n', cscript, '/nologo', 'plain.vbe', cwd=d)
+        expect(0, 'hidden text 42 <@&>\n', cscript, '/nologo', 'plain.jse', cwd=d)
+        expect(0, 'INetworkListManager 11 11 -1\n', cscript, '/nologo', 'networks.vbs', cwd=d)
+        expect(0, '-1\n', cscript, '/nologo', 'favorites.vbs', cwd=d)
+        expect(0, '-1 1 0\nScripting.Dictionary -1\n1 -1 3\n1 DOMAIN\\someone\n80110401 -1\n'
+                  '1 80110424 c:\\missing\\file.dll\nSystem Application -1\nDictionary\n',
+               cscript, '/nologo', 'applications.vbs', cwd=d)
+
+
+
+class UpnpDevice:
+    """A device for UPnP control points on 127.0.0.1, with a player as embedded device"""
+    udn, player = 'uuid:5b9ba5a4-0c6e-4d5a-9f2e-1f0c1e0a0001', 'uuid:5b9ba5a4-0c6e-4d5a-9f2e-1f0c1e0a0002'
+    type, player_type = 'urn:schemas-upnp-org:device:Basic:1', 'urn:example-com:device:Player:2'
+    service_type = 'urn:example-com:service:Volume:1'
+
+    def __init__(self, location='http://127.0.0.1:%d/desc.xml'):
+        device = self
+        self.volume, self.requests, self.subscribers, self.location = 20, [], {}, location
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def handle(self):
+                with contextlib.suppress(ConnectionError):
+                    super().handle()
+
+            def answer(self, status, body=b'', **headers):
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                pages = {'/desc.xml': device.description, '/volume/scpd.xml': device.scpd}
+                self.answer(200, pages[self.path]().encode()) if self.path in pages else self.answer(404)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length'])).decode()
+                device.requests.append((self.path, self.headers['SOAPACTION'], body))
+                self.answer(*device.control(self.headers['SOAPACTION'].strip('"'), body))
+
+            def do_SUBSCRIBE(self):
+                if self.headers['SID'] in device.subscribers:
+                    return self.answer(200, SID=self.headers['SID'], TIMEOUT='Second-1800')
+                sid = 'uuid:subscription-%d' % (len(device.subscribers) + 1)
+                device.subscribers[sid] = [self.headers['CALLBACK'].strip('<>'), 0]
+                self.answer(200, SID=sid, TIMEOUT='Second-1800')
+                threading.Thread(target=device.notify, args=(sid,)).start()
+
+            def do_UNSUBSCRIBE(self):
+                self.answer(200 if device.subscribers.pop(self.headers['SID'], None) else 412)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.daemon_threads = True
+        self.ssdp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.ssdp.settimeout(0.2)
+        self.ssdp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.ssdp.bind(('', 1900))
+        self.ssdp.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton('239.255.255.250') + socket.inet_aton('127.0.0.1'))
+        self.ssdp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton('127.0.0.1'))
+        self.targets = [('upnp:rootdevice', self.udn), (self.udn, self.udn), (self.type, self.udn),
+                        (self.player, self.player), (self.player_type, self.player), (self.service_type, self.player)]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.closing = False
+        self.thread = threading.Thread(target=self.answer_searches, daemon=True)
+        self.thread.start()
+
+    def url(self):
+        return self.location % self.server.server_port if '%d' in self.location else self.location
+
+    def message(self, start, header, target, udn, more=''):
+        usn = udn if target == udn else udn + '::' + target
+        return (start + '\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: %s\r\n%s: %s\r\nUSN: %s\r\n%s\r\n'
+                % (self.url(), header, target, usn, more)).encode()
+
+    def answer_searches(self):
+        while not self.closing:
+            try:
+                data, address = self.ssdp.recvfrom(2048)
+            except TimeoutError:
+                continue
+            if not data.startswith(b'M-SEARCH * HTTP/1.1') or not re.search(rb'(?im)^man: *"ssdp:discover"', data):
+                continue
+            wanted = re.search(rb'(?im)^st: *(.*?)\r', data).group(1).decode()
+            for target, udn in self.targets:
+                base, _, version = target.rpartition(':')
+                older = wanted.startswith(base + ':') and target.startswith('urn:') and wanted[len(base) + 1:] <= version
+                if wanted in (target, 'ssdp:all') or older:
+                    self.ssdp.sendto(self.message('HTTP/1.1 200 OK', 'ST', target if wanted == 'ssdp:all' else wanted, udn), address)
+
+    def announce(self, kind):
+        for target, udn in self.targets:
+            self.ssdp.sendto(self.message('NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900', 'NT', target, udn, 'NTS: ssdp:%s\r\n' % kind),
+                             ('239.255.255.250', 1900))
+
+    def description(self):
+        return """<?xml version="1.0"?>
+            <root xmlns="urn:schemas-upnp-org:device-1-0"><specVersion><major>1</major><minor>0</minor></specVersion><device>
+            <deviceType>%s</deviceType><friendlyName>Test &amp; more \u00fc</friendlyName><manufacturer>LSW</manufacturer>
+            <modelDescription>For tests</modelDescription><modelName>Model</modelName><modelNumber>7</modelNumber>
+            <UDN>%s</UDN><presentationURL>/index.html</presentationURL>
+            <iconList><icon><mimetype>image/png</mimetype><width>48</width><height>48</height><depth>24</depth><url>/large.png</url></icon>
+            <icon><mimetype>image/png</mimetype><width>16</width><height>16</height><depth>24</depth><url>small.png</url></icon></iconList>
+            <deviceList><device><deviceType>%s</deviceType><friendlyName>Player</friendlyName><manufacturer>LSW</manufacturer>
+            <modelName>Player</modelName><UDN>%s</UDN><serviceList><service><serviceType>%s</serviceType>
+            <serviceId>urn:example-com:serviceId:Volume</serviceId><SCPDURL>/volume/scpd.xml</SCPDURL><controlURL>/volume/control</controlURL>
+            <eventSubURL>/volume/events</eventSubURL></service></serviceList></device></deviceList></device></root>""" % (
+                self.type, self.udn, self.player_type, self.player, self.service_type)
+
+    def scpd(self):
+        def argument(name, direction, variable, more=''):
+            return '<argument><name>%s</name><direction>%s</direction>%s<relatedStateVariable>%s</relatedStateVariable></argument>' % (
+                name, direction, more, variable)
+        return """<?xml version="1.0"?><scpd xmlns="urn:schemas-upnp-org:service-1-0"><actionList>
+            <action><name>SetVolume</name><argumentList>%s%s%s</argumentList></action>
+            <action><name>Echo</name><argumentList>%s%s</argumentList></action><action><name>Mute</name></action></actionList>
+            <serviceStateTable><stateVariable sendEvents="yes"><name>Volume</name><dataType>ui2</dataType></stateVariable>
+            <stateVariable sendEvents="no"><name>Text</name><dataType>string</dataType></stateVariable>
+            <stateVariable sendEvents="no"><name>Loud</name><dataType>boolean</dataType></stateVariable></serviceStateTable></scpd>""" % (
+                argument('New', 'in', 'Volume'), argument('Old', 'out', 'Volume', '<retval/>'), argument('Loud', 'out', 'Loud'),
+                argument('In', 'in', 'Text'), argument('Out', 'out', 'Text'))
+
+    def control(self, action, body):
+        service, action = action.split('#')
+        values = dict(re.findall(r'<(?:u:)?(\w+)>([^<]*)</', body))
+        if action == 'QueryStateVariable':
+            result = {'return': 'a &lt;b&gt;' if values['varName'] == 'Text' else 'yes'}
+        elif action == 'SetVolume' and int(values['New']) <= 100:
+            result = {'Old': self.volume, 'Loud': int(int(values['New']) > 50)}
+            self.volume = int(values['New'])
+            for sid in list(self.subscribers):
+                threading.Thread(target=self.notify, args=(sid,)).start()
+        elif action == 'Echo':
+            result = {'Out': values['In']}
+        else:
+            code, text = (601, 'Too loud') if action == 'SetVolume' else (501, 'Action Failed')
+            return 500, ('<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Client</faultcode>'
+                         '<faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>%d'
+                         '</errorCode><errorDescription>%s</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>' % (code, text)).encode()
+        return 200, ('<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:%sResponse xmlns:u="%s">%s</u:%sResponse></s:Body>'
+                     '</s:Envelope>' % (action, service, ''.join('<%s>%s</%s>' % (n, v, n) for n, v in result.items()), action)).encode()
+
+    def notify(self, sid):
+        if sid not in self.subscribers:
+            return
+        url, seq = self.subscribers[sid]
+        self.subscribers[sid][1] += 1
+        host, _, path = url.partition('//')[2].partition('/')
+        body = ('<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><Volume>%d</Volume></e:property></e:propertyset>' % self.volume).encode()
+        with socket.create_connection((host.split(':')[0], int(host.split(':')[1])), 10) as s:
+            s.sendall(('NOTIFY /%s HTTP/1.1\r\nHOST: %s\r\nCONTENT-TYPE: text/xml\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: %s\r\n'
+                       'SEQ: %d\r\nContent-Length: %d\r\n\r\n' % (path, host, sid, seq, len(body))).encode() + body)
+            self.requests.append(('NOTIFY', sid, s.recv(4096).decode().split('\r\n')[0]))
+
+    def close(self):
+        self.closing = True
+        self.thread.join()
+        self.ssdp.close()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_upnp(d):
+    """Finding and controlling devices with UPnP.UPnPDeviceFinder and UPnP.DescriptionDocument"""
+    write(d + '/find.vbs', """
+        Option Explicit
+        Dim finder, devices, device, child, service, result, args, noArgs(0), out, count
+        Set finder = CreateObject("UPnP.UPnPDeviceFinder")
+        Set devices = finder.FindByType(WScript.Arguments(0), 0)
+        For Each device In devices
+            If device.UniqueDeviceName = "%s" Or device.UniqueDeviceName = "%s" Then
+                count = count + 1
+                WScript.Echo device.FriendlyName, device.Type, device.IsRootDevice, device.HasChildren, device.Services.Count
+            End If
+        Next
+        WScript.Echo count
+        """ % (UpnpDevice.udn, UpnpDevice.player))
+    write(d + '/control.vbs', """
+        Option Explicit
+        Dim device, service, result, out, args(1), noArgs(0)
+        Set device = CreateObject("UPnP.UPnPDeviceFinder").FindByUDN("%s")
+        WScript.Echo device.PresentationURL, device.IconURL("image/png", 16, 16, 24), device.IconURL("image/png", 64, 64, 24)
+        Set device = device.Children("%s")
+        WScript.Echo device.ParentDevice.ModelNumber, device.RootDevice.Children.Count, "[" & device.ModelNumber & "]"
+        Set service = device.Services("urn:example-com:serviceId:Volume")
+        WScript.Echo service.Id, service.ServiceTypeIdentifier, service.QueryStateVariable("Text"), service.QueryStateVariable("Loud")
+        args(0) = 70
+        result = service.InvokeAction("SetVolume", args, out)
+        WScript.Echo result, UBound(out), out(0), VarType(out(0)), service.LastTransportStatus
+        args(0) = "<&> \u00e4\u20ac"
+        service.InvokeAction "Echo", args, out
+        WScript.Echo out(0) = args(0)
+        On Error Resume Next
+        args(0) = 170 : service.InvokeAction "SetVolume", args, out : WScript.Echo Hex(Err.Number), Err.Description, service.LastTransportStatus
+        args(0) = 70000 : service.InvokeAction "SetVolume", args, out : WScript.Echo Hex(Err.Number)
+        service.InvokeAction "Mute", noArgs, noArgs : WScript.Echo Hex(Err.Number), Err.Description
+        service.InvokeAction "None", noArgs, noArgs : WScript.Echo Hex(Err.Number)
+        service.QueryStateVariable "None" : WScript.Echo Hex(Err.Number)
+        """ % (UpnpDevice.udn, UpnpDevice.player))
+    write(d + '/events.vbs', """
+        Option Explicit
+        Dim finder, search, service, args(0), out, i, log
+        Sub Changed(kind, service, name, value)
+            log = log & kind & " " & service.Id & " " & name & " " & value & vbLf
+        End Sub
+        Sub Found(device, udn, kind)
+            If kind = 2 Then
+                log = log & "complete" & vbLf
+            ElseIf udn = "%s" Then
+                log = log & kind & " " & udn & vbLf
+                If kind = 0 Then
+                    Set service = device.Services("urn:example-com:serviceId:Volume")
+                    service.AddCallback GetRef("Changed")
+                End If
+            End If
+        End Sub
+        Function WaitFor(text)
+            For i = 1 To 200
+                If InStr(log, text) > 0 Then Exit For
+                WScript.Sleep 50
+            Next
+            WScript.Echo i <= 200, text
+        End Function
+        Set finder = CreateObject("UPnP.UPnPDeviceFinder")
+        search = finder.CreateAsyncFind("%s", 0, GetRef("Found"))
+        finder.StartAsyncFind search
+        WaitFor "0 uuid:"
+        WaitFor "Volume Volume 20"
+        args(0) = 33 : service.InvokeAction "SetVolume", args, out
+        WaitFor "Volume Volume 33"
+        WScript.Echo service.QueryStateVariable("Volume")
+        WaitFor "complete"
+        CreateObject("Scripting.FileSystemObject").CreateTextFile("ready").Close
+        WaitFor "1 uuid:"
+        finder.CancelAsyncFind search
+        """ % (UpnpDevice.player, 'urn:example-com:device:Player:1'))
+    write(d + '/document.vbs', """
+        Option Explicit
+        Dim document, i, result
+        Sub Loaded(hr)
+            result = Hex(hr)
+        End Sub
+        Set document = CreateObject("UPnP.DescriptionDocument")
+        document.Load WScript.Arguments(0) & "/desc.xml"
+        WScript.Echo document.ReadyState, document.LoadResult, document.RootDevice.Description, document.DeviceByUDN("%s").FriendlyName
+        document.LoadAsync WScript.Arguments(0) & "/missing.xml", GetRef("Loaded")
+        For i = 1 To 200 : If IsEmpty(result) Then WScript.Sleep 50
+        Next
+        WScript.Echo result, Hex(document.LoadResult), document.ReadyState
+        On Error Resume Next
+        document.Load WScript.Arguments(0) & "/volume/scpd.xml" : WScript.Echo Hex(Err.Number)
+        """ % UpnpDevice.player)
+
+    for cscript in 'cscript', 'C:\\windows\\syswow64\\cscript.exe':
+        device = UpnpDevice()
+        root = 'Test & more \u00fc %s -1 -1 0\n' % device.type
+        player = 'Player %s 0 0 1\n' % device.player_type
+        expect(0, root + '1\n', cscript, '/nologo', 'find.vbs', 'upnp:rootdevice', cwd=d)
+        expect(0, player + '1\n', cscript, '/nologo', 'find.vbs', device.service_type, cwd=d)
+        expect(0, 'http://127.0.0.1:{0}/index.html http://127.0.0.1:{0}/small.png http://127.0.0.1:{0}/large.png\n7 1 []\n'
+                  'urn:example-com:serviceId:Volume {1} a <b> -1\n20 0 -1 11 200\n-1\n80040301 Too loud 500\n80040208\n'
+                  '80040210 Action Failed\n80040207\n80040213\n'.format(device.server.server_port, device.service_type),
+               cscript, '/nologo', 'control.vbs', cwd=d)
+        expect(0, '4 0 For tests Player\n80004005 80004005 4\n80040200\n', cscript, '/nologo', 'document.vbs',
+               'http://127.0.0.1:%d' % device.server.server_port, cwd=d)
+
+        device.volume, device.requests = 20, []
+
+        def leave():
+            for i in range(300):
+                if os.path.exists(d + '/ready'):
+                    device.announce('byebye')
+                    return
+                time.sleep(0.05)
+        threading.Thread(target=leave).start()
+        expect(0, '-1 0 uuid:\n-1 Volume Volume 20\n-1 Volume Volume 33\n33\n-1 complete\n-1 1 uuid:\n', cscript, '/nologo', 'events.vbs', cwd=d)
+        os.unlink(d + '/ready')
+        answers = [r[2] for r in device.requests if r[0] == 'NOTIFY']
+        check(answers == ['HTTP/1.1 200 OK'] * 2, 'answers to events: %r' % answers)
+        device.close()
+
+    # descriptions only come from the computer that announces the device
+    for location in 'http://127.0.0.2:%d/desc.xml', 'http://localhost:%d/desc.xml', 'file:///c:/desc.xml':
+        device = UpnpDevice(location)
+        expect(0, '\n', 'cscript', '/nologo', 'find.vbs', device.type, cwd=d)
+        device.close()
+
 def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
@@ -5513,7 +5989,7 @@ def main():
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
                              'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet', 'mail', 'discs', 'certificates',
-                             'pictures', 'player']
+                             'pictures', 'player', 'dotnet', 'automation', 'upnp']
     for name in names:
         test = globals()['test_' + name]
         before = failures

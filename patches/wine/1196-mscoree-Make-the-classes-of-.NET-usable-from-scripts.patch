@@ -1,0 +1,3472 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 22:20:51 +0000
+Subject: [PATCH] mscoree: Make the classes of .NET usable from scripts.
+
+Mono's wrappers for managed objects have an IDispatch without a working
+Invoke(), and don't know the names of overloads like "GetBytes_4". Put own
+methods into them, with the same names, default members and enumerators as
+.NET Framework. The classes of mscorlib that scripts use are registered now,
+and an assembly is loaded by its name if there's no file for it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/mscoree/Makefile.in       |    1 +
+ dlls/mscoree/corruntimehost.c  |  107 +-
+ dlls/mscoree/dispatch.c        | 2034 ++++++++++++++++++++++++++++++++
+ dlls/mscoree/metahost.c        |    5 +
+ dlls/mscoree/mscoree_main.c    |  130 +-
+ dlls/mscoree/mscoree_private.h |    4 +
+ dlls/mscoree/tests/Makefile.in |    3 +-
+ dlls/mscoree/tests/comtest.c   |    2 -
+ dlls/mscoree/tests/dispatch.c  |  827 +++++++++++++
+ dlls/mscoree/tests/dispatch.cs |  101 ++
+ dlls/mscoree/tests/resource.rc |    3 +
+ 11 files changed, 3192 insertions(+), 25 deletions(-)
+ create mode 100644 dlls/mscoree/dispatch.c
+ create mode 100644 dlls/mscoree/tests/dispatch.c
+ create mode 100644 dlls/mscoree/tests/dispatch.cs
+
+diff --git a/dlls/mscoree/Makefile.in b/dlls/mscoree/Makefile.in
+index 0e97e78c..7bdd7042 100644
+--- a/dlls/mscoree/Makefile.in
++++ b/dlls/mscoree/Makefile.in
+@@ -8,6 +8,7 @@ SOURCES = \
+ 	config.c \
+ 	cordebug.c \
+ 	corruntimehost.c \
++	dispatch.c \
+ 	metadata.c \
+ 	metahost.c \
+ 	mscoree_classes.idl \
+diff --git a/dlls/mscoree/corruntimehost.c b/dlls/mscoree/corruntimehost.c
+index 394bf663..e7220376 100644
+--- a/dlls/mscoree/corruntimehost.c
++++ b/dlls/mscoree/corruntimehost.c
+@@ -1042,7 +1042,10 @@ HRESULT RuntimeHost_GetIUnknownForObject(RuntimeHost *This, MonoObject *obj,
+         NULL, (void**)&obj, 1, &result);
+ 
+     if (SUCCEEDED(hr))
++    {
+         *ppUnk = *(IUnknown**)mono_object_unbox(result);
++        if (*ppUnk) init_managed_dispatch(*ppUnk);
++    }
+     else
+         *ppUnk = NULL;
+ 
+@@ -1706,6 +1709,39 @@ end:
+ 
+ #define CHARS_IN_GUID 39
+ 
++/* Loads an assembly that the runtime finds by its name. */
++static MonoImage *get_named_image(const WCHAR *name)
++{
++    MonoAssemblyName* (CDECL *mono_assembly_name_new)(const char *name);
++    void (CDECL *mono_assembly_name_free)(MonoAssemblyName *name);
++    MonoAssembly* (CDECL *mono_assembly_load)(MonoAssemblyName *name, const char *basedir, MonoImageOpenStatus *status);
++    MonoImageOpenStatus status;
++    MonoAssemblyName *aname;
++    MonoAssembly *assembly;
++    char *nameA;
++
++    if (!wcsnicmp(name, L"mscorlib,", 9) || !wcsicmp(name, L"mscorlib"))
++        return mono_get_corlib();
++
++    mono_assembly_name_new = get_mono_function("mono_assembly_name_new");
++    mono_assembly_name_free = get_mono_function("mono_assembly_name_free");
++    mono_assembly_load = get_mono_function("mono_assembly_load");
++    if (!mono_assembly_name_new || !mono_assembly_name_free || !mono_assembly_load) return NULL;
++
++    if (!(nameA = WtoA(name))) return NULL;
++    aname = mono_assembly_name_new(nameA);
++    free(nameA);
++    if (!aname) return NULL;
++    assembly = mono_assembly_load(aname, NULL, &status);
++    mono_assembly_name_free(aname);
++    if (!assembly)
++    {
++        WARN("Cannot load assembly %s, status=%i\n", debugstr_w(name), status);
++        return NULL;
++    }
++    return mono_assembly_get_image(assembly);
++}
++
+ HRESULT create_monodata(REFCLSID clsid, LPVOID *ppObj)
+ {
+     static const WCHAR wszFileSlash[] = L"file:///";
+@@ -1725,6 +1761,8 @@ HRESULT create_monodata(REFCLSID clsid, LPVOID *ppObj)
+     WCHAR codebase[MAX_PATH + 8];
+     WCHAR classname[350], subkeyName[256];
+     WCHAR filename[MAX_PATH];
++    WCHAR assemblyname[MAX_PATH + 8] = L"";
++    WCHAR version[MAX_PATH] = L"";
+     DWORD dwBufLen;
+ 
+     lstrcpyW(path, wszCLSIDSlash);
+@@ -1810,8 +1848,6 @@ HRESULT create_monodata(REFCLSID clsid, LPVOID *ppObj)
+             CloseHandle(file);
+         else
+         {
+-            WCHAR assemblyname[MAX_PATH + 8];
+-
+             hr = CLASS_E_CLASSNOTAVAILABLE;
+             WARN("CodeBase value cannot be found, trying Assembly.\n");
+             /* get the last subkey of InprocServer32 */
+@@ -1830,6 +1866,8 @@ HRESULT create_monodata(REFCLSID clsid, LPVOID *ppObj)
+                     goto cleanup;
+                 dwBufLen = sizeof( assemblyname );
+                 res = RegGetValueW(subkey, NULL, L"Assembly", RRF_RT_REG_SZ, NULL, assemblyname, &dwBufLen);
++                dwBufLen = sizeof( version );
++                if (RegGetValueW(subkey, NULL, L"RuntimeVersion", RRF_RT_REG_SZ, NULL, version, &dwBufLen)) version[0] = 0;
+                 RegCloseKey(subkey);
+                 if (res != ERROR_SUCCESS)
+                     goto cleanup;
+@@ -1840,6 +1878,8 @@ HRESULT create_monodata(REFCLSID clsid, LPVOID *ppObj)
+                 res = RegGetValueW(key, NULL, L"Assembly", RRF_RT_REG_SZ, NULL, assemblyname, &dwBufLen);
+                 if (res != ERROR_SUCCESS)
+                     goto cleanup;
++                dwBufLen = sizeof( version );
++                if (RegGetValueW(key, NULL, L"RuntimeVersion", RRF_RT_REG_SZ, NULL, version, &dwBufLen)) version[0] = 0;
+             }
+ 
+             hr = get_file_from_strongname(assemblyname, filename, MAX_PATH);
+@@ -1859,10 +1899,13 @@ HRESULT create_monodata(REFCLSID clsid, LPVOID *ppObj)
+                 *(ns+1) = '\0';
+ 
+                 ns = wcschr(assemblyname, ',');
+-                *(ns) = '\0';
++                if (ns) *ns = 0;
+                 lstrcatW(filename, assemblyname);
+-                *(ns) = '.';
++                if (ns) *ns = ',';
+                 lstrcatW(filename, L".dll");
++
++                /* The assemblies of the runtime itself are only known by their name. */
++                if (GetFileAttributesW(filename) == INVALID_FILE_ATTRIBUTES) filename[0] = 0;
+             }
+         }
+     }
+@@ -1878,8 +1921,17 @@ HRESULT create_monodata(REFCLSID clsid, LPVOID *ppObj)
+ 
+     *ppObj = NULL;
+ 
++    if (filename[0] && GetFileAttributesW(filename) == INVALID_FILE_ATTRIBUTES)
++    {
++        WARN("%s not found\n", debugstr_w(filename));
++        hr = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
++        goto cleanup;
++    }
+ 
+-    hr = get_runtime_info(filename, NULL, NULL, NULL, 0, 0, FALSE, &info);
++    if (filename[0])
++        hr = get_runtime_info(filename, NULL, NULL, NULL, 0, 0, FALSE, &info);
++    else
++        hr = get_runtime_info(NULL, version[0] ? version : L"v4.0.30319", NULL, NULL, 0, RUNTIME_INFO_UPGRADE_VERSION, FALSE, &info);
+     if (SUCCEEDED(hr))
+     {
+         hr = ICLRRuntimeInfo_GetRuntimeHost(info, &host);
+@@ -1891,7 +1943,8 @@ HRESULT create_monodata(REFCLSID clsid, LPVOID *ppObj)
+         {
+             MonoImage *image;
+             MonoClass *klass;
+-            MonoObject *result;
++            MonoObject *result, *unused;
++            MonoMethod *constructor;
+             MonoDomain *prev_domain;
+             MonoImageOpenStatus status;
+             IUnknown *unk = NULL;
+@@ -1903,17 +1956,25 @@ HRESULT create_monodata(REFCLSID clsid, LPVOID *ppObj)
+ 
+             prev_domain = mono_threads_attach_coop(domain, &attach_cookie);
+ 
+-            filenameA = WtoA(filename);
+-            assembly = mono_assembly_open(filenameA, &status);
+-            free(filenameA);
+-            if (!assembly)
++            if (filename[0])
++            {
++                filenameA = WtoA(filename);
++                assembly = mono_assembly_open(filenameA, &status);
++                free(filenameA);
++                if (!assembly)
++                {
++                    ERR("Cannot open assembly %s, status=%i\n", debugstr_w(filename), status);
++                    mono_threads_detach_coop(prev_domain, &attach_cookie);
++                    goto cleanup;
++                }
++                image = mono_assembly_get_image(assembly);
++            }
++            else if (!(image = get_named_image(assemblyname)))
+             {
+-                ERR("Cannot open assembly %s, status=%i\n", debugstr_w(filename), status);
++                hr = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+                 mono_threads_detach_coop(prev_domain, &attach_cookie);
+                 goto cleanup;
+             }
+-
+-            image = mono_assembly_get_image(assembly);
+             if (!image)
+             {
+                 ERR("Couldn't get assembly image\n");
+@@ -1923,9 +1984,9 @@ HRESULT create_monodata(REFCLSID clsid, LPVOID *ppObj)
+ 
+             classA = WtoA(classname);
+             ns = strrchr(classA, '.');
+-            *ns = '\0';
++            if (ns) *ns = '\0';
+ 
+-            klass = mono_class_from_name(image, classA, ns+1);
++            klass = mono_class_from_name(image, ns ? classA : "", ns ? ns+1 : classA);
+             free(classA);
+             if (!klass)
+             {
+@@ -1938,17 +1999,23 @@ HRESULT create_monodata(REFCLSID clsid, LPVOID *ppObj)
+              * Use the default constructor for the .NET class.
+              */
+             result = mono_object_new(domain, klass);
+-            mono_runtime_object_init(result);
++            constructor = mono_class_get_method_from_name(klass, ".ctor", 0);
++            hr = constructor ? RuntimeHost_DoInvoke(host, ".ctor", constructor, result, NULL, &unused) : COR_E_MISSINGMEMBER;
+ 
+-            hr = RuntimeHost_GetIUnknownForObject(host, result, &unk);
+             if (SUCCEEDED(hr))
+             {
+-                hr = IUnknown_QueryInterface(unk, &IID_IUnknown, ppObj);
++                hr = RuntimeHost_GetIUnknownForObject(host, result, &unk);
++                if (SUCCEEDED(hr))
++                {
++                    hr = IUnknown_QueryInterface(unk, &IID_IUnknown, ppObj);
+ 
+-                IUnknown_Release(unk);
++                    IUnknown_Release(unk);
++                }
++                else
++                    hr = CLASS_E_CLASSNOTAVAILABLE;
+             }
+             else
+-                hr = CLASS_E_CLASSNOTAVAILABLE;
++                WARN("Constructor of %s failed, hr=%#lx\n", debugstr_w(classname), hr);
+ 
+             mono_threads_detach_coop(prev_domain, &attach_cookie);
+         }
+diff --git a/dlls/mscoree/dispatch.c b/dlls/mscoree/dispatch.c
+new file mode 100644
+index 00000000..26400af9
+--- /dev/null
++++ b/dlls/mscoree/dispatch.c
+@@ -0,0 +1,2034 @@
++/*
++ * IDispatch of managed objects
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The wrappers that Mono makes for managed objects have an IDispatch, but its Invoke() isn't implemented and the names
++ * of overloaded methods aren't known to it. Their vtables are in writable memory and belong to one interface of one
++ * object each, so the missing methods are put into them here. QueryInterface() is replaced as well, because other
++ * interfaces of the object are only made when somebody asks for them. */
++
++#define COBJMACROS
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winreg.h"
++#include "ole2.h"
++#include "oleauto.h"
++#include "objbase.h"
++#include "corhdr.h"
++#include "cordebug.h"
++#include "metahost.h"
++
++#include "wine/list.h"
++
++#include "mscoree_private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL( mscoree );
++
++typedef struct _MonoArray MonoArray;
++typedef struct _MonoProperty MonoProperty;
++typedef struct _MonoClassField MonoClassField;
++typedef struct _MonoMethodSignature MonoMethodSignature;
++typedef struct _MonoCustomAttrInfo MonoCustomAttrInfo;
++
++#define MONO_FUNCTIONS \
++    X(char *, mono_array_addr_with_size, (MonoArray *, int, ULONG_PTR)) \
++    X(MonoClass *, mono_array_class_get, (MonoClass *, UINT)) \
++    X(ULONG_PTR, mono_array_length, (MonoArray *)) \
++    X(MonoArray *, mono_array_new, (MonoDomain *, MonoClass *, ULONG_PTR)) \
++    X(MonoArray *, mono_array_new_full, (MonoDomain *, MonoClass *, ULONG_PTR *, INT_PTR *)) \
++    X(MonoType *, mono_class_enum_basetype, (MonoClass *)) \
++    X(MonoClass *, mono_class_get_element_class, (MonoClass *)) \
++    X(MonoClassField *, mono_class_get_field_from_name, (MonoClass *, const char *)) \
++    X(MonoClassField *, mono_class_get_fields, (MonoClass *, void **)) \
++    X(UINT, mono_class_get_flags, (MonoClass *)) \
++    X(MonoClass *, mono_class_get_interfaces, (MonoClass *, void **)) \
++    X(MonoMethod *, mono_class_get_methods, (MonoClass *, void **)) \
++    X(const char *, mono_class_get_name, (MonoClass *)) \
++    X(MonoClass *, mono_class_get_parent, (MonoClass *)) \
++    X(MonoProperty *, mono_class_get_properties, (MonoClass *, void **)) \
++    X(int, mono_class_get_rank, (MonoClass *)) \
++    X(MonoType *, mono_class_get_type, (MonoClass *)) \
++    X(INT, mono_class_is_enum, (MonoClass *)) \
++    X(INT, mono_class_is_valuetype, (MonoClass *)) \
++    X(int, mono_class_value_size, (MonoClass *, UINT *)) \
++    X(void, mono_custom_attrs_free, (MonoCustomAttrInfo *)) \
++    X(MonoCustomAttrInfo *, mono_custom_attrs_from_class, (MonoClass *)) \
++    X(MonoCustomAttrInfo *, mono_custom_attrs_from_field, (MonoClass *, MonoClassField *)) \
++    X(MonoCustomAttrInfo *, mono_custom_attrs_from_method, (MonoMethod *)) \
++    X(MonoCustomAttrInfo *, mono_custom_attrs_from_property, (MonoClass *, MonoProperty *)) \
++    X(MonoObject *, mono_custom_attrs_get_attr, (MonoCustomAttrInfo *, MonoClass *)) \
++    X(INT, mono_custom_attrs_has_attr, (MonoCustomAttrInfo *, MonoClass *)) \
++    X(UINT, mono_field_get_flags, (MonoClassField *)) \
++    X(const char *, mono_field_get_name, (MonoClassField *)) \
++    X(MonoObject *, mono_field_get_object, (MonoDomain *, MonoClass *, MonoClassField *)) \
++    X(MonoType *, mono_field_get_type, (MonoClassField *)) \
++    X(MonoObject *, mono_field_get_value_object, (MonoDomain *, MonoClassField *, MonoObject *)) \
++    X(void, mono_gc_wbarrier_set_arrayref, (MonoArray *, void *, MonoObject *)) \
++    X(void, mono_gchandle_free, (UINT)) \
++    X(MonoObject *, mono_gchandle_get_target, (UINT)) \
++    X(UINT, mono_gchandle_new, (MonoObject *, INT)) \
++    X(INT, mono_metadata_signature_equal, (MonoMethodSignature *, MonoMethodSignature *)) \
++    X(MonoClass *, mono_method_get_class, (MonoMethod *)) \
++    X(UINT, mono_method_get_flags, (MonoMethod *, UINT *)) \
++    X(void *, mono_method_get_generic_container, (MonoMethod *)) \
++    X(const char *, mono_method_get_name, (MonoMethod *)) \
++    X(MonoObject *, mono_method_get_object, (MonoDomain *, MonoMethod *, MonoClass *)) \
++    X(MonoMethodSignature *, mono_method_signature, (MonoMethod *)) \
++    X(MonoClass *, mono_object_get_class, (MonoObject *)) \
++    X(MonoObject *, mono_object_isinst, (MonoObject *, MonoClass *)) \
++    X(MonoMethod *, mono_property_get_get_method, (MonoProperty *)) \
++    X(const char *, mono_property_get_name, (MonoProperty *)) \
++    X(MonoMethod *, mono_property_get_set_method, (MonoProperty *)) \
++    X(UINT, mono_signature_get_param_count, (MonoMethodSignature *)) \
++    X(MonoType *, mono_signature_get_params, (MonoMethodSignature *, void **)) \
++    X(MonoType *, mono_signature_get_return_type, (MonoMethodSignature *)) \
++    X(WCHAR *, mono_string_chars, (MonoString *)) \
++    X(int, mono_string_length, (MonoString *)) \
++    X(MonoString *, mono_string_new_utf16, (MonoDomain *, const WCHAR *, INT)) \
++    X(MonoObject *, mono_type_get_object, (MonoDomain *, MonoType *)) \
++    X(int, mono_type_get_type, (MonoType *)) \
++    X(INT, mono_type_is_byref, (MonoType *)) \
++    X(MonoObject *, mono_value_box, (MonoDomain *, MonoClass *, void *))
++
++#define X(ret, name, params) static ret (CDECL *name) params;
++MONO_FUNCTIONS
++#undef X
++
++struct member
++{
++    WCHAR *name;
++    DISPID id;
++    MonoMethod *method;         /* a method, or the getter of a property */
++    MonoMethod *setter;
++    MonoClassField *field;
++    BOOL property;
++};
++
++struct class_info
++{
++    struct list entry;
++    MonoClass *class;
++    WCHAR *name;
++    unsigned int count, size;
++    struct member *members;
++    ITypeInfo *typeinfo;
++};
++
++static struct list class_infos = LIST_INIT( class_infos );
++static CRITICAL_SECTION dispatch_cs;
++static CRITICAL_SECTION_DEBUG dispatch_cs_debug =
++{
++    0, 0, &dispatch_cs,
++    { &dispatch_cs_debug.ProcessLocksList, &dispatch_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": dispatch_cs") }
++};
++static CRITICAL_SECTION dispatch_cs = { &dispatch_cs_debug, -1, 0, 0, 0, 0 };
++
++/* The methods of Mono's wrappers */
++static HRESULT (WINAPI *ccw_query_interface)( IUnknown *, REFIID, void ** );
++static void *ccw_get_type_info_count;
++
++/* The IDispatch of objects whose class isn't public, which get none from Mono. Enumerators and the collections of keys
++ * are such objects. */
++struct dispatch
++{
++    IDispatch IDispatch_iface;
++    LONG ref;
++    IUnknown *unk;
++};
++
++static inline struct dispatch *impl_from_IDispatch( IDispatch *iface )
++{
++    return CONTAINING_RECORD( iface, struct dispatch, IDispatch_iface );
++}
++
++static const IDispatchVtbl dispatch_vtbl;
++
++static HRESULT create_enum_variant( MonoObject *obj, IEnumVARIANT **ret );
++static void replace_methods( IUnknown *iface, REFIID riid );
++
++struct runtime_call
++{
++    MonoDomain *previous;
++    void *cookie;
++};
++
++static MonoClass *get_corlib_class( const char *namespace, const char *name )
++{
++    MonoClass *class = mono_class_from_name( mono_get_corlib(), namespace, name );
++    if (!class) ERR( "class %s.%s not found\n", namespace, name );
++    return class;
++}
++
++/* calls a method of a class in mscorlib; virtual ones as the object has them */
++static MonoObject *call_corlib( const char *namespace, const char *classname, const char *name, MonoObject *obj,
++                                void **args, int count, MonoObject **exc )
++{
++    MonoClass *class = get_corlib_class( namespace, classname );
++    MonoMethod *method = class ? mono_class_get_method_from_name( class, name, count ) : NULL;
++
++    *exc = NULL;
++    if (!method)
++    {
++        ERR( "method %s.%s.%s not found\n", namespace, classname, name );
++        return NULL;
++    }
++    if (obj) method = mono_object_get_virtual_method( obj, method );
++    return mono_runtime_invoke( method, obj && mono_class_is_valuetype( mono_object_get_class( obj ))
++                                        ? mono_object_unbox( obj ) : obj, args, exc );
++}
++
++static BSTR string_to_bstr( MonoObject *obj )
++{
++    MonoString *str = (MonoString *)obj;
++    return str ? SysAllocStringLen( mono_string_chars( str ), mono_string_length( str )) : NULL;
++}
++
++static HRESULT get_exception( MonoObject *exc, EXCEPINFO *info )
++{
++    MonoObject *ret, *inner, *ignored;
++    HRESULT hr = E_FAIL;
++
++    while (!strcmp( mono_class_get_name( mono_object_get_class( exc )), "TargetInvocationException" ))
++    {
++        inner = call_corlib( "System", "Exception", "get_InnerException", exc, NULL, 0, &ignored );
++        if (ignored || !inner) break;
++        exc = inner;
++    }
++
++    ret = call_corlib( "System", "Exception", "get_HResult", exc, NULL, 0, &ignored );
++    if (!ignored && ret) hr = *(HRESULT *)mono_object_unbox( ret );
++    if (SUCCEEDED(hr)) hr = E_FAIL;
++    if (info)
++    {
++        memset( info, 0, sizeof(*info) );
++        info->scode = hr;
++        ret = call_corlib( "System", "Exception", "get_Message", exc, NULL, 0, &ignored );
++        if (!ignored) info->bstrDescription = string_to_bstr( ret );
++        ret = call_corlib( "System", "Exception", "get_Source", exc, NULL, 0, &ignored );
++        if (!ignored) info->bstrSource = string_to_bstr( ret );
++        TRACE( "%#lx %s\n", hr, debugstr_w(info->bstrDescription) );
++        return DISP_E_EXCEPTION;
++    }
++    return hr;
++}
++
++/* the object behind an interface, or a wrapper in the runtime if it is one of somebody else */
++static HRESULT get_managed_object( IUnknown *unk, MonoObject **ret )
++{
++    MonoObject *exc;
++    void *arg = &unk;
++
++    if (((IDispatch *)unk)->lpVtbl == &dispatch_vtbl) unk = impl_from_IDispatch( (IDispatch *)unk )->unk;
++    *ret = call_corlib( "System.Runtime.InteropServices", "Marshal", "GetObjectForIUnknown", NULL, &arg, 1, &exc );
++    return exc ? get_exception( exc, NULL ) : S_OK;
++}
++
++static HRESULT get_managed_unknown( MonoObject *obj, IUnknown **unk )
++{
++    MonoObject *ret, *exc;
++    void *arg = obj;
++
++    *unk = NULL;
++    ret = call_corlib( "System.Runtime.InteropServices", "Marshal", "GetIUnknownForObject", NULL, &arg, 1, &exc );
++    if (exc) return get_exception( exc, NULL );
++    if (!ret || !(*unk = *(IUnknown **)mono_object_unbox( ret ))) return E_FAIL;
++    replace_methods( *unk, &IID_IUnknown );
++    return S_OK;
++}
++
++static HRESULT object_to_variant( MonoDomain *domain, MonoObject *obj, MonoType *type, VARIANT *ret );
++static HRESULT variant_to_type( MonoDomain *domain, VARIANT *var, MonoType *type, MonoObject **ret );
++
++/* the simple types that look the same on both sides, except BOOL */
++static const struct
++{
++    int type;
++    VARTYPE vt;
++    const char *name;
++}
++simple_types[] =
++{
++    { ELEMENT_TYPE_BOOLEAN, VT_BOOL, "Boolean" },
++    { ELEMENT_TYPE_CHAR,    VT_UI2,  "Char" },
++    { ELEMENT_TYPE_I1,      VT_I1,   "SByte" },
++    { ELEMENT_TYPE_U1,      VT_UI1,  "Byte" },
++    { ELEMENT_TYPE_I2,      VT_I2,   "Int16" },
++    { ELEMENT_TYPE_U2,      VT_UI2,  "UInt16" },
++    { ELEMENT_TYPE_I4,      VT_I4,   "Int32" },
++    { ELEMENT_TYPE_U4,      VT_UI4,  "UInt32" },
++    { ELEMENT_TYPE_I8,      VT_I8,   "Int64" },
++    { ELEMENT_TYPE_U8,      VT_UI8,  "UInt64" },
++    { ELEMENT_TYPE_R4,      VT_R4,   "Single" },
++    { ELEMENT_TYPE_R8,      VT_R8,   "Double" },
++#ifdef _WIN64
++    { ELEMENT_TYPE_I,       VT_I8,   "IntPtr" },
++    { ELEMENT_TYPE_U,       VT_UI8,  "UIntPtr" },
++#else
++    { ELEMENT_TYPE_I,       VT_INT,  "IntPtr" },
++    { ELEMENT_TYPE_U,       VT_UINT, "UIntPtr" },
++#endif
++};
++
++static VARTYPE get_simple_vartype( int type )
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(simple_types); i++) if (simple_types[i].type == type) return simple_types[i].vt;
++    return VT_EMPTY;
++}
++
++static MonoClass *get_simple_class( VARTYPE vt )
++{
++    unsigned int i;
++
++    if (vt == VT_INT) vt = VT_I4;
++    if (vt == VT_UINT) vt = VT_UI4;
++    for (i = 0; i < ARRAY_SIZE(simple_types); i++)
++        if (simple_types[i].vt == vt && simple_types[i].type != ELEMENT_TYPE_CHAR)
++            return get_corlib_class( "System", simple_types[i].name );
++    return NULL;
++}
++
++static int get_underlying_type( MonoClass *class )
++{
++    if (mono_class_is_enum( class )) return mono_type_get_type( mono_class_enum_basetype( class ));
++    return mono_type_get_type( mono_class_get_type( class ));
++}
++
++static MonoObject *get_static_field( MonoDomain *domain, const char *namespace, const char *classname, const char *name )
++{
++    MonoClass *class = get_corlib_class( namespace, classname );
++    MonoClassField *field = class ? mono_class_get_field_from_name( class, name ) : NULL;
++
++    return field ? mono_field_get_value_object( domain, field, NULL ) : NULL;
++}
++
++/* the VARTYPE of the elements that an array of managed objects gets */
++static VARTYPE get_element_vartype( MonoClass *class )
++{
++    int type = get_underlying_type( class );
++    VARTYPE vt = get_simple_vartype( type );
++
++    if (vt) return vt;
++    if (type == ELEMENT_TYPE_STRING) return VT_BSTR;
++    if (type == ELEMENT_TYPE_VALUETYPE)
++    {
++        if (class == get_corlib_class( "System", "Decimal" )) return VT_DECIMAL;
++        if (class == get_corlib_class( "System", "DateTime" )) return VT_DATE;
++    }
++    return VT_VARIANT;
++}
++
++static MonoClass *get_element_class( VARTYPE vt )
++{
++    MonoClass *class = get_simple_class( vt );
++
++    if (class) return class;
++    switch (vt)
++    {
++    case VT_BSTR: return get_corlib_class( "System", "String" );
++    case VT_CY:
++    case VT_DECIMAL: return get_corlib_class( "System", "Decimal" );
++    case VT_DATE: return get_corlib_class( "System", "DateTime" );
++    default: return get_corlib_class( "System", "Object" );
++    }
++}
++
++static BOOL is_plain_copy( VARTYPE vt )
++{
++    return vt != VT_BOOL && get_simple_class( vt );
++}
++
++/* The first index changes fastest in a SAFEARRAY, the last one in a managed array. */
++static ULONG get_managed_index( ULONG index, UINT dims, const ULONG *lengths )
++{
++    ULONG factor = 1, ret = 0;
++    UINT i;
++
++    for (i = 1; i < dims; i++) factor *= lengths[i];
++    for (i = 0; i < dims; i++)
++    {
++        ret += index % lengths[i] * factor;
++        index /= lengths[i];
++        if (i + 1 < dims) factor /= lengths[i + 1];
++    }
++    return ret;
++}
++
++#define MAX_DIMS 32
++
++static HRESULT safearray_to_object( MonoDomain *domain, SAFEARRAY *array, MonoClass *element, MonoObject **ret )
++{
++    ULONG lengths[MAX_DIMS], total = 1, i;
++    MonoClass *class;
++    MonoArray *managed;
++    MonoObject *obj;
++    UINT dims, size, align;
++    LONG lower, upper;
++    char *data, *item;
++    VARTYPE vt;
++    HRESULT hr;
++
++    *ret = NULL;
++    if (!array) return S_OK;
++    if (FAILED(hr = SafeArrayGetVartype( array, &vt ))) return hr;
++    if (vt == VT_RECORD || !(dims = SafeArrayGetDim( array )) || dims > MAX_DIMS) return DISP_E_TYPEMISMATCH;
++    for (i = 0; i < dims; i++)
++    {
++        if (FAILED(hr = SafeArrayGetLBound( array, i + 1, &lower ))) return hr;
++        if (FAILED(hr = SafeArrayGetUBound( array, i + 1, &upper ))) return hr;
++        lengths[i] = upper - lower + 1;
++        total *= lengths[i];
++    }
++
++    class = get_element_class( vt );
++    if (!element) element = class;
++    if (dims == 1) managed = mono_array_new( domain, element, total );
++    else
++    {
++        ULONG_PTR sizes[MAX_DIMS];
++
++        for (i = 0; i < dims; i++) sizes[i] = lengths[i];
++        managed = mono_array_new_full( domain, mono_array_class_get( element, dims ), sizes, NULL );
++    }
++    if (!managed) return E_OUTOFMEMORY;
++    *ret = (MonoObject *)managed;
++    if (!total) return S_OK;
++
++    size = mono_class_is_valuetype( element ) ? mono_class_value_size( element, &align ) : sizeof(void *);
++    if (FAILED(hr = SafeArrayAccessData( array, (void **)&data ))) return hr;
++    if (dims == 1 && element == class && is_plain_copy( vt ))
++        memcpy( mono_array_addr_with_size( managed, size, 0 ), data, total * size );
++    else for (i = 0; i < total && SUCCEEDED(hr); i++)
++    {
++        VARIANT var;
++
++        V_VT(&var) = vt | VT_BYREF;
++        V_BYREF(&var) = data + i * SafeArrayGetElemsize( array );
++        if (FAILED(hr = variant_to_type( domain, &var, mono_class_get_type( element ), &obj ))) break;
++        item = mono_array_addr_with_size( managed, size, get_managed_index( i, dims, lengths ));
++        if (!mono_class_is_valuetype( element )) mono_gc_wbarrier_set_arrayref( managed, item, obj );
++        else if (obj) memcpy( item, mono_object_unbox( obj ), size );
++    }
++    SafeArrayUnaccessData( array );
++    return hr;
++}
++
++static HRESULT array_to_safearray( MonoDomain *domain, MonoObject *obj, VARIANT *ret )
++{
++    MonoClass *class = mono_object_get_class( obj ), *element = mono_class_get_element_class( class );
++    MonoArray *managed = (MonoArray *)obj;
++    VARTYPE vt = get_element_vartype( element );
++    SAFEARRAYBOUND bounds[MAX_DIMS];
++    ULONG lengths[MAX_DIMS], total, i;
++    UINT dims = mono_class_get_rank( class ), size, align;
++    SAFEARRAY *array;
++    MonoObject *exc;
++    char *data, *item;
++    HRESULT hr = S_OK;
++
++    if (!dims || dims > MAX_DIMS) return DISP_E_TYPEMISMATCH;
++    total = mono_array_length( managed );
++    for (i = 0; i < dims; i++)
++    {
++        int dim = i;
++        void *arg = &dim;
++        MonoObject *length = call_corlib( "System", "Array", "GetLength", obj, &arg, 1, &exc );
++
++        if (exc || !length) return E_FAIL;
++        bounds[i].lLbound = 0;
++        bounds[i].cElements = lengths[i] = *(int *)mono_object_unbox( length );
++    }
++    if (!(array = SafeArrayCreate( vt, dims, bounds ))) return E_OUTOFMEMORY;
++
++    if (total && SUCCEEDED(hr = SafeArrayAccessData( array, (void **)&data )))
++    {
++        size = mono_class_is_valuetype( element ) ? mono_class_value_size( element, &align ) : sizeof(void *);
++        if (dims == 1 && is_plain_copy( vt ))
++            memcpy( data, mono_array_addr_with_size( managed, size, 0 ), total * size );
++        else for (i = 0; i < total; i++)
++        {
++            UINT item_size = SafeArrayGetElemsize( array );
++            VARIANT var;
++
++            item = mono_array_addr_with_size( managed, size, get_managed_index( i, dims, lengths ));
++            VariantInit( &var );
++            if (FAILED(hr = object_to_variant( domain, mono_class_is_valuetype( element )
++                                               ? mono_value_box( domain, element, item ) : *(MonoObject **)item,
++                                               mono_class_get_type( element ), &var ))) break;
++            if (vt == VT_VARIANT) *(VARIANT *)(data + i * item_size) = var;
++            else if (vt == VT_DECIMAL) memcpy( data + i * item_size, &V_DECIMAL(&var), sizeof(DECIMAL) );
++            else memcpy( data + i * item_size, &V_UI1(&var), item_size );
++        }
++        SafeArrayUnaccessData( array );
++        if (FAILED(hr))
++        {
++            SafeArrayDestroy( array );
++            return hr;
++        }
++    }
++    V_VT(ret) = VT_ARRAY | vt;
++    V_ARRAY(ret) = array;
++    return S_OK;
++}
++
++/* the type of the parameter or the member says what NULL means */
++static HRESULT object_to_variant( MonoDomain *domain, MonoObject *obj, MonoType *type, VARIANT *ret )
++{
++    MonoClass *class;
++    MonoObject *value, *exc;
++    const char *name;
++    IUnknown *unk;
++    HRESULT hr;
++    int kind;
++
++    VariantInit( ret );
++    if (!obj)
++    {
++        switch (type ? mono_type_get_type( type ) : ELEMENT_TYPE_OBJECT)
++        {
++        case ELEMENT_TYPE_STRING: V_VT(ret) = VT_BSTR; break;
++        case ELEMENT_TYPE_CLASS: V_VT(ret) = VT_DISPATCH; break;
++        }
++        V_BSTR(ret) = NULL;
++        return S_OK;
++    }
++
++    class = mono_object_get_class( obj );
++    kind = get_underlying_type( class );
++    name = mono_class_get_name( class );
++    if (kind == ELEMENT_TYPE_BOOLEAN)
++    {
++        V_VT(ret) = VT_BOOL;
++        V_BOOL(ret) = *(BYTE *)mono_object_unbox( obj ) ? VARIANT_TRUE : VARIANT_FALSE;
++        return S_OK;
++    }
++    if (get_simple_vartype( kind ))
++    {
++        UINT align, size = mono_class_value_size( class, &align );
++
++        V_VT(ret) = get_simple_vartype( kind );
++        memcpy( &V_UI1(ret), mono_object_unbox( obj ), min( size, 8 ));
++        return S_OK;
++    }
++
++    switch (kind)
++    {
++    case ELEMENT_TYPE_STRING:
++        V_VT(ret) = VT_BSTR;
++        if (!(V_BSTR(ret) = string_to_bstr( obj ))) return E_OUTOFMEMORY;
++        return S_OK;
++
++    case ELEMENT_TYPE_SZARRAY:
++    case ELEMENT_TYPE_ARRAY:
++        return array_to_safearray( domain, obj, ret );
++
++    case ELEMENT_TYPE_VALUETYPE:
++        if (class == get_corlib_class( "System", "Decimal" ))
++        {
++            memcpy( &V_DECIMAL(ret), mono_object_unbox( obj ), sizeof(DECIMAL) );
++            V_VT(ret) = VT_DECIMAL;
++            return S_OK;
++        }
++        if (class == get_corlib_class( "System", "DateTime" ))
++        {
++            value = call_corlib( "System", "DateTime", "ToOADate", obj, NULL, 0, &exc );
++            if (exc || !value) return DISP_E_OVERFLOW;
++            V_VT(ret) = VT_DATE;
++            V_DATE(ret) = *(double *)mono_object_unbox( value );
++            return S_OK;
++        }
++        break;
++
++    default:
++        if (!strcmp( name, "DBNull" ))
++        {
++            V_VT(ret) = VT_NULL;
++            return S_OK;
++        }
++        if (!strcmp( name, "Missing" ) && class == get_corlib_class( "System.Reflection", "Missing" ))
++        {
++            V_VT(ret) = VT_ERROR;
++            V_ERROR(ret) = DISP_E_PARAMNOTFOUND;
++            return S_OK;
++        }
++        break;
++    }
++
++    if (FAILED(hr = get_managed_unknown( obj, &unk ))) return hr;
++    V_VT(ret) = VT_DISPATCH;
++    if (FAILED(IUnknown_QueryInterface( unk, &IID_IDispatch, (void **)&V_DISPATCH(ret) )))
++    {
++        V_VT(ret) = VT_UNKNOWN;
++        V_UNKNOWN(ret) = unk;
++    }
++    else IUnknown_Release( unk );
++    return S_OK;
++}
++
++static HRESULT variant_to_object( MonoDomain *domain, VARIANT *var, MonoObject **ret )
++{
++    MonoObject *exc = NULL;
++    MonoClass *class;
++    VARIANT tmp;
++    HRESULT hr;
++    void *arg;
++    BYTE flag;
++
++    *ret = NULL;
++    if (V_VT(var) == (VT_BYREF | VT_VARIANT)) return variant_to_object( domain, V_VARIANTREF(var), ret );
++    if (V_ISARRAY(var))
++        return safearray_to_object( domain, V_ISBYREF(var) ? *V_ARRAYREF(var) : V_ARRAY(var), NULL, ret );
++    if (V_ISBYREF(var))
++    {
++        VariantInit( &tmp );
++        if (SUCCEEDED(hr = VariantCopyInd( &tmp, var ))) hr = variant_to_object( domain, &tmp, ret );
++        VariantClear( &tmp );
++        return hr;
++    }
++
++    switch (V_VT(var))
++    {
++    case VT_EMPTY:
++        return S_OK;
++    case VT_NULL:
++        *ret = get_static_field( domain, "System", "DBNull", "Value" );
++        return S_OK;
++    case VT_BOOL:
++        flag = !!V_BOOL(var);
++        *ret = mono_value_box( domain, get_simple_class( VT_BOOL ), &flag );
++        return S_OK;
++    case VT_ERROR:
++        if (V_ERROR(var) == DISP_E_PARAMNOTFOUND)
++            *ret = get_static_field( domain, "System.Reflection", "Missing", "Value" );
++        else
++            *ret = mono_value_box( domain, get_simple_class( VT_I4 ), &V_ERROR(var) );
++        return S_OK;
++    case VT_BSTR:
++        *ret = (MonoObject *)mono_string_new_utf16( domain, V_BSTR(var) ? V_BSTR(var) : L"", SysStringLen( V_BSTR(var) ));
++        return *ret ? S_OK : E_OUTOFMEMORY;
++    case VT_CY:
++        arg = &V_CY(var);
++        *ret = call_corlib( "System", "Decimal", "FromOACurrency", NULL, &arg, 1, &exc );
++        break;
++    case VT_DATE:
++        arg = &V_DATE(var);
++        *ret = call_corlib( "System", "DateTime", "FromOADate", NULL, &arg, 1, &exc );
++        break;
++    case VT_DECIMAL:
++    {
++        DECIMAL dec = V_DECIMAL(var);
++
++        dec.wReserved = 0;
++        *ret = mono_value_box( domain, get_corlib_class( "System", "Decimal" ), &dec );
++        return S_OK;
++    }
++    case VT_UNKNOWN:
++    case VT_DISPATCH:
++        return V_UNKNOWN(var) ? get_managed_object( V_UNKNOWN(var), ret ) : S_OK;
++    default:
++        if (!(class = get_simple_class( V_VT(var) )))
++        {
++            FIXME( "variant %s not supported\n", debugstr_variant(var) );
++            return DISP_E_BADVARTYPE;
++        }
++        *ret = mono_value_box( domain, class, &V_UI1(var) );
++        return S_OK;
++    }
++    if (exc) return get_exception( exc, NULL );
++    return S_OK;
++}
++
++static HRESULT variant_to_type( MonoDomain *domain, VARIANT *var, MonoType *type, MonoObject **ret )
++{
++    MonoClass *class = mono_class_from_mono_type( type );
++    int kind = get_underlying_type( class );
++    VARTYPE vt = VT_EMPTY;
++    VARIANT tmp;
++    HRESULT hr;
++    BYTE flag;
++
++    *ret = NULL;
++    while (V_VT(var) == (VT_BYREF | VT_VARIANT)) var = V_VARIANTREF(var);
++    if (V_VT(var) == VT_ERROR && V_ERROR(var) == DISP_E_PARAMNOTFOUND) return variant_to_object( domain, var, ret );
++
++    if (kind == ELEMENT_TYPE_OBJECT) return variant_to_object( domain, var, ret );
++    if (kind == ELEMENT_TYPE_SZARRAY && V_ISARRAY(var))
++    {
++        SAFEARRAY *array = V_ISBYREF(var) ? *V_ARRAYREF(var) : V_ARRAY(var);
++
++        if (array && SafeArrayGetDim( array ) != 1) return DISP_E_TYPEMISMATCH;
++        return safearray_to_object( domain, array, mono_class_get_element_class( class ), ret );
++    }
++
++    if (kind == ELEMENT_TYPE_STRING) vt = VT_BSTR;
++    else if (kind == ELEMENT_TYPE_VALUETYPE)
++    {
++        if (class == get_corlib_class( "System", "Decimal" )) vt = VT_DECIMAL;
++        else if (class == get_corlib_class( "System", "DateTime" )) vt = VT_DATE;
++    }
++    else vt = get_simple_vartype( kind );
++
++    if (vt)
++    {
++        if (V_ISARRAY(var)) return DISP_E_TYPEMISMATCH;
++        VariantInit( &tmp );
++        if (FAILED(hr = VariantCopyInd( &tmp, var ))) return hr;
++        if (vt == VT_BSTR && (V_VT(&tmp) == VT_EMPTY || V_VT(&tmp) == VT_NULL)) return S_OK;
++        if (kind == ELEMENT_TYPE_CHAR && V_VT(&tmp) == VT_BSTR && SysStringLen( V_BSTR(&tmp) ) == 1)
++        {
++            WCHAR ch = V_BSTR(&tmp)[0];
++
++            VariantClear( &tmp );
++            V_VT(&tmp) = VT_UI2;
++            V_UI2(&tmp) = ch;
++        }
++        if (SUCCEEDED(hr = VariantChangeTypeEx( &tmp, &tmp, LOCALE_USER_DEFAULT, VARIANT_ALPHABOOL, vt )))
++        {
++            if (vt == VT_BOOL)
++            {
++                flag = !!V_BOOL(&tmp);
++                *ret = mono_value_box( domain, class, &flag );
++            }
++            else if (kind == ELEMENT_TYPE_STRING || kind == ELEMENT_TYPE_VALUETYPE)
++                hr = variant_to_object( domain, &tmp, ret );
++            else
++                *ret = mono_value_box( domain, class, &V_UI1(&tmp) );
++        }
++        VariantClear( &tmp );
++        return hr;
++    }
++
++    if (FAILED(hr = variant_to_object( domain, var, ret ))) return hr;
++    if (*ret && kind != ELEMENT_TYPE_GENERICINST && !mono_object_isinst( *ret, class ))
++    {
++        WARN( "%s isn't a %s\n", debugstr_variant(var), debugstr_a(mono_class_get_name( class )) );
++        *ret = NULL;
++        return DISP_E_TYPEMISMATCH;
++    }
++    return S_OK;
++}
++
++/* stores the new value of a parameter that is passed by reference */
++static HRESULT update_argument( MonoDomain *domain, MonoObject *obj, MonoType *type, VARIANT *var )
++{
++    VARIANT value;
++    HRESULT hr;
++
++    if (!V_ISBYREF(var)) return S_OK;
++    if (FAILED(hr = object_to_variant( domain, obj, type, &value ))) return hr;
++    if (V_VT(var) == (VT_BYREF | VT_VARIANT))
++    {
++        var = V_VARIANTREF(var);
++        VariantClear( var );
++        *var = value;
++        return S_OK;
++    }
++    if (V_ISARRAY(var))
++    {
++        if (V_VT(&value) == (V_VT(var) & ~VT_BYREF))
++        {
++            SafeArrayDestroy( *V_ARRAYREF(var) );
++            *V_ARRAYREF(var) = V_ARRAY(&value);
++            return S_OK;
++        }
++        VariantClear( &value );
++        return DISP_E_TYPEMISMATCH;
++    }
++    if (FAILED(hr = VariantChangeType( &value, &value, 0, V_VT(var) & ~VT_BYREF )))
++    {
++        VariantClear( &value );
++        return hr;
++    }
++    switch (V_VT(&value))
++    {
++    case VT_BSTR:
++        SysFreeString( *V_BSTRREF(var) );
++        *V_BSTRREF(var) = V_BSTR(&value);
++        break;
++    case VT_UNKNOWN:
++    case VT_DISPATCH:
++        if (*V_UNKNOWNREF(var)) IUnknown_Release( *V_UNKNOWNREF(var) );
++        *V_UNKNOWNREF(var) = V_UNKNOWN(&value);
++        break;
++    case VT_DECIMAL:
++        *V_DECIMALREF(var) = V_DECIMAL(&value);
++        break;
++    case VT_I1:
++    case VT_UI1:
++        *V_UI1REF(var) = V_UI1(&value);
++        break;
++    case VT_I2:
++    case VT_UI2:
++    case VT_BOOL:
++        *V_UI2REF(var) = V_UI2(&value);
++        break;
++    case VT_I8:
++    case VT_UI8:
++    case VT_R8:
++    case VT_DATE:
++    case VT_CY:
++        *V_UI8REF(var) = V_UI8(&value);
++        break;
++    default:
++        *V_UI4REF(var) = V_UI4(&value);
++        break;
++    }
++    return S_OK;
++}
++
++/* Members of a class.
++ *
++ * The names are the ones that .NET makes: from the class at the root to the one of the object, in each the new virtual
++ * methods, those that implement interfaces last, then the other methods and the fields. The second method with a name
++ * gets "_2" and so on, so scripts use GetBytes_4() of an encoding for strings. */
++
++static MonoObject *get_attribute( MonoCustomAttrInfo *info, const char *namespace, const char *name )
++{
++    MonoClass *class = info ? get_corlib_class( namespace, name ) : NULL;
++
++    if (!class || !mono_custom_attrs_has_attr( info, class )) return NULL;
++    return mono_custom_attrs_get_attr( info, class );
++}
++
++/* returns FALSE for members that are hidden from COM */
++static BOOL check_member_attributes( MonoCustomAttrInfo *info, DISPID *id )
++{
++    MonoObject *attr, *value, *exc;
++    BOOL visible = TRUE;
++
++    if (!info) return TRUE;
++    if ((attr = get_attribute( info, "System.Runtime.InteropServices", "ComVisibleAttribute" )))
++    {
++        value = call_corlib( "System.Runtime.InteropServices", "ComVisibleAttribute", "get_Value", attr, NULL, 0, &exc );
++        if (!exc && value) visible = *(BYTE *)mono_object_unbox( value );
++    }
++    if ((attr = get_attribute( info, "System.Runtime.InteropServices", "DispIdAttribute" )))
++    {
++        value = call_corlib( "System.Runtime.InteropServices", "DispIdAttribute", "get_Value", attr, NULL, 0, &exc );
++        if (!exc && value) *id = *(DISPID *)mono_object_unbox( value );
++    }
++    mono_custom_attrs_free( info );
++    return visible;
++}
++
++static WCHAR *utf8_to_wstr( const char *str )
++{
++    int len = MultiByteToWideChar( CP_UTF8, 0, str, -1, NULL, 0 );
++    WCHAR *ret = malloc( len * sizeof(WCHAR) );
++
++    if (ret) MultiByteToWideChar( CP_UTF8, 0, str, -1, ret, len );
++    return ret;
++}
++
++static struct member *add_member( struct class_info *info, const char *name, DISPID id )
++{
++    struct member *member;
++
++    if (info->count == info->size)
++    {
++        unsigned int size = max( 32, info->size * 2 );
++
++        if (!(member = realloc( info->members, size * sizeof(*member) ))) return NULL;
++        info->members = member;
++        info->size = size;
++    }
++    member = info->members + info->count;
++    memset( member, 0, sizeof(*member) );
++    if (!(member->name = utf8_to_wstr( name ))) return NULL;
++    member->id = id;
++    info->count++;
++    return member;
++}
++
++static MonoProperty *find_property( MonoClass *class, MonoMethod *accessor )
++{
++    MonoProperty *property;
++    void *iter = NULL;
++
++    while ((property = mono_class_get_properties( class, &iter )))
++        if (mono_property_get_get_method( property ) == accessor || mono_property_get_set_method( property ) == accessor)
++            return property;
++    return NULL;
++}
++
++/* Mono's classes have newer methods with spans, which .NET Framework hasn't and which can't be called with VARIANTs. */
++static BOOL is_memory_type( MonoType *type )
++{
++    const char *name = mono_class_get_name( mono_class_from_mono_type( type ));
++
++    return !strcmp( name, "Span`1" ) || !strcmp( name, "ReadOnlySpan`1" ) ||
++           !strcmp( name, "Memory`1" ) || !strcmp( name, "ReadOnlyMemory`1" );
++}
++
++static BOOL is_visible_method( MonoMethod *method, BOOL in_interface )
++{
++    MonoMethodSignature *signature = mono_method_signature( method );
++    UINT flags = mono_method_get_flags( method, NULL );
++    void *iter = NULL;
++    MonoType *type;
++
++    if ((flags & mdMemberAccessMask) != mdPublic || (flags & (mdStatic | mdRTSpecialName))) return FALSE;
++    if (!signature || mono_method_get_generic_container( method )) return FALSE;
++    if (is_memory_type( mono_signature_get_return_type( signature ))) return FALSE;
++    while ((type = mono_signature_get_params( signature, &iter ))) if (is_memory_type( type )) return FALSE;
++    /* an override is called through the method that it overrides */
++    return in_interface || !(flags & mdVirtual) || (flags & mdNewSlot);
++}
++
++static BOOL implements_interface( MonoClass *class, MonoMethod *method )
++{
++    void *iter = NULL, *method_iter;
++    MonoMethod *other;
++    MonoClass *iface;
++
++    while ((iface = mono_class_get_interfaces( class, &iter )))
++    {
++        method_iter = NULL;
++        while ((other = mono_class_get_methods( iface, &method_iter )))
++            if (!strcmp( mono_method_get_name( other ), mono_method_get_name( method )) &&
++                mono_metadata_signature_equal( mono_method_signature( other ), mono_method_signature( method )))
++                return TRUE;
++        if (implements_interface( iface, method )) return TRUE;
++    }
++    return FALSE;
++}
++
++static BOOL add_method( struct class_info *info, MonoClass *class, MonoMethod *method )
++{
++    MonoProperty *property = NULL;
++    struct member *member;
++    DISPID id = DISPID_UNKNOWN;
++    unsigned int i;
++
++    if (mono_method_get_flags( method, NULL ) & mdSpecialName) property = find_property( class, method );
++    if (!check_member_attributes( mono_custom_attrs_from_method( method ), &id )) return TRUE;
++    if (property)
++    {
++        MonoMethod *getter = mono_property_get_get_method( property ), *setter = mono_property_get_set_method( property );
++
++        if (!check_member_attributes( mono_custom_attrs_from_property( class, property ), &id )) return TRUE;
++        for (i = 0; i < info->count; i++)
++        {
++            member = info->members + i;
++            if (!member->property || (member->method != getter && member->setter != setter)) continue;
++            if ((!member->method || member->method == getter) && (!member->setter || member->setter == setter)) break;
++        }
++        if (i == info->count && !(member = add_member( info, mono_property_get_name( property ), id ))) return FALSE;
++        member->property = TRUE;
++        if (method == getter) member->method = method;
++        else member->setter = method;
++        return TRUE;
++    }
++    if (!(member = add_member( info, mono_method_get_name( method ), id ))) return FALSE;
++    member->method = method;
++    return TRUE;
++}
++
++/* Where Mono has the methods in another order than .NET Framework, or more of them */
++static const struct
++{
++    const char *namespace, *class, *method, *order;
++}
++overload_orders[] =
++{
++    { "System.IO", "Stream", "CopyTo", "(Stream)(Stream,Int32)" },
++    { "System.Security.Cryptography", "DSA", "SignData",
++      "(Byte[],HashAlgorithmName)(Byte[],Int32,Int32,HashAlgorithmName)(Stream,HashAlgorithmName)" },
++    { "System.Security.Cryptography", "DSA", "VerifyData",
++      "(Byte[],Byte[],HashAlgorithmName)(Byte[],Int32,Int32,Byte[],HashAlgorithmName)(Stream,Byte[],HashAlgorithmName)" },
++    { "System.Security.Cryptography", "DSACryptoServiceProvider", "SignData", "(Stream)(Byte[])(Byte[],Int32,Int32)" },
++    { "System.Security.Cryptography", "HashAlgorithm", "ComputeHash", "(Stream)(Byte[])(Byte[],Int32,Int32)" },
++    { "System.Security.Cryptography", "RSA", "SignData",
++      "(Byte[],HashAlgorithmName,RSASignaturePadding)(Byte[],Int32,Int32,HashAlgorithmName,RSASignaturePadding)"
++      "(Stream,HashAlgorithmName,RSASignaturePadding)" },
++    { "System.Security.Cryptography", "RSA", "VerifyData",
++      "(Byte[],Byte[],HashAlgorithmName,RSASignaturePadding)"
++      "(Byte[],Int32,Int32,Byte[],HashAlgorithmName,RSASignaturePadding)"
++      "(Stream,Byte[],HashAlgorithmName,RSASignaturePadding)" },
++    { "System.Security.Cryptography", "RSACryptoServiceProvider", "SignData",
++      "(Stream,Object)(Byte[],Object)(Byte[],Int32,Int32,Object)" },
++    { "System.Text", "StringBuilder", "Append",
++      "(Char,Int32)(Char[],Int32,Int32)(String)(String,Int32,Int32)(Boolean)(SByte)(Byte)(Char)(Int16)(Int32)(Int64)"
++      "(Single)(Double)(Decimal)(UInt16)(UInt32)(UInt64)(Object)(Char[])" },
++};
++
++static UINT get_overload_rank( MonoMethod *method, const char *order )
++{
++    MonoMethodSignature *signature = mono_method_signature( method );
++    char buffer[256] = "(";
++    void *iter = NULL;
++    MonoType *type;
++    const char *pos;
++    int len = 1;
++
++    while (len < sizeof(buffer) && (type = mono_signature_get_params( signature, &iter )))
++        len += snprintf( buffer + len, sizeof(buffer) - len, "%s%s", len > 1 ? "," : "",
++                         mono_class_get_name( mono_class_from_mono_type( type )));
++    if (len >= sizeof(buffer) - 1) return ~0u;
++    strcpy( buffer + len, ")" );
++    return (pos = strstr( order, buffer )) ? pos - order : ~0u;
++}
++
++static void sort_overloads( struct class_info *info, unsigned int first, MonoClass *class )
++{
++    unsigned int i, j, k;
++    struct member member;
++
++    for (i = 0; i < ARRAY_SIZE(overload_orders); i++)
++    {
++        const char *order = overload_orders[i].order;
++        WCHAR *name;
++
++        if (strcmp( mono_class_get_name( class ), overload_orders[i].class )) continue;
++        if (class != mono_class_from_name( mono_get_corlib(), overload_orders[i].namespace, overload_orders[i].class )) continue;
++        if (!(name = utf8_to_wstr( overload_orders[i].method ))) continue;
++        for (j = first; j < info->count; j++)
++        {
++            if (wcscmp( info->members[j].name, name )) continue;
++            for (k = j + 1; k < info->count; k++)
++            {
++                if (wcscmp( info->members[k].name, name )) continue;
++                if (get_overload_rank( info->members[k].method, order ) >=
++                    get_overload_rank( info->members[j].method, order )) continue;
++                member = info->members[j];
++                info->members[j] = info->members[k];
++                info->members[k] = member;
++            }
++        }
++        free( name );
++    }
++}
++
++static BOOL add_class_members( struct class_info *info, MonoClass *class )
++{
++    MonoClass *parent = mono_class_get_parent( class );
++    unsigned int first;
++    MonoClassField *field;
++    MonoMethod *method;
++    void *iter;
++    int pass;
++
++    if (parent && !add_class_members( info, parent )) return FALSE;
++    first = info->count;
++    for (pass = 0; pass < 3; pass++)
++    {
++        iter = NULL;
++        while ((method = mono_class_get_methods( class, &iter )))
++        {
++            int kind = 2;
++
++            if (!is_visible_method( method, FALSE )) continue;
++            if (mono_method_get_flags( method, NULL ) & mdVirtual) kind = implements_interface( class, method );
++            if (kind == pass && !add_method( info, class, method )) return FALSE;
++        }
++    }
++    sort_overloads( info, first, class );
++    iter = NULL;
++    while ((field = mono_class_get_fields( class, &iter )))
++    {
++        struct member *member;
++        DISPID id = DISPID_UNKNOWN;
++        UINT flags = mono_field_get_flags( field );
++
++        if ((flags & fdFieldAccessMask) != fdPublic || (flags & fdStatic)) continue;
++        if (!check_member_attributes( mono_custom_attrs_from_field( class, field ), &id )) continue;
++        if (!(member = add_member( info, mono_field_get_name( field ), id ))) return FALSE;
++        member->field = field;
++        member->property = TRUE;
++    }
++    return TRUE;
++}
++
++static BOOL add_interface_members( struct class_info *info, MonoClass *class )
++{
++    MonoMethod *method;
++    MonoClass *base;
++    void *iter = NULL;
++
++    while ((method = mono_class_get_methods( class, &iter )))
++        if (is_visible_method( method, TRUE ) && !add_method( info, class, method )) return FALSE;
++    iter = NULL;
++    while ((base = mono_class_get_interfaces( class, &iter )))
++        if (!add_interface_members( info, base )) return FALSE;
++    return TRUE;
++}
++
++/* the name of the indexer in C#, for example */
++static WCHAR *get_default_member_name( MonoClass *class )
++{
++    MonoCustomAttrInfo *attributes;
++    MonoObject *attr, *value, *exc;
++    WCHAR *ret = NULL;
++    BSTR str;
++
++    for (; class && !ret; class = mono_class_get_parent( class ))
++    {
++        if (!(attributes = mono_custom_attrs_from_class( class ))) continue;
++        if ((attr = get_attribute( attributes, "System.Reflection", "DefaultMemberAttribute" )))
++        {
++            value = call_corlib( "System.Reflection", "DefaultMemberAttribute", "get_MemberName", attr, NULL, 0, &exc );
++            if (!exc && (str = string_to_bstr( value )))
++            {
++                ret = wcsdup( str );
++                SysFreeString( str );
++            }
++        }
++        mono_custom_attrs_free( attributes );
++    }
++    return ret;
++}
++
++static struct member *find_member( struct class_info *info, DISPID id )
++{
++    unsigned int i;
++
++    for (i = 0; i < info->count; i++) if (info->members[i].id == id) return info->members + i;
++    return NULL;
++}
++
++static struct member *find_member_name( struct class_info *info, const WCHAR *name, unsigned int count )
++{
++    unsigned int i;
++
++    for (i = 0; i < count; i++) if (!wcsicmp( info->members[i].name, name )) return info->members + i;
++    return NULL;
++}
++
++static void assign_ids( struct class_info *info )
++{
++    WCHAR *name = get_default_member_name( info->class );
++    struct member *member = find_member( info, DISPID_VALUE );
++    unsigned int i;
++
++    if (!member && name && (member = find_member_name( info, name, info->count )) && member->id == DISPID_UNKNOWN)
++        member->id = DISPID_VALUE;
++    free( name );
++    if (!member)
++    {
++        for (i = 0; i < info->count && !member; i++)
++            if (!wcsicmp( info->members[i].name, L"Value" ) && info->members[i].id == DISPID_UNKNOWN &&
++                (info->members[i].field || (info->members[i].method &&
++                 !mono_signature_get_param_count( mono_method_signature( info->members[i].method )))))
++                member = info->members + i;
++        if (!member) member = find_member_name( info, L"ToString", info->count );
++        if (member && member->id == DISPID_UNKNOWN) member->id = DISPID_VALUE;
++    }
++    for (i = 0; i < info->count; i++)
++        if (info->members[i].id == DISPID_UNKNOWN) info->members[i].id = 0x60020000 + i;
++}
++
++static BOOL rename_overloads( struct class_info *info )
++{
++    static const WCHAR *reserved[] = { L"QueryInterface", L"AddRef", L"Release", L"GetTypeInfoCount", L"GetTypeInfo",
++                                       L"GetIDsOfNames", L"Invoke" };
++    unsigned int i, j, number;
++    WCHAR *name;
++
++    for (i = 0; i < info->count; i++)
++    {
++        for (j = 0; j < ARRAY_SIZE(reserved); j++) if (!wcsicmp( info->members[i].name, reserved[j] )) break;
++        if (j == ARRAY_SIZE(reserved) && !find_member_name( info, info->members[i].name, i )) continue;
++        if (!(name = malloc( (wcslen( info->members[i].name ) + 12) * sizeof(WCHAR) ))) return FALSE;
++        for (number = 2;; number++)
++        {
++            swprintf( name, wcslen( info->members[i].name ) + 12, L"%s_%u", info->members[i].name, number );
++            if (!find_member_name( info, name, info->count )) break;
++        }
++        free( info->members[i].name );
++        info->members[i].name = name;
++    }
++    return TRUE;
++}
++
++/* the class that a System.Type stands for */
++static MonoClass *get_class_of_type( MonoObject *type )
++{
++    MonoObject *handle, *exc;
++
++    handle = call_corlib( "System", "Type", "get_TypeHandle", type, NULL, 0, &exc );
++    return !exc && handle ? mono_class_from_mono_type( *(MonoType **)mono_object_unbox( handle )) : NULL;
++}
++
++/* Which members does the IDispatch of an object have? */
++static MonoClass *get_dispatch_class( MonoClass *class )
++{
++    MonoCustomAttrInfo *attributes = mono_custom_attrs_from_class( class );
++    MonoObject *attr, *value, *exc;
++    MonoClass *ret = class, *iface;
++    void *iter = NULL;
++    int kind = 1;
++
++    if (!attributes) return class;
++    if ((attr = get_attribute( attributes, "System.Runtime.InteropServices", "ClassInterfaceAttribute" )))
++    {
++        value = call_corlib( "System.Runtime.InteropServices", "ClassInterfaceAttribute", "get_Value", attr, NULL, 0, &exc );
++        if (!exc && value) kind = *(int *)mono_object_unbox( value );
++    }
++    if (!kind)  /* ClassInterfaceType.None, the first interface is the default one */
++    {
++        if ((attr = get_attribute( attributes, "System.Runtime.InteropServices", "ComDefaultInterfaceAttribute" )))
++        {
++            value = call_corlib( "System.Runtime.InteropServices", "ComDefaultInterfaceAttribute", "get_Value", attr,
++                                 NULL, 0, &exc );
++            if (!exc && value && !(ret = get_class_of_type( value ))) ret = class;
++        }
++        else while ((iface = mono_class_get_interfaces( class, &iter )))
++        {
++            DISPID id;
++            if (!check_member_attributes( mono_custom_attrs_from_class( iface ), &id )) continue;
++            ret = iface;
++            break;
++        }
++    }
++    mono_custom_attrs_free( attributes );
++    return ret;
++}
++
++static const char *debugstr_member( const struct member *member )
++{
++    MonoMethod *method = member->method ? member->method : member->setter;
++    MonoMethodSignature *signature;
++    char buffer[256];
++    MonoType *type;
++    void *iter = NULL;
++    int len;
++
++    len = snprintf( buffer, sizeof(buffer), "%s%s(", debugstr_w(member->name), member->property ? " property" : "" );
++    if (method)
++    {
++        signature = mono_method_signature( method );
++        while (len < sizeof(buffer) && (type = mono_signature_get_params( signature, &iter )))
++            len += snprintf( buffer + len, sizeof(buffer) - len, " %s", mono_class_get_name( mono_class_from_mono_type( type )));
++    }
++    return wine_dbg_sprintf( "%s )", buffer );
++}
++
++static void free_class_info( struct class_info *info )
++{
++    unsigned int i;
++
++    for (i = 0; i < info->count; i++) free( info->members[i].name );
++    free( info->members );
++    free( info->name );
++    free( info );
++}
++
++/* The information is kept until the end of the process. FIXME: classes of unloaded domains */
++static struct class_info *get_class_info( MonoClass *class )
++{
++    struct class_info *info, *other;
++    unsigned int i;
++    BOOL ret;
++
++    EnterCriticalSection( &dispatch_cs );
++    LIST_FOR_EACH_ENTRY( info, &class_infos, struct class_info, entry )
++        if (info->class == class) break;
++    LeaveCriticalSection( &dispatch_cs );
++    if (&info->entry != &class_infos) return info;
++
++    if (!(info = calloc( 1, sizeof(*info) ))) return NULL;
++    info->class = class;
++    info->name = utf8_to_wstr( mono_class_get_name( class ));
++    if (mono_class_get_flags( class ) & tdInterface) ret = add_interface_members( info, class );
++    else ret = add_class_members( info, class );
++    if (!ret || !info->name)
++    {
++        free_class_info( info );
++        return NULL;
++    }
++    assign_ids( info );
++    rename_overloads( info );
++    for (i = 0; TRACE_ON(mscoree) && i < info->count; i++)
++        TRACE( "%s %#lx %s\n", debugstr_w(info->name), info->members[i].id, debugstr_member( info->members + i ));
++
++    EnterCriticalSection( &dispatch_cs );
++    LIST_FOR_EACH_ENTRY( other, &class_infos, struct class_info, entry )
++        if (other->class == class) break;
++    if (&other->entry == &class_infos) list_add_head( &class_infos, &info->entry );
++    else
++    {
++        free_class_info( info );
++        info = other;
++    }
++    LeaveCriticalSection( &dispatch_cs );
++    return info;
++}
++
++/* Calls */
++
++static MonoObject *get_parameter( MonoObject *parameters, UINT index )
++{
++    return *(MonoObject **)mono_array_addr_with_size( (MonoArray *)parameters, sizeof(void *), index );
++}
++
++static BOOL is_optional( MonoObject *parameter )
++{
++    MonoObject *ret, *exc;
++
++    ret = call_corlib( "System.Reflection", "ParameterInfo", "get_IsOptional", parameter, NULL, 0, &exc );
++    return !exc && ret && *(BYTE *)mono_object_unbox( ret );
++}
++
++static BOOL is_object_array( MonoType *type )
++{
++    return mono_type_get_type( type ) == ELEMENT_TYPE_SZARRAY &&
++           mono_class_get_element_class( mono_class_from_mono_type( type )) == get_corlib_class( "System", "Object" );
++}
++
++/* the "params object[]" of C#, which takes any number of arguments */
++static BOOL is_param_array( MonoDomain *domain, MonoObject *parameter )
++{
++    MonoClass *class = get_corlib_class( "System", "ParamArrayAttribute" );
++    MonoObject *ret, *exc;
++    BYTE inherit = FALSE;
++    void *args[2];
++
++    args[0] = mono_type_get_object( domain, mono_class_get_type( class ));
++    args[1] = &inherit;
++    ret = call_corlib( "System.Reflection", "ICustomAttributeProvider", "IsDefined", parameter, args, 2, &exc );
++    return !exc && ret && *(BYTE *)mono_object_unbox( ret );
++}
++
++/* Methods like NextBytes() of System.Random fill an array of the caller. */
++static void update_array( MonoObject *obj, MonoType *type, VARIANT *var )
++{
++    MonoClass *element;
++    SAFEARRAY *array;
++    VARTYPE vt;
++    UINT size, align;
++    void *data;
++
++    if (!obj || !V_ISBYREF(var) || mono_type_get_type( type ) != ELEMENT_TYPE_SZARRAY) return;
++    while (V_VT(var) == (VT_BYREF | VT_VARIANT)) var = V_VARIANTREF(var);
++    if (!V_ISARRAY(var)) return;
++    if (!(array = V_ISBYREF(var) ? *V_ARRAYREF(var) : V_ARRAY(var)) || SafeArrayGetDim( array ) != 1) return;
++    element = mono_class_get_element_class( mono_class_from_mono_type( type ));
++    if (FAILED(SafeArrayGetVartype( array, &vt )) || !is_plain_copy( vt ) || element != get_element_class( vt )) return;
++    if (array->rgsabound[0].cElements != mono_array_length( (MonoArray *)obj ) || !array->rgsabound[0].cElements) return;
++    if (FAILED(SafeArrayAccessData( array, &data ))) return;
++    size = mono_class_value_size( element, &align );
++    memcpy( data, mono_array_addr_with_size( (MonoArray *)obj, size, 0 ), array->rgsabound[0].cElements * size );
++    SafeArrayUnaccessData( array );
++}
++
++static HRESULT invoke_method( MonoDomain *domain, MonoObject *obj, MonoMethod *method, DISPPARAMS *params,
++                              VARIANT *result, EXCEPINFO *excepinfo, UINT *arg_err )
++{
++    MonoMethodSignature *signature = mono_method_signature( method );
++    UINT i, j, count = mono_signature_get_param_count( signature );
++    MonoObject *info, *exc, *ret, *arg, *parameters = NULL;
++    MonoClass *object_class = get_corlib_class( "System", "Object" );
++    MonoArray *array, *rest;
++    MonoType *type;
++    void *iter = NULL, *args[2];
++    HRESULT hr;
++
++    if (!(info = mono_method_get_object( domain, method, mono_method_get_class( method )))) return E_FAIL;
++    for (i = 0, type = NULL; i < count; i++) type = mono_signature_get_params( signature, &iter );
++    if (params->cArgs != count || (type && is_object_array( type )))
++        parameters = call_corlib( "System.Reflection", "MethodBase", "GetParameters", info, NULL, 0, &exc );
++    if (!(array = mono_array_new( domain, object_class, count ))) return E_OUTOFMEMORY;
++
++    /* the arguments are in reverse order */
++#define ARGUMENT(n) (&params->rgvarg[params->cArgs - 1 - (n)])
++    iter = NULL;
++    for (i = 0; i < count; i++)
++    {
++        type = mono_signature_get_params( signature, &iter );
++        if (i == count - 1 && parameters && params->cArgs >= i && is_object_array( type ) &&
++            is_param_array( domain, get_parameter( parameters, i )))
++        {
++            VARIANT *var = params->cArgs == count ? ARGUMENT(i) : NULL;
++
++            while (var && V_VT(var) == (VT_BYREF | VT_VARIANT)) var = V_VARIANTREF(var);
++            if (!var || !V_ISARRAY(var))
++            {
++                if (!(rest = mono_array_new( domain, object_class, params->cArgs - i ))) return E_OUTOFMEMORY;
++                for (j = i; j < params->cArgs; j++)
++                {
++                    if (FAILED(hr = variant_to_object( domain, ARGUMENT(j), &arg )))
++                    {
++                        if (arg_err) *arg_err = params->cArgs - 1 - j;
++                        return hr;
++                    }
++                    mono_gc_wbarrier_set_arrayref( rest, mono_array_addr_with_size( rest, sizeof(void *), j - i ), arg );
++                }
++                mono_gc_wbarrier_set_arrayref( array, mono_array_addr_with_size( array, sizeof(void *), i ), (MonoObject *)rest );
++                count = i;
++                goto call;
++            }
++        }
++        if (i < params->cArgs)
++        {
++            if (mono_type_is_byref( type )) type = mono_class_get_type( mono_class_from_mono_type( type ));
++            if (FAILED(hr = variant_to_type( domain, ARGUMENT(i), type, &arg )))
++            {
++                WARN( "argument %u of %s doesn't fit: %s, %#lx\n", i, debugstr_a(mono_method_get_name( method )),
++                      debugstr_variant(ARGUMENT(i)), hr );
++                if (arg_err) *arg_err = params->cArgs - 1 - i;
++                return hr;
++            }
++        }
++        else
++        {
++            if (!parameters || !is_optional( get_parameter( parameters, i ))) return DISP_E_BADPARAMCOUNT;
++            arg = get_static_field( domain, "System.Reflection", "Missing", "Value" );
++        }
++        mono_gc_wbarrier_set_arrayref( array, mono_array_addr_with_size( array, sizeof(void *), i ), arg );
++    }
++    if (params->cArgs > count) return DISP_E_BADPARAMCOUNT;
++
++call:
++    args[0] = obj;
++    args[1] = array;
++    ret = call_corlib( "System.Reflection", "MethodBase", "Invoke", info, args, 2, &exc );
++    if (exc) return get_exception( exc, excepinfo );
++
++    iter = NULL;
++    for (i = 0; i < count && i < params->cArgs; i++)
++    {
++        type = mono_signature_get_params( signature, &iter );
++        arg = get_parameter( (MonoObject *)array, i );
++        if (!mono_type_is_byref( type ))
++        {
++            update_array( arg, type, ARGUMENT(i) );
++            continue;
++        }
++        type = mono_class_get_type( mono_class_from_mono_type( type ));
++        if (FAILED(hr = update_argument( domain, arg, type, ARGUMENT(i) ))) return hr;
++    }
++#undef ARGUMENT
++    if (!result) return S_OK;
++    return object_to_variant( domain, ret, mono_signature_get_return_type( signature ), result );
++}
++
++static HRESULT access_field( MonoDomain *domain, MonoObject *obj, MonoClassField *field, BOOL put, DISPPARAMS *params,
++                             VARIANT *result, EXCEPINFO *excepinfo, UINT *arg_err )
++{
++    MonoType *type = mono_field_get_type( field );
++    MonoObject *value, *exc;
++    void *args[2];
++    HRESULT hr;
++
++    if (params->cArgs != put) return DISP_E_BADPARAMCOUNT;
++    if (!put)
++    {
++        value = mono_field_get_value_object( domain, field, obj );
++        return result ? object_to_variant( domain, value, type, result ) : S_OK;
++    }
++    if (mono_field_get_flags( field ) & fdInitOnly) return DISP_E_MEMBERNOTFOUND;
++    if (FAILED(hr = variant_to_type( domain, params->rgvarg, type, &value )))
++    {
++        if (arg_err) *arg_err = 0;
++        return hr;
++    }
++    args[0] = obj;
++    args[1] = value;
++    call_corlib( "System.Reflection", "FieldInfo", "SetValue",
++                 mono_field_get_object( domain, mono_object_get_class( obj ), field ), args, 2, &exc );
++    return exc ? get_exception( exc, excepinfo ) : S_OK;
++}
++
++static HRESULT get_enumerator( MonoObject *obj, VARIANT *result, EXCEPINFO *excepinfo )
++{
++    MonoObject *enumerator, *exc;
++
++    if (!mono_object_isinst( obj, get_corlib_class( "System.Collections", "IEnumerable" ))) return DISP_E_MEMBERNOTFOUND;
++    if (!result) return S_OK;
++    enumerator = call_corlib( "System.Collections", "IEnumerable", "GetEnumerator", obj, NULL, 0, &exc );
++    if (exc) return get_exception( exc, excepinfo );
++    if (!enumerator) return E_FAIL;
++    V_VT(result) = VT_UNKNOWN;
++    return create_enum_variant( enumerator, (IEnumVARIANT **)&V_UNKNOWN(result) );
++}
++
++static HRESULT invoke_object( MonoDomain *domain, MonoObject *obj, struct class_info *info, DISPID id, WORD flags,
++                              DISPPARAMS *params, VARIANT *result, EXCEPINFO *excepinfo, UINT *arg_err )
++{
++    BOOL put = !!(flags & (DISPATCH_PROPERTYPUT | DISPATCH_PROPERTYPUTREF));
++    struct member *member = find_member( info, id );
++    MonoMethod *method;
++
++    if (!member)
++    {
++        if (id == DISPID_NEWENUM) return get_enumerator( obj, result, excepinfo );
++        WARN( "%s has no member %ld\n", debugstr_w(info->name), id );
++        return DISP_E_MEMBERNOTFOUND;
++    }
++    TRACE( "%s.%s\n", debugstr_w(info->name), debugstr_w(member->name) );
++    if (params->cNamedArgs && (!put || params->cNamedArgs != 1 || params->rgdispidNamedArgs[0] != DISPID_PROPERTYPUT))
++    {
++        FIXME( "named arguments aren't supported\n" );
++        return DISP_E_NONAMEDARGS;
++    }
++    if (member->field) return access_field( domain, obj, member->field, put, params, result, excepinfo, arg_err );
++    if (!member->property && put) return DISP_E_MEMBERNOTFOUND;
++    if (!(method = put ? member->setter : member->method)) return DISP_E_MEMBERNOTFOUND;
++    return invoke_method( domain, obj, method, params, result, excepinfo, arg_err );
++}
++
++/* Type information */
++
++static VARTYPE get_param_vartype( MonoType *type )
++{
++    MonoClass *class;
++
++    if (mono_type_is_byref( type )) return VT_VARIANT;
++    if (mono_type_get_type( type ) == ELEMENT_TYPE_VOID) return VT_VOID;
++    class = mono_class_from_mono_type( type );
++    switch (get_underlying_type( class ))
++    {
++    case ELEMENT_TYPE_CLASS: return VT_DISPATCH;
++    default: return get_element_vartype( class );
++    }
++}
++
++static HRESULT add_function( ICreateTypeInfo *create, UINT index, struct member *member, MonoMethod *method, INVOKEKIND kind )
++{
++    TYPEDESC variant = {.vt = VT_VARIANT};
++    MonoMethodSignature *signature = method ? mono_method_signature( method ) : NULL;
++    UINT i, count = signature ? mono_signature_get_param_count( signature ) : kind != INVOKE_PROPERTYGET;
++    ELEMDESC *params = calloc( count + 1, sizeof(*params) );
++    FUNCDESC desc = {0};
++    void *iter = NULL;
++    HRESULT hr;
++
++    if (!params) return E_OUTOFMEMORY;
++    desc.memid = member->id;
++    desc.funckind = FUNC_DISPATCH;
++    desc.invkind = kind;
++    desc.callconv = CC_STDCALL;
++    desc.cParams = count;
++    desc.lprgelemdescParam = params;
++    if (signature) desc.elemdescFunc.tdesc.vt = get_param_vartype( mono_signature_get_return_type( signature ));
++    else desc.elemdescFunc.tdesc.vt = kind == INVOKE_PROPERTYGET ? get_param_vartype( mono_field_get_type( member->field )) : VT_VOID;
++    for (i = 0; i < count; i++)
++    {
++        MonoType *type = signature ? mono_signature_get_params( signature, &iter ) : mono_field_get_type( member->field );
++
++        params[i].paramdesc.wParamFlags = PARAMFLAG_FIN;
++        params[i].tdesc.vt = get_param_vartype( type );
++        if (!mono_type_is_byref( type )) continue;
++        params[i].paramdesc.wParamFlags |= PARAMFLAG_FOUT;
++        params[i].tdesc.vt = VT_PTR;
++        params[i].tdesc.lptdesc = &variant;
++    }
++    if (SUCCEEDED(hr = ICreateTypeInfo_AddFuncDesc( create, index, &desc )))
++        hr = ICreateTypeInfo_SetFuncAndParamNames( create, index, &member->name, 1 );
++    free( params );
++    return hr;
++}
++
++/* the seven methods of IDispatch, which every description of a dispatch interface starts with */
++static HRESULT add_dispatch_base( ICreateTypeInfo *create )
++{
++    ITypeInfo *dispatch;
++    HREFTYPE reference;
++    ITypeLib *stdole;
++    HRESULT hr;
++
++    if (FAILED(hr = LoadTypeLib( L"stdole2.tlb", &stdole ))) return hr;
++    hr = ITypeLib_GetTypeInfoOfGuid( stdole, &IID_IDispatch, &dispatch );
++    ITypeLib_Release( stdole );
++    if (FAILED(hr)) return hr;
++    hr = ICreateTypeInfo_AddRefTypeInfo( create, dispatch, &reference );
++    ITypeInfo_Release( dispatch );
++    return FAILED(hr) ? hr : ICreateTypeInfo_AddImplType( create, 0, reference );
++}
++
++/* Describes the members, so that TypeName() and programs that look for a description before a call work. */
++static HRESULT create_type_info( struct class_info *info, ITypeInfo **ret )
++{
++    ICreateTypeInfo *create = NULL;
++    ICreateTypeLib2 *typelib;
++    ITypeInfo *typeinfo;
++    UINT i, count = 0;
++    HRESULT hr;
++
++    if (!info->typeinfo)
++    {
++        if (FAILED(hr = CreateTypeLib2( sizeof(void *) == 8 ? SYS_WIN64 : SYS_WIN32, L"managed.tlb", &typelib ))) return hr;
++        hr = ICreateTypeLib2_CreateTypeInfo( typelib, info->name, TKIND_DISPATCH, &create );
++        ICreateTypeLib2_Release( typelib );
++        if (SUCCEEDED(hr)) hr = ICreateTypeInfo_SetTypeFlags( create, TYPEFLAG_FDISPATCHABLE );
++        if (SUCCEEDED(hr)) hr = add_dispatch_base( create );
++        for (i = 0; i < info->count && SUCCEEDED(hr); i++)
++        {
++            struct member *member = info->members + i;
++
++            if (!member->property) hr = add_function( create, count++, member, member->method, INVOKE_FUNC );
++            else
++            {
++                if (member->method || member->field)
++                    hr = add_function( create, count++, member, member->method, INVOKE_PROPERTYGET );
++                if (SUCCEEDED(hr) && (member->setter || (member->field && !(mono_field_get_flags( member->field ) & fdInitOnly))))
++                    hr = add_function( create, count++, member, member->setter, INVOKE_PROPERTYPUT );
++            }
++        }
++        if (SUCCEEDED(hr)) hr = ICreateTypeInfo_LayOut( create );
++        if (SUCCEEDED(hr)) hr = ICreateTypeInfo_QueryInterface( create, &IID_ITypeInfo, (void **)&typeinfo );
++        if (create) ICreateTypeInfo_Release( create );
++        if (FAILED(hr))
++        {
++            WARN( "no type information for %s, hr %#lx\n", debugstr_w(info->name), hr );
++            return hr;
++        }
++        if (InterlockedCompareExchangePointer( (void **)&info->typeinfo, typeinfo, NULL )) ITypeInfo_Release( typeinfo );
++    }
++    *ret = info->typeinfo;
++    ITypeInfo_AddRef( *ret );
++    return S_OK;
++}
++
++/* The interfaces */
++
++/* the class whose members the IDispatch methods of an interface show */
++static MonoClass *get_interface_class( IUnknown *iface, MonoObject *obj, BOOL dual )
++{
++    MonoClass *class = mono_object_get_class( obj ), *parent, *candidate;
++    void *iter;
++    MonoObject *guid, *exc;
++    IUnknown *unk;
++
++    for (parent = class; dual && parent; parent = mono_class_get_parent( parent ))
++    {
++        iter = NULL;
++        while ((candidate = mono_class_get_interfaces( parent, &iter )))
++        {
++            guid = call_corlib( "System", "Type", "get_GUID", mono_type_get_object( mono_object_get_domain( obj ),
++                                mono_class_get_type( candidate )), NULL, 0, &exc );
++            if (exc || !guid) continue;
++            if (FAILED(ccw_query_interface( iface, mono_object_unbox( guid ), (void **)&unk ))) continue;
++            IUnknown_Release( unk );
++            if (unk == iface) return candidate;
++        }
++    }
++    return get_dispatch_class( class );
++}
++
++static MonoDomain *enter_runtime( struct runtime_call *calls, IUnknown *iface, MonoObject **obj )
++{
++    MonoDomain *domain = get_root_domain(), *other;
++
++    calls[0].previous = mono_threads_attach_coop( domain, &calls[0].cookie );
++    calls[1].cookie = NULL;
++    calls[1].previous = NULL;
++    if (iface && SUCCEEDED(get_managed_object( iface, obj )) && *obj &&
++        (other = mono_object_get_domain( *obj )) != domain)
++    {
++        calls[1].previous = mono_threads_attach_coop( other, &calls[1].cookie );
++        domain = other;
++    }
++    return domain;
++}
++
++static void leave_runtime( struct runtime_call *calls )
++{
++    if (calls[1].previous) mono_threads_detach_coop( calls[1].previous, &calls[1].cookie );
++    mono_threads_detach_coop( calls[0].previous, &calls[0].cookie );
++}
++
++static HRESULT get_type_info( IUnknown *iface, BOOL dual, ITypeInfo **ret )
++{
++    struct runtime_call calls[2];
++    struct class_info *info;
++    MonoObject *obj = NULL;
++    HRESULT hr = E_FAIL;
++
++    *ret = NULL;
++    enter_runtime( calls, iface, &obj );
++    if (obj && (info = get_class_info( get_interface_class( iface, obj, dual ))))
++        hr = create_type_info( info, ret );
++    leave_runtime( calls );
++    return hr;
++}
++
++static HRESULT get_ids( IUnknown *iface, BOOL dual, OLECHAR **names, UINT count, DISPID *ids )
++{
++    struct runtime_call calls[2];
++    struct class_info *info;
++    struct member *member;
++    MonoObject *obj = NULL;
++    HRESULT hr = E_FAIL;
++    UINT i;
++
++    if (!names || !ids || !count) return E_INVALIDARG;
++    for (i = 0; i < count; i++) ids[i] = DISPID_UNKNOWN;
++
++    enter_runtime( calls, iface, &obj );
++    if (obj && (info = get_class_info( get_interface_class( iface, obj, dual ))))
++    {
++        if ((member = find_member_name( info, names[0], info->count ))) ids[0] = member->id;
++        hr = member && count == 1 ? S_OK : DISP_E_UNKNOWNNAME;
++        TRACE( "%s.%s: %ld\n", debugstr_w(info->name), debugstr_w(names[0]), ids[0] );
++    }
++    leave_runtime( calls );
++    return hr;
++}
++
++static HRESULT invoke( IUnknown *iface, BOOL dual, DISPID id, WORD flags, DISPPARAMS *params, VARIANT *result,
++                       EXCEPINFO *excepinfo, UINT *arg_err )
++{
++    struct runtime_call calls[2];
++    struct class_info *info;
++    MonoObject *obj = NULL;
++    MonoDomain *domain;
++    HRESULT hr = E_FAIL;
++
++    if (!params) return E_INVALIDARG;
++    if (result) VariantInit( result );
++    domain = enter_runtime( calls, iface, &obj );
++    if (obj && (info = get_class_info( get_interface_class( iface, obj, dual ))))
++        hr = invoke_object( domain, obj, info, id, flags, params, result, excepinfo, arg_err );
++    leave_runtime( calls );
++    return hr;
++}
++
++/* These replace the methods in Mono's IDispatch of an object. */
++
++static HRESULT WINAPI ccw_GetTypeInfo( IDispatch *iface, UINT index, LCID lcid, ITypeInfo **ret )
++{
++    TRACE( "%p, %u, %p\n", iface, index, ret );
++    return index ? DISP_E_BADINDEX : get_type_info( (IUnknown *)iface, FALSE, ret );
++}
++
++static HRESULT WINAPI ccw_GetIDsOfNames( IDispatch *iface, REFIID riid, OLECHAR **names, UINT count, LCID lcid, DISPID *ids )
++{
++    return get_ids( (IUnknown *)iface, FALSE, names, count, ids );
++}
++
++static HRESULT WINAPI ccw_Invoke( IDispatch *iface, DISPID id, REFIID riid, LCID lcid, WORD flags, DISPPARAMS *params,
++                                  VARIANT *result, EXCEPINFO *excepinfo, UINT *arg_err )
++{
++    TRACE( "%p, %ld, %#x\n", iface, id, flags );
++    return invoke( (IUnknown *)iface, FALSE, id, flags, params, result, excepinfo, arg_err );
++}
++
++/* And these the ones in other interfaces that are based on IDispatch. */
++
++static HRESULT WINAPI dual_GetTypeInfo( IDispatch *iface, UINT index, LCID lcid, ITypeInfo **ret )
++{
++    TRACE( "%p, %u, %p\n", iface, index, ret );
++    return index ? DISP_E_BADINDEX : get_type_info( (IUnknown *)iface, TRUE, ret );
++}
++
++static HRESULT WINAPI dual_GetIDsOfNames( IDispatch *iface, REFIID riid, OLECHAR **names, UINT count, LCID lcid, DISPID *ids )
++{
++    return get_ids( (IUnknown *)iface, TRUE, names, count, ids );
++}
++
++static HRESULT WINAPI dual_Invoke( IDispatch *iface, DISPID id, REFIID riid, LCID lcid, WORD flags, DISPPARAMS *params,
++                                   VARIANT *result, EXCEPINFO *excepinfo, UINT *arg_err )
++{
++    TRACE( "%p, %ld, %#x\n", iface, id, flags );
++    return invoke( (IUnknown *)iface, TRUE, id, flags, params, result, excepinfo, arg_err );
++}
++
++static HRESULT WINAPI dispatch_QueryInterface( IDispatch *iface, REFIID riid, void **ret )
++{
++    if (!IsEqualGUID( riid, &IID_IDispatch )) return IUnknown_QueryInterface( impl_from_IDispatch( iface )->unk, riid, ret );
++    *ret = iface;
++    IDispatch_AddRef( iface );
++    return S_OK;
++}
++
++static ULONG WINAPI dispatch_AddRef( IDispatch *iface )
++{
++    return InterlockedIncrement( &impl_from_IDispatch( iface )->ref );
++}
++
++static ULONG WINAPI dispatch_Release( IDispatch *iface )
++{
++    struct dispatch *dispatch = impl_from_IDispatch( iface );
++    ULONG ref = InterlockedDecrement( &dispatch->ref );
++
++    if (!ref)
++    {
++        IUnknown_Release( dispatch->unk );
++        free( dispatch );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI dispatch_GetTypeInfoCount( IDispatch *iface, UINT *count )
++{
++    *count = 1;
++    return S_OK;
++}
++
++static const IDispatchVtbl dispatch_vtbl =
++{
++    dispatch_QueryInterface,
++    dispatch_AddRef,
++    dispatch_Release,
++    dispatch_GetTypeInfoCount,
++    ccw_GetTypeInfo,
++    ccw_GetIDsOfNames,
++    ccw_Invoke
++};
++
++static HRESULT create_dispatch( IUnknown *unk, IDispatch **ret )
++{
++    struct dispatch *dispatch = calloc( 1, sizeof(*dispatch) );
++
++    if (!dispatch) return E_OUTOFMEMORY;
++    dispatch->IDispatch_iface.lpVtbl = &dispatch_vtbl;
++    dispatch->ref = 1;
++    dispatch->unk = unk;
++    IUnknown_AddRef( unk );
++    *ret = &dispatch->IDispatch_iface;
++    return S_OK;
++}
++
++struct enum_variant
++{
++    IEnumVARIANT IEnumVARIANT_iface;
++    LONG ref;
++    UINT handle;
++};
++
++static inline struct enum_variant *impl_from_IEnumVARIANT( IEnumVARIANT *iface )
++{
++    return CONTAINING_RECORD( iface, struct enum_variant, IEnumVARIANT_iface );
++}
++
++static HRESULT WINAPI enum_variant_QueryInterface( IEnumVARIANT *iface, REFIID riid, void **ret )
++{
++    if (IsEqualGUID( riid, &IID_IUnknown ) || IsEqualGUID( riid, &IID_IEnumVARIANT ))
++    {
++        *ret = iface;
++        IEnumVARIANT_AddRef( iface );
++        return S_OK;
++    }
++    WARN( "unsupported interface %s\n", debugstr_guid(riid) );
++    *ret = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI enum_variant_AddRef( IEnumVARIANT *iface )
++{
++    return InterlockedIncrement( &impl_from_IEnumVARIANT( iface )->ref );
++}
++
++static ULONG WINAPI enum_variant_Release( IEnumVARIANT *iface )
++{
++    struct enum_variant *enumerator = impl_from_IEnumVARIANT( iface );
++    ULONG ref = InterlockedDecrement( &enumerator->ref );
++    struct runtime_call calls[2];
++
++    if (!ref)
++    {
++        enter_runtime( calls, NULL, NULL );
++        mono_gchandle_free( enumerator->handle );
++        leave_runtime( calls );
++        free( enumerator );
++    }
++    return ref;
++}
++
++/* skips the items if there is no buffer for them */
++static HRESULT get_next_items( IEnumVARIANT *iface, ULONG count, VARIANT *items, ULONG *fetched )
++{
++    struct enum_variant *enumerator = impl_from_IEnumVARIANT( iface );
++    struct runtime_call calls[2];
++    MonoObject *obj, *ret, *exc;
++    MonoDomain *domain, *object_domain;
++    HRESULT hr = S_OK;
++    ULONG i;
++
++    domain = enter_runtime( calls, NULL, NULL );
++    obj = mono_gchandle_get_target( enumerator->handle );
++    if ((object_domain = mono_object_get_domain( obj )) != domain)
++    {
++        domain = object_domain;
++        calls[1].previous = mono_threads_attach_coop( domain, &calls[1].cookie );
++    }
++    for (i = 0; i < count; i++)
++    {
++        ret = call_corlib( "System.Collections", "IEnumerator", "MoveNext", obj, NULL, 0, &exc );
++        if (exc)
++        {
++            hr = get_exception( exc, NULL );
++            break;
++        }
++        if (!ret || !*(BYTE *)mono_object_unbox( ret ))
++        {
++            hr = S_FALSE;
++            break;
++        }
++        if (!items) continue;
++        ret = call_corlib( "System.Collections", "IEnumerator", "get_Current", obj, NULL, 0, &exc );
++        hr = exc ? get_exception( exc, NULL ) : object_to_variant( domain, ret, NULL, &items[i] );
++        if (FAILED(hr)) break;
++    }
++    leave_runtime( calls );
++    if (FAILED(hr) && items) while (i) VariantClear( &items[--i] );
++    if (fetched) *fetched = i;
++    return hr;
++}
++
++static HRESULT WINAPI enum_variant_Next( IEnumVARIANT *iface, ULONG count, VARIANT *items, ULONG *fetched )
++{
++    TRACE( "%p, %lu, %p, %p\n", iface, count, items, fetched );
++    if (!items || (count > 1 && !fetched)) return E_INVALIDARG;
++    return get_next_items( iface, count, items, fetched );
++}
++
++static HRESULT WINAPI enum_variant_Skip( IEnumVARIANT *iface, ULONG count )
++{
++    TRACE( "%p, %lu\n", iface, count );
++    return get_next_items( iface, count, NULL, NULL );
++}
++
++static HRESULT WINAPI enum_variant_Reset( IEnumVARIANT *iface )
++{
++    struct enum_variant *enumerator = impl_from_IEnumVARIANT( iface );
++    struct runtime_call calls[2];
++    MonoObject *exc;
++    HRESULT hr;
++
++    TRACE( "%p\n", iface );
++    enter_runtime( calls, NULL, NULL );
++    call_corlib( "System.Collections", "IEnumerator", "Reset", mono_gchandle_get_target( enumerator->handle ), NULL, 0, &exc );
++    hr = exc ? get_exception( exc, NULL ) : S_OK;
++    leave_runtime( calls );
++    return hr;
++}
++
++static HRESULT WINAPI enum_variant_Clone( IEnumVARIANT *iface, IEnumVARIANT **ret )
++{
++    FIXME( "%p, %p\n", iface, ret );
++    *ret = NULL;
++    return E_NOTIMPL;
++}
++
++static const IEnumVARIANTVtbl enum_variant_vtbl =
++{
++    enum_variant_QueryInterface,
++    enum_variant_AddRef,
++    enum_variant_Release,
++    enum_variant_Next,
++    enum_variant_Skip,
++    enum_variant_Reset,
++    enum_variant_Clone
++};
++
++static HRESULT create_enum_variant( MonoObject *obj, IEnumVARIANT **ret )
++{
++    struct enum_variant *enumerator = calloc( 1, sizeof(*enumerator) );
++
++    *ret = NULL;
++    if (!enumerator) return E_OUTOFMEMORY;
++    enumerator->IEnumVARIANT_iface.lpVtbl = &enum_variant_vtbl;
++    enumerator->ref = 1;
++    enumerator->handle = mono_gchandle_new( obj, FALSE );
++    *ret = &enumerator->IEnumVARIANT_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI ccw_QueryInterface( IUnknown *iface, REFIID riid, void **ret )
++{
++    struct runtime_call calls[2];
++    MonoObject *obj = NULL;
++    HRESULT hr;
++
++    if (SUCCEEDED(hr = ccw_query_interface( iface, riid, ret )))
++    {
++        replace_methods( *ret, riid );
++        return hr;
++    }
++    if (IsEqualGUID( riid, &IID_IDispatch )) return create_dispatch( iface, (IDispatch **)ret );
++    if (IsEqualGUID( riid, &IID_IEnumVARIANT ))
++    {
++        enter_runtime( calls, iface, &obj );
++        if (obj && mono_object_isinst( obj, get_corlib_class( "System.Collections", "IEnumerator" )))
++            hr = create_enum_variant( obj, (IEnumVARIANT **)ret );
++        leave_runtime( calls );
++    }
++    return hr;
++}
++
++static void replace_methods( IUnknown *iface, REFIID riid )
++{
++    void **vtbl = *(void ***)iface;
++
++    if (vtbl[0] == ccw_query_interface) vtbl[0] = ccw_QueryInterface;
++    else if (vtbl[0] != ccw_QueryInterface) return;
++
++    /* interfaces that aren't based on IDispatch may end here */
++    if (IsEqualGUID( riid, &IID_IUnknown ) || IsBadReadPtr( vtbl + 3, sizeof(*vtbl) )) return;
++    if (vtbl[3] != ccw_get_type_info_count) return;
++    if (IsEqualGUID( riid, &IID_IDispatch ))
++    {
++        vtbl[4] = ccw_GetTypeInfo;
++        vtbl[5] = ccw_GetIDsOfNames;
++        vtbl[6] = ccw_Invoke;
++    }
++    else
++    {
++        vtbl[4] = dual_GetTypeInfo;
++        vtbl[5] = dual_GetIDsOfNames;
++        vtbl[6] = dual_Invoke;
++    }
++}
++
++/* finds the functions of the runtime and the methods of its wrappers */
++static BOOL CALLBACK init_dispatch( INIT_ONCE *once, void *param, void **context )
++{
++    MonoObject *obj, *ret, *exc;
++    IDispatch *disp;
++    IUnknown *unk;
++    void *arg;
++
++#define X(ret, name, params) if (!(name = (void *)get_mono_function( #name ))) { ERR( "%s not found\n", #name ); return FALSE; }
++    MONO_FUNCTIONS
++#undef X
++
++    if (!(obj = mono_object_new( get_root_domain(), get_corlib_class( "System", "Object" )))) return FALSE;
++    arg = obj;
++    ret = call_corlib( "System.Runtime.InteropServices", "Marshal", "GetIUnknownForObject", NULL, &arg, 1, &exc );
++    if (exc || !ret) return FALSE;
++    unk = *(IUnknown **)mono_object_unbox( ret );
++    if (SUCCEEDED(IUnknown_QueryInterface( unk, &IID_IDispatch, (void **)&disp )))
++    {
++        ccw_get_type_info_count = disp->lpVtbl->GetTypeInfoCount;
++        ccw_query_interface = unk->lpVtbl->QueryInterface;
++        IDispatch_Release( disp );
++    }
++    IUnknown_Release( unk );
++    return !!ccw_query_interface;
++}
++
++/* Adds the missing methods to an IUnknown of Mono; the thread has to be attached to the runtime. */
++void init_managed_dispatch( IUnknown *unk )
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++
++    if (InitOnceExecuteOnce( &once, init_dispatch, NULL, NULL )) replace_methods( unk, &IID_IUnknown );
++}
+diff --git a/dlls/mscoree/metahost.c b/dlls/mscoree/metahost.c
+index f0599290..ce992404 100644
+--- a/dlls/mscoree/metahost.c
++++ b/dlls/mscoree/metahost.c
+@@ -160,6 +160,11 @@ static void CDECL set_log_handler_dummy (MonoLogCallback callback, void *user_da
+ {
+ }
+ 
++void *get_mono_function(const char *name)
++{
++    return mono_handle ? GetProcAddress(mono_handle, name) : NULL;
++}
++
+ static HRESULT load_mono(LPCWSTR mono_path)
+ {
+     static const WCHAR lib[] = {'\\','l','i','b',0};
+diff --git a/dlls/mscoree/mscoree_main.c b/dlls/mscoree/mscoree_main.c
+index f354808d..2ab67e5c 100644
+--- a/dlls/mscoree/mscoree_main.c
++++ b/dlls/mscoree/mscoree_main.c
+@@ -124,7 +124,8 @@ static HRESULT WINAPI mscorecf_QueryInterface(IClassFactory *iface, REFIID riid,
+         return S_OK;
+     }
+ 
+-    ERR("interface %s not implemented\n", debugstr_guid(riid));
++    WARN("interface %s not implemented\n", debugstr_guid(riid));
++    *ppobj = NULL;
+     return E_NOINTERFACE;
+ }
+ 
+@@ -955,15 +956,140 @@ end:
+     return ret;
+ }
+ 
++/* The classes of mscorlib that scripts use. .NET makes these CLSIDs from the names of the class and the assembly. */
++static const struct
++{
++    const WCHAR *name;
++    const WCHAR *clsid;
++}
++managed_classes[] =
++{
++    { L"System.Object", L"{81C5FE01-027C-3E1C-98D5-DA9C9862AA21}" },
++    { L"System.Random", L"{4E77EC8F-51D8-386C-85FE-7DC931B7A8E7}" },
++    { L"System.Collections.ArrayList", L"{6896B49D-7AFB-34DC-934E-5ADD38EEEE39}" },
++    { L"System.Collections.CaseInsensitiveComparer", L"{35E946E4-7CDA-3824-8B24-D799A96309AD}" },
++    { L"System.Collections.CaseInsensitiveHashCodeProvider", L"{47D3C68D-7D85-3227-A9E7-88451D6BADFC}" },
++    { L"System.Collections.Hashtable", L"{146855FA-309F-3D0E-BB3E-DF525F30A715}" },
++    { L"System.Collections.Queue", L"{7F976B72-4B71-3858-BEE8-8E3A3189A651}" },
++    { L"System.Collections.SortedList", L"{026CC6D7-34B2-33D5-B551-CA31EB6CE345}" },
++    { L"System.Collections.Stack", L"{4599202D-460F-3FB7-8A1C-C2CC6ED6C7C8}" },
++    { L"System.Globalization.GregorianCalendar", L"{68F8AEA9-1968-35B9-8A0E-6FDC637A4F8E}" },
++    { L"System.Globalization.HebrewCalendar", L"{2206D773-CA1C-3258-9456-CEB7706C3710}" },
++    { L"System.Globalization.HijriCalendar", L"{EE832CE3-06CA-33EF-8F01-61C7C218BD7E}" },
++    { L"System.Globalization.JapaneseCalendar", L"{374050DD-6190-3257-8812-8230BF095147}" },
++    { L"System.Globalization.JulianCalendar", L"{5C3E6CE8-B218-3762-883C-91BC987CDC2D}" },
++    { L"System.Globalization.KoreanCalendar", L"{1A06A4DC-E239-3717-89E1-D0683F3A5320}" },
++    { L"System.Globalization.TaiwanCalendar", L"{769B8B68-64F7-3B61-B744-160A9FCC3216}" },
++    { L"System.Globalization.ThaiBuddhistCalendar", L"{EC3DAC94-DF80-3017-B381-B13DCED6C4D8}" },
++    { L"System.IO.MemoryStream", L"{F5E692D9-8A87-349D-9657-F96E5799D2F4}" },
++    { L"System.IO.StringWriter", L"{27F31D55-D6C6-3676-9D42-C40F3A918636}" },
++    { L"System.Security.Cryptography.CryptoConfig", L"{9EA60ECA-3DCD-340F-8E95-67845D185999}" },
++    { L"System.Security.Cryptography.CspParameters", L"{AF60343F-6C7B-3761-839F-0C44E3CA06DA}" },
++    { L"System.Security.Cryptography.DESCryptoServiceProvider", L"{B6EB52D5-BB1C-3380-8BCA-345FF43F4B04}" },
++    { L"System.Security.Cryptography.DSACryptoServiceProvider", L"{673DFE75-9F93-304F-ABA8-D2A86BA87D7C}" },
++    { L"System.Security.Cryptography.FromBase64Transform", L"{C1ABB475-F198-39D5-BF8D-330BC7189661}" },
++    { L"System.Security.Cryptography.HMACMD5", L"{A7EDDCB5-6043-3988-921C-25E3DEE6322B}" },
++    { L"System.Security.Cryptography.HMACRIPEMD160", L"{20051D1B-321F-3E4D-A3DA-5FBE892F7EC5}" },
++    { L"System.Security.Cryptography.HMACSHA1", L"{00B01B2E-B1FE-33A6-AD40-57DE8358DC7D}" },
++    { L"System.Security.Cryptography.HMACSHA256", L"{2C314899-8F99-3041-A49D-2F6AFC0E6296}" },
++    { L"System.Security.Cryptography.HMACSHA384", L"{AE53ED01-CAB4-39CE-854A-8BF544EEEC35}" },
++    { L"System.Security.Cryptography.HMACSHA512", L"{477A7D8E-8D26-3959-88F6-F6AB7E7F50CF}" },
++    { L"System.Security.Cryptography.MACTripleDES", L"{39B68485-6773-3C46-82E9-56D8F0B4570C}" },
++    { L"System.Security.Cryptography.MD5CryptoServiceProvider", L"{D2548BF2-801A-36AF-8800-1F11FBF54361}" },
++    { L"System.Security.Cryptography.RC2CryptoServiceProvider", L"{62E92675-CB77-3FC9-8597-1A81A5F18013}" },
++    { L"System.Security.Cryptography.RIPEMD160Managed", L"{3D367908-928F-3C13-8B93-5E1718820F6D}" },
++    { L"System.Security.Cryptography.RNGCryptoServiceProvider", L"{40031115-09D2-3851-A13F-56930BE48038}" },
++    { L"System.Security.Cryptography.RSACryptoServiceProvider", L"{D9035152-6B1F-33E3-86F4-411CD21CDE0E}" },
++    { L"System.Security.Cryptography.RijndaelManaged", L"{1F9F18A3-EFC0-3913-84A5-90678A4A9A80}" },
++    { L"System.Security.Cryptography.SHA1CryptoServiceProvider", L"{FC13A7D5-E2B3-37BA-B807-7FA6238284D5}" },
++    { L"System.Security.Cryptography.SHA1Managed", L"{FDF9C30D-CCAB-3E2D-B584-9E24CE8038E3}" },
++    { L"System.Security.Cryptography.SHA256Managed", L"{44181B13-AE94-3CFB-81D1-37DB59145030}" },
++    { L"System.Security.Cryptography.SHA384Managed", L"{7FD3958D-0A14-3001-8074-0D15EAD7F05C}" },
++    { L"System.Security.Cryptography.SHA512Managed", L"{A6673C32-3943-3BBB-B476-C09A0EC0BCD6}" },
++    { L"System.Security.Cryptography.ToBase64Transform", L"{5F3A0F8D-5EF9-3AD5-94E0-53AFF8BCE960}" },
++    { L"System.Security.Cryptography.TripleDESCryptoServiceProvider", L"{DAA132BF-1170-3D8B-A0EF-E2F55A68A91D}" },
++    { L"System.Text.ASCIIEncoding", L"{9E28EF95-9C6F-3A00-B525-36A76178CC9C}" },
++    { L"System.Text.StringBuilder", L"{E724B749-18D6-36AB-9F6D-09C36D9C6016}" },
++    { L"System.Text.UTF32Encoding", L"{AE62C05D-0A02-30E7-9B51-E9D4DD157207}" },
++    { L"System.Text.UTF7Encoding", L"{3C9DCA8B-4410-3143-B801-559553EB6725}" },
++    { L"System.Text.UTF8Encoding", L"{8C40D44A-4EDE-3760-9B61-50255056D3C7}" },
++    { L"System.Text.UnicodeEncoding", L"{A0F5F5DC-337B-38D7-B1A3-FB1B95666BBF}" },
++    { L"System.Threading.Mutex", L"{D74D613D-F27F-311B-A9A3-27EBC63A1A5D}" }
++};
++
++static LSTATUS set_class_value(const WCHAR *key, const WCHAR *name, const WCHAR *value)
++{
++    return RegSetKeyValueW(HKEY_CLASSES_ROOT, key, name, REG_SZ, value, (lstrlenW(value) + 1) * sizeof(WCHAR));
++}
++
++static LSTATUS set_managed_server(const WCHAR *key, const WCHAR *class)
++{
++    LSTATUS ret;
++
++    if ((ret = set_class_value(key, L"Class", class))) return ret;
++    if ((ret = set_class_value(key, L"Assembly", L"mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089"))) return ret;
++    return set_class_value(key, L"RuntimeVersion", L"v4.0.30319");
++}
++
++static HRESULT register_managed_classes(void)
++{
++    unsigned int i;
++    WCHAR key[128];
++    HKEY category;
++    LSTATUS ret = ERROR_SUCCESS;
++
++    for (i = 0; i < ARRAY_SIZE(managed_classes) && !ret; i++)
++    {
++        const WCHAR *name = managed_classes[i].name, *clsid = managed_classes[i].clsid;
++
++        if ((ret = set_class_value(name, NULL, name))) break;
++        swprintf(key, ARRAY_SIZE(key), L"%s\\CLSID", name);
++        if ((ret = set_class_value(key, NULL, clsid))) break;
++
++        swprintf(key, ARRAY_SIZE(key), L"CLSID\\%s", clsid);
++        if ((ret = set_class_value(key, NULL, name))) break;
++        swprintf(key, ARRAY_SIZE(key), L"CLSID\\%s\\ProgId", clsid);
++        if ((ret = set_class_value(key, NULL, name))) break;
++        swprintf(key, ARRAY_SIZE(key), L"CLSID\\%s\\Implemented Categories\\{62C8FE65-4EBB-45E7-B440-6E39B2CDBF29}", clsid);
++        if ((ret = RegCreateKeyW(HKEY_CLASSES_ROOT, key, &category))) break;
++        RegCloseKey(category);
++        swprintf(key, ARRAY_SIZE(key), L"CLSID\\%s\\InprocServer32", clsid);
++        if ((ret = set_class_value(key, NULL, L"mscoree.dll"))) break;
++        if ((ret = set_class_value(key, L"ThreadingModel", L"Both"))) break;
++        if ((ret = set_managed_server(key, name))) break;
++        swprintf(key, ARRAY_SIZE(key), L"CLSID\\%s\\InprocServer32\\4.0.0.0", clsid);
++        ret = set_managed_server(key, name);
++    }
++    return HRESULT_FROM_WIN32(ret);
++}
++
++static void unregister_managed_classes(void)
++{
++    unsigned int i;
++    WCHAR key[64];
++
++    for (i = 0; i < ARRAY_SIZE(managed_classes); i++)
++    {
++        RegDeleteTreeW(HKEY_CLASSES_ROOT, managed_classes[i].name);
++        swprintf(key, ARRAY_SIZE(key), L"CLSID\\%s", managed_classes[i].clsid);
++        RegDeleteTreeW(HKEY_CLASSES_ROOT, key);
++    }
++}
++
+ HRESULT WINAPI DllRegisterServer(void)
+ {
++    HRESULT hr;
++
+     install_wine_mono();
+ 
+-    return __wine_register_resources();
++    hr = __wine_register_resources();
++    if (SUCCEEDED(hr)) hr = register_managed_classes();
++    return hr;
+ }
+ 
+ HRESULT WINAPI DllUnregisterServer(void)
+ {
++    unregister_managed_classes();
+     return __wine_unregister_resources();
+ }
+ 
+diff --git a/dlls/mscoree/mscoree_private.h b/dlls/mscoree/mscoree_private.h
+index f4638b9a..8ef73ab3 100644
+--- a/dlls/mscoree/mscoree_private.h
++++ b/dlls/mscoree/mscoree_private.h
+@@ -221,6 +221,10 @@ extern HRESULT CorDebug_Create(ICLRRuntimeHost *runtimehost, IUnknown** ppUnk);
+ 
+ extern HRESULT create_monodata(REFCLSID clsid, LPVOID *ppObj);
+ 
++extern void *get_mono_function(const char *name);
++
++extern void init_managed_dispatch(IUnknown *unk);
++
+ extern HRESULT get_file_from_strongname(WCHAR* stringnameW, WCHAR* assemblies_path, int path_length);
+ 
+ extern void runtimehost_init(void);
+diff --git a/dlls/mscoree/tests/Makefile.in b/dlls/mscoree/tests/Makefile.in
+index 624b5e6f..303e0094 100644
+--- a/dlls/mscoree/tests/Makefile.in
++++ b/dlls/mscoree/tests/Makefile.in
+@@ -1,9 +1,10 @@
+ TESTDLL   = mscoree.dll
+-IMPORTS   = ole32 shlwapi uuid shell32 advapi32
++IMPORTS   = ole32 oleaut32 shlwapi uuid shell32 advapi32
+ 
+ SOURCES = \
+ 	comtest.c \
+ 	debugging.c \
++	dispatch.c \
+ 	interfaces.idl \
+ 	metahost.c \
+ 	mscoree.c \
+diff --git a/dlls/mscoree/tests/comtest.c b/dlls/mscoree/tests/comtest.c
+index 310e0cd9..6f707102 100644
+--- a/dlls/mscoree/tests/comtest.c
++++ b/dlls/mscoree/tests/comtest.c
+@@ -114,7 +114,6 @@ static void run_test(BOOL expect_success)
+     HRESULT result_expected = expect_success ? S_OK : HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+ 
+     hr = CoCreateInstance(&CLSID_Test, NULL, CLSCTX_INPROC_SERVER, &IID_ITest, (void**)&test);
+-    todo_wine_if(!expect_success)
+     ok(hr == result_expected, "Expected %lx, got %lx\n", result_expected, hr);
+ 
+     if (hr == S_OK)
+@@ -184,7 +183,6 @@ static void run_registry_test(run_type run)
+     ok(ret == ERROR_SUCCESS, "RegSetKeyValueA returned %lx\n", ret);
+ 
+     hr = CoCreateInstance(&CLSID_Test, NULL, CLSCTX_INPROC_SERVER, &IID_ITest, (void**)&test);
+-    todo_wine_if(result_expected != S_OK)
+     ok(hr == result_expected, "Expected %lx, got %lx\n", result_expected, hr);
+ 
+     if (hr == S_OK)
+diff --git a/dlls/mscoree/tests/dispatch.c b/dlls/mscoree/tests/dispatch.c
+new file mode 100644
+index 00000000..4d4fb600
+--- /dev/null
++++ b/dlls/mscoree/tests/dispatch.c
+@@ -0,0 +1,827 @@
++/*
++ * Tests of the IDispatch of managed objects
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#define COBJMACROS
++#include <math.h>
++#include <stdio.h>
++
++#include "windows.h"
++#include "ole2.h"
++#include "dispex.h"
++#include "corerror.h"
++#include "shlwapi.h"
++
++#include "wine/test.h"
++
++#include "initguid.h"
++DEFINE_GUID( IID_IShape, 0x5f3b1c52, 0x6b0e, 0x4d0a, 0x9a, 0x53, 0x0a, 0x4c, 0x8f, 0x1d, 0x2e, 0x01 );
++DEFINE_GUID( CLSID_Shape, 0x5f3b1c52, 0x6b0e, 0x4d0a, 0x9a, 0x53, 0x0a, 0x4c, 0x8f, 0x1d, 0x2e, 0x02 );
++DEFINE_GUID( CLSID_Members, 0x5f3b1c52, 0x6b0e, 0x4d0a, 0x9a, 0x53, 0x0a, 0x4c, 0x8f, 0x1d, 0x2e, 0x03 );
++DEFINE_GUID( CLSID_Broken, 0x5f3b1c52, 0x6b0e, 0x4d0a, 0x9a, 0x53, 0x0a, 0x4c, 0x8f, 0x1d, 0x2e, 0x04 );
++static const GUID no_iid;
++
++static VARIANT int_var( int value )
++{
++    VARIANT var;
++    V_VT(&var) = VT_I4;
++    V_I4(&var) = value;
++    return var;
++}
++
++static VARIANT double_var( double value )
++{
++    VARIANT var;
++    V_VT(&var) = VT_R8;
++    V_R8(&var) = value;
++    return var;
++}
++
++/* invoke() frees the arguments */
++static VARIANT str_var( const WCHAR *value )
++{
++    VARIANT var;
++    V_VT(&var) = VT_BSTR;
++    V_BSTR(&var) = SysAllocString( value );
++    return var;
++}
++
++static VARIANT disp_var( IDispatch *value )
++{
++    VARIANT var;
++    V_VT(&var) = VT_DISPATCH;
++    V_DISPATCH(&var) = value;
++    if (value) IDispatch_AddRef( value );
++    return var;
++}
++
++/* like VBScript passes a variable */
++static VARIANT ref_var( VARIANT *value )
++{
++    VARIANT var;
++    V_VT(&var) = VT_VARIANT | VT_BYREF;
++    V_VARIANTREF(&var) = value;
++    return var;
++}
++
++static VARIANT missing_var(void)
++{
++    VARIANT var;
++    V_VT(&var) = VT_ERROR;
++    V_ERROR(&var) = DISP_E_PARAMNOTFOUND;
++    return var;
++}
++
++static VARIANT empty_var(void)
++{
++    VARIANT var;
++    V_VT(&var) = VT_EMPTY;
++    return var;
++}
++
++static DISPID get_id( IDispatch *disp, const WCHAR *name )
++{
++    DISPID id = 0xdeadbeef;
++    WCHAR *names = (WCHAR *)name;
++    HRESULT hr = IDispatch_GetIDsOfNames( disp, &no_iid, &names, 1, LOCALE_USER_DEFAULT, &id );
++
++    if (FAILED(hr))
++    {
++        ok( hr == DISP_E_UNKNOWNNAME, "got %#lx for %s\n", hr, debugstr_w(name) );
++        ok( id == DISPID_UNKNOWN, "got id %ld\n", id );
++    }
++    else ok( id != DISPID_UNKNOWN, "no id for %s\n", debugstr_w(name) );
++    return id;
++}
++
++static HRESULT invoke_id( IDispatch *disp, DISPID id, WORD flags, VARIANT *result, EXCEPINFO *info, UINT count, VARIANT *args )
++{
++    DISPID put = DISPID_PROPERTYPUT;
++    VARIANT reversed[8];
++    DISPPARAMS params = { reversed, NULL, count, 0 };
++    HRESULT hr;
++    UINT i;
++
++    for (i = 0; i < count; i++) reversed[count - 1 - i] = args[i];
++    if (flags & (DISPATCH_PROPERTYPUT | DISPATCH_PROPERTYPUTREF))
++    {
++        params.rgdispidNamedArgs = &put;
++        params.cNamedArgs = 1;
++    }
++    if (result) memset( result, 0xcc, sizeof(*result) );
++    if (info) memset( info, 0, sizeof(*info) );
++    hr = IDispatch_Invoke( disp, id, &no_iid, LOCALE_USER_DEFAULT, flags, &params, result, info, NULL );
++    for (i = 0; i < count; i++) if (!V_ISBYREF(&args[i])) VariantClear( &args[i] );
++    return hr;
++}
++
++static HRESULT invoke( IDispatch *disp, const WCHAR *name, WORD flags, VARIANT *result, EXCEPINFO *info, UINT count, VARIANT *args )
++{
++    DISPID id = get_id( disp, name );
++
++    ok( id != DISPID_UNKNOWN, "%s not found\n", debugstr_w(name) );
++    return invoke_id( disp, id, flags, result, info, count, args );
++}
++
++#define ARGS(...) ARRAY_SIZE(((VARIANT[]){__VA_ARGS__})), (VARIANT[]){__VA_ARGS__}
++
++#define check_int(disp, name, expect, ...) check_int_( __LINE__, disp, name, VT_I4, expect, __VA_ARGS__ )
++#define check_bool(disp, name, expect, ...) check_int_( __LINE__, disp, name, VT_BOOL, expect ? VARIANT_TRUE : VARIANT_FALSE, __VA_ARGS__ )
++static void check_int_( int line, IDispatch *disp, const WCHAR *name, VARTYPE vt, int expect, UINT count, VARIANT *args )
++{
++    VARIANT var;
++    HRESULT hr;
++
++    hr = invoke( disp, name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &var, NULL, count, args );
++    ok_(__FILE__, line)( hr == S_OK, "%s failed, hr %#lx\n", debugstr_w(name), hr );
++    if (FAILED(hr)) return;
++    ok_(__FILE__, line)( V_VT(&var) == vt, "got type %u\n", V_VT(&var) );
++    if (vt == VT_BOOL) ok_(__FILE__, line)( V_BOOL(&var) == expect, "got %d\n", V_BOOL(&var) );
++    else ok_(__FILE__, line)( V_I4(&var) == expect, "got %ld\n", V_I4(&var) );
++    VariantClear( &var );
++}
++
++#define check_str(disp, name, expect, ...) check_str_( __LINE__, disp, name, expect, __VA_ARGS__ )
++static void check_str_( int line, IDispatch *disp, const WCHAR *name, const WCHAR *expect, UINT count, VARIANT *args )
++{
++    VARIANT var;
++    HRESULT hr;
++
++    hr = invoke( disp, name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &var, NULL, count, args );
++    ok_(__FILE__, line)( hr == S_OK, "%s failed, hr %#lx\n", debugstr_w(name), hr );
++    if (FAILED(hr)) return;
++    ok_(__FILE__, line)( V_VT(&var) == VT_BSTR, "got type %u\n", V_VT(&var) );
++    if (V_VT(&var) == VT_BSTR)
++        ok_(__FILE__, line)( !wcscmp( V_BSTR(&var) ? V_BSTR(&var) : L"(null)", expect ), "got %s\n", debugstr_w(V_BSTR(&var)) );
++    VariantClear( &var );
++}
++
++static HRESULT call( IDispatch *disp, const WCHAR *name, UINT count, VARIANT *args )
++{
++    return invoke( disp, name, DISPATCH_METHOD, NULL, NULL, count, args );
++}
++
++static HRESULT put( IDispatch *disp, const WCHAR *name, UINT count, VARIANT *args )
++{
++    return invoke( disp, name, DISPATCH_PROPERTYPUT, NULL, NULL, count, args );
++}
++
++static IDispatch *create_object( const WCHAR *progid )
++{
++    IDispatch *disp = NULL;
++    CLSID clsid;
++    HRESULT hr;
++
++    if (FAILED(CLSIDFromProgID( progid, &clsid ))) return NULL;
++    hr = CoCreateInstance( &clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&disp );
++    ok( hr == S_OK, "%s: got hr %#lx\n", debugstr_w(progid), hr );
++    return disp;
++}
++
++static IEnumVARIANT *get_enumerator( IDispatch *disp )
++{
++    IEnumVARIANT *enumerator = NULL;
++    VARIANT var;
++    HRESULT hr;
++
++    hr = invoke_id( disp, DISPID_NEWENUM, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &var, NULL, 0, NULL );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    if (FAILED(hr)) return NULL;
++    ok( V_VT(&var) == VT_UNKNOWN || V_VT(&var) == VT_DISPATCH, "got type %u\n", V_VT(&var) );
++    hr = IUnknown_QueryInterface( V_UNKNOWN(&var), &IID_IEnumVARIANT, (void **)&enumerator );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    VariantClear( &var );
++    return enumerator;
++}
++
++static void test_collections(void)
++{
++    IEnumVARIANT *enumerator;
++    IDispatch *list, *disp;
++    VARIANT var, vars[3];
++    EXCEPINFO info;
++    ULONG fetched;
++    HRESULT hr;
++    DISPID id;
++
++    if (!(list = create_object( L"System.Collections.ArrayList" )))
++    {
++        win_skip( ".NET Framework isn't installed\n" );
++        return;
++    }
++    check_int( list, L"Add", 0, ARGS( str_var( L"b" ) ));
++    check_int( list, L"add", 1, ARGS( str_var( L"a" ) ));
++    check_int( list, L"Count", 2, 0, NULL );
++    hr = call( list, L"Sort", 0, NULL );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    check_str( list, L"Item", L"a", ARGS( int_var( 0 ) ));
++    ok( get_id( list, L"Item" ) == DISPID_VALUE, "got id %#lx\n", get_id( list, L"Item" ));
++    hr = put( list, L"Item", ARGS( int_var( 1 ), int_var( 5 ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    check_int( list, L"Item", 5, ARGS( int_var( 1 ) ));
++
++    /* overloads: methods that belong to an interface come last */
++    check_int( list, L"IndexOf", 1, ARGS( int_var( 5 ), int_var( 0 ) ));
++    check_int( list, L"IndexOf_2", -1, ARGS( int_var( 5 ), int_var( 0 ), int_var( 1 ) ));
++    check_int( list, L"IndexOf_3", 0, ARGS( str_var( L"a" ) ));
++    check_bool( list, L"Contains", TRUE, ARGS( str_var( L"a" ) ));
++    check_bool( list, L"Contains", FALSE, ARGS( str_var( L"A" ) ));
++    ok( get_id( list, L"IndexOf_4" ) == DISPID_UNKNOWN, "IndexOf_4 found\n" );
++    ok( get_id( list, L"IndexOf_1" ) == DISPID_UNKNOWN, "IndexOf_1 found\n" );
++    ok( get_id( list, L"get_Count" ) == DISPID_UNKNOWN, "get_Count found\n" );
++
++    enumerator = get_enumerator( list );
++    if (enumerator)
++    {
++        hr = IEnumVARIANT_Next( enumerator, 1, vars, &fetched );
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        ok( fetched == 1, "got %lu\n", fetched );
++        ok( V_VT(&vars[0]) == VT_BSTR && !wcscmp( V_BSTR(&vars[0]), L"a" ), "got %s\n", debugstr_variant(&vars[0]) );
++        VariantClear( &vars[0] );
++        hr = IEnumVARIANT_Next( enumerator, 3, vars, &fetched );
++        ok( hr == S_FALSE, "got hr %#lx\n", hr );
++        ok( fetched == 1, "got %lu\n", fetched );
++        ok( V_VT(&vars[0]) == VT_I4 && V_I4(&vars[0]) == 5, "got %s\n", debugstr_variant(&vars[0]) );
++        hr = IEnumVARIANT_Reset( enumerator );
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        hr = IEnumVARIANT_Skip( enumerator, 1 );
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        hr = IEnumVARIANT_Skip( enumerator, 2 );
++        ok( hr == S_FALSE, "got hr %#lx\n", hr );
++        IEnumVARIANT_Release( enumerator );
++    }
++
++    hr = invoke( list, L"RemoveAt", DISPATCH_METHOD, NULL, &info, ARGS( int_var( 99 ) ));
++    ok( hr == DISP_E_EXCEPTION, "got hr %#lx\n", hr );
++    ok( info.scode == COR_E_ARGUMENTOUTOFRANGE, "got scode %#lx\n", info.scode );
++    ok( info.bstrDescription && *info.bstrDescription, "got description %s\n", debugstr_w(info.bstrDescription) );
++    ok( info.bstrSource && !wcscmp( info.bstrSource, L"mscorlib" ), "got source %s\n", debugstr_w(info.bstrSource) );
++    SysFreeString( info.bstrDescription );
++    SysFreeString( info.bstrSource );
++    hr = call( list, L"RemoveAt", ARGS( int_var( 0 ), int_var( 0 ) ));
++    ok( hr == DISP_E_BADPARAMCOUNT, "got hr %#lx\n", hr );
++    hr = invoke_id( list, 0x12345678, DISPATCH_METHOD, NULL, NULL, 0, NULL );
++    ok( hr == DISP_E_MEMBERNOTFOUND, "got hr %#lx\n", hr );
++
++    hr = invoke( list, L"ToArray", DISPATCH_METHOD, &var, NULL, 0, NULL );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&var) == (VT_ARRAY | VT_VARIANT), "got type %#x\n", V_VT(&var) );
++    ok( V_ARRAY(&var)->rgsabound[0].cElements == 2, "got %lu\n", V_ARRAY(&var)->rgsabound[0].cElements );
++    VariantClear( &var );
++
++    /* an object keeps its identity */
++    hr = call( list, L"Add", ARGS( disp_var( list ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    hr = invoke_id( list, DISPID_VALUE, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &var, NULL, ARGS( int_var( 2 ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&var) == VT_DISPATCH, "got type %u\n", V_VT(&var) );
++    if (V_VT(&var) == VT_DISPATCH) check_int( V_DISPATCH(&var), L"Count", 3, 0, NULL );
++    VariantClear( &var );
++    hr = call( list, L"Clear", 0, NULL );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    IDispatch_Release( list );
++
++    if ((disp = create_object( L"System.Collections.SortedList" )))
++    {
++        hr = call( disp, L"Add", ARGS( str_var( L"b" ), int_var( 2 ) ));
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        hr = put( disp, L"Item", ARGS( str_var( L"a" ), int_var( 1 ) ));
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        check_str( disp, L"GetKey", L"a", ARGS( int_var( 0 ) ));
++        check_int( disp, L"GetByIndex", 2, ARGS( int_var( 1 ) ));
++        check_int( disp, L"Item", 1, ARGS( str_var( L"a" ) ));
++        hr = invoke_id( disp, DISPID_VALUE, DISPATCH_PROPERTYGET, &var, NULL, ARGS( str_var( L"c" ) ));
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        ok( V_VT(&var) == VT_EMPTY, "got type %u\n", V_VT(&var) );
++
++        /* the class of the keys isn't public */
++        hr = invoke( disp, L"Keys", DISPATCH_PROPERTYGET, &var, NULL, 0, NULL );
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        ok( V_VT(&var) == VT_DISPATCH || V_VT(&var) == VT_UNKNOWN, "got type %u\n", V_VT(&var) );
++        if (V_VT(&var) == VT_DISPATCH && (enumerator = get_enumerator( V_DISPATCH(&var) )))
++        {
++            hr = IEnumVARIANT_Next( enumerator, 2, vars, &fetched );
++            ok( hr == S_OK, "got hr %#lx\n", hr );
++            ok( fetched == 2, "got %lu\n", fetched );
++            ok( V_VT(&vars[1]) == VT_BSTR && !wcscmp( V_BSTR(&vars[1]), L"b" ), "got %s\n", debugstr_variant(&vars[1]) );
++            VariantClear( &vars[0] );
++            VariantClear( &vars[1] );
++            IEnumVARIANT_Release( enumerator );
++        }
++        VariantClear( &var );
++
++        /* the items of a dictionary are structures */
++        if ((enumerator = get_enumerator( disp )))
++        {
++            hr = IEnumVARIANT_Next( enumerator, 1, vars, NULL );
++            ok( hr == S_OK, "got hr %#lx\n", hr );
++            ok( V_VT(&vars[0]) == VT_DISPATCH, "got type %u\n", V_VT(&vars[0]) );
++            if (V_VT(&vars[0]) == VT_DISPATCH)
++            {
++                check_str( V_DISPATCH(&vars[0]), L"Key", L"a", 0, NULL );
++                check_int( V_DISPATCH(&vars[0]), L"Value", 1, 0, NULL );
++            }
++            VariantClear( &vars[0] );
++            IEnumVARIANT_Release( enumerator );
++        }
++        IDispatch_Release( disp );
++    }
++
++    if ((disp = create_object( L"System.Object" )))
++    {
++        /* the default member of classes without an own one */
++        id = get_id( disp, L"ToString" );
++        ok( id == DISPID_VALUE, "got id %#lx\n", id );
++        check_str( disp, L"ToString", L"System.Object", 0, NULL );
++        ok( get_id( disp, L"ReferenceEquals" ) == DISPID_UNKNOWN, "found a static method\n" );
++        hr = invoke_id( disp, DISPID_NEWENUM, DISPATCH_METHOD, &var, NULL, 0, NULL );
++        ok( hr == DISP_E_MEMBERNOTFOUND, "got hr %#lx\n", hr );
++        IDispatch_Release( disp );
++    }
++}
++
++static void test_encoding(void)
++{
++    static const BYTE md5[] = { 0x90,0x01,0x50,0x98,0x3c,0xd2,0x4f,0xb0,0xd6,0x96,0x3f,0x7d,0x28,0xe1,0x7f,0x72 };
++    static const WCHAR *hashes[] = { L"MD5CryptoServiceProvider", L"SHA1CryptoServiceProvider", L"SHA1Managed",
++            L"SHA256Managed", L"SHA384Managed", L"SHA512Managed", L"RIPEMD160Managed", L"HMACSHA1", L"HMACSHA256" };
++    static const UINT sizes[] = { 16, 20, 20, 32, 48, 64, 20, 20, 32 };
++    IDispatch *disp, *hash;
++    WCHAR name[80];
++    VARIANT bytes, var;
++    HRESULT hr;
++    UINT i;
++
++    if (!(disp = create_object( L"System.Text.UTF8Encoding" )))
++    {
++        win_skip( ".NET Framework isn't installed\n" );
++        return;
++    }
++    check_int( disp, L"GetByteCount_2", 5, ARGS( str_var( L"ab\x20ac" ) ));
++    hr = invoke( disp, L"GetBytes_4", DISPATCH_METHOD, &bytes, NULL, ARGS( str_var( L"abc" ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&bytes) == (VT_ARRAY | VT_UI1), "got type %#x\n", V_VT(&bytes) );
++    ok( V_ARRAY(&bytes)->rgsabound[0].cElements == 3, "got %lu\n", V_ARRAY(&bytes)->rgsabound[0].cElements );
++    ok( !memcmp( V_ARRAY(&bytes)->pvData, "abc", 3 ), "wrong data\n" );
++    check_str( disp, L"GetString", L"abc", ARGS( ref_var( &bytes ) ));
++    check_str( disp, L"GetString_2", L"b", ARGS( ref_var( &bytes ), int_var( 1 ), int_var( 1 ) ));
++
++    for (i = 0; i < ARRAY_SIZE(hashes); i++)
++    {
++        winetest_push_context( "%s", debugstr_w(hashes[i]) );
++        swprintf( name, ARRAY_SIZE(name), L"System.Security.Cryptography.%s", hashes[i] );
++        if ((hash = create_object( name )))
++        {
++            check_int( hash, L"HashSize", sizes[i] * 8, 0, NULL );
++            hr = invoke( hash, L"ComputeHash_2", DISPATCH_METHOD, &var, NULL, ARGS( ref_var( &bytes ) ));
++            ok( hr == S_OK, "got hr %#lx\n", hr );
++            ok( V_VT(&var) == (VT_ARRAY | VT_UI1), "got type %#x\n", V_VT(&var) );
++            if (V_VT(&var) == (VT_ARRAY | VT_UI1))
++            {
++                ok( V_ARRAY(&var)->rgsabound[0].cElements == sizes[i], "got %lu\n", V_ARRAY(&var)->rgsabound[0].cElements );
++                if (!i) ok( !memcmp( V_ARRAY(&var)->pvData, md5, sizeof(md5) ), "wrong hash\n" );
++            }
++            VariantClear( &var );
++            IDispatch_Release( hash );
++        }
++        else ok( 0, "not registered\n" );
++        winetest_pop_context();
++    }
++    VariantClear( &bytes );
++    IDispatch_Release( disp );
++
++    if ((disp = create_object( L"System.Text.StringBuilder" )))
++    {
++        hr = call( disp, L"Append_3", ARGS( str_var( L"text" ) ));
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        hr = call( disp, L"Append_10", ARGS( int_var( 12 ) ));
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        hr = call( disp, L"AppendFormat_4", ARGS( str_var( L" {0}/{1}" ), str_var( L"a" ), int_var( 3 ) ));
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        check_str( disp, L"ToString", L"text12 a/3", 0, NULL );
++        IDispatch_Release( disp );
++    }
++    if ((disp = create_object( L"System.IO.StringWriter" )))
++    {
++        hr = call( disp, L"Write_12", ARGS( str_var( L"text" ) ));
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        hr = call( disp, L"WriteLine_13", ARGS( str_var( L"line" ) ));
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        check_str( disp, L"ToString", L"textline\r\n", 0, NULL );
++        IDispatch_Release( disp );
++    }
++    if ((disp = create_object( L"System.Random" )))
++    {
++        check_int( disp, L"Next_2", 6, ARGS( int_var( 6 ), int_var( 7 ) ));
++        check_int( disp, L"Next_3", 0, ARGS( int_var( 1 ) ));
++        IDispatch_Release( disp );
++    }
++}
++
++static BOOL compile_classes( char *dll )
++{
++    static const char compiler[] = "C:\\windows\\Microsoft.NET\\Framework\\v2.0.50727\\csc.exe";
++    char temp[MAX_PATH], source[MAX_PATH], cmdline[3 * MAX_PATH];
++    STARTUPINFOA si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    HANDLE file;
++    HRSRC rsrc;
++    DWORD size;
++    BOOL ret;
++
++    if (GetFileAttributesA( compiler ) == INVALID_FILE_ATTRIBUTES) return FALSE;
++    GetTempPathA( sizeof(temp), temp );
++    sprintf( source, "%sdispatchtest.cs", temp );
++    sprintf( dll, "%sdispatchtest.dll", temp );
++    DeleteFileA( dll );
++
++    rsrc = FindResourceA( NULL, "dispatch.cs", (const char *)RT_RCDATA );
++    ok( rsrc != NULL, "no source, error %lu\n", GetLastError() );
++    file = CreateFileA( source, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    ret = WriteFile( file, LockResource( LoadResource( NULL, rsrc )), SizeofResource( NULL, rsrc ), &size, NULL );
++    ok( ret, "got error %lu\n", GetLastError() );
++    CloseHandle( file );
++
++    sprintf( cmdline, "%s /nologo /t:library /out:\"%s\" \"%s\"", compiler, dll, source );
++    ret = CreateProcessA( compiler, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
++    ok( ret, "got error %lu\n", GetLastError() );
++    if (ret) wait_child_process( &pi );
++    DeleteFileA( source );
++    ret = GetFileAttributesA( dll ) != INVALID_FILE_ATTRIBUTES;
++    ok( ret, "compilation failed\n" );
++    return ret;
++}
++
++static BOOL register_class( const CLSID *clsid, const char *name, const char *dll )
++{
++    static const char assembly[] = "dispatchtest, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null";
++    char key[100], codebase[MAX_PATH + 10], *p;
++
++    sprintf( key, "CLSID\\%s\\InprocServer32", wine_dbgstr_guid( clsid ));
++    if (RegSetKeyValueA( HKEY_CLASSES_ROOT, key, NULL, REG_SZ, "mscoree.dll", sizeof("mscoree.dll") )) return FALSE;
++    RegSetKeyValueA( HKEY_CLASSES_ROOT, key, "ThreadingModel", REG_SZ, "Both", sizeof("Both") );
++    RegSetKeyValueA( HKEY_CLASSES_ROOT, key, "Class", REG_SZ, name, strlen( name ) + 1 );
++    RegSetKeyValueA( HKEY_CLASSES_ROOT, key, "Assembly", REG_SZ, assembly, sizeof(assembly) );
++    sprintf( codebase, "file:///%s", dll );
++    for (p = codebase; *p; p++) if (*p == '\\') *p = '/';
++    RegSetKeyValueA( HKEY_CLASSES_ROOT, key, "CodeBase", REG_SZ, codebase, strlen( codebase ) + 1 );
++    return TRUE;
++}
++
++static void unregister_class( const CLSID *clsid )
++{
++    char key[100];
++
++    sprintf( key, "CLSID\\%s", wine_dbgstr_guid( clsid ));
++    RegDeleteTreeA( HKEY_CLASSES_ROOT, key );
++}
++
++static void test_shape(void)
++{
++    IDispatch *disp, *shape;
++    DISPID id;
++    HRESULT hr;
++
++    hr = CoCreateInstance( &CLSID_Shape, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&disp );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    if (FAILED(hr)) return;
++
++    /* the class has no interface, so these are the members of the first one */
++    id = get_id( disp, L"Sides" );
++    ok( id == 10, "got id %ld\n", id );
++    check_int( disp, L"Sides", 3, 0, NULL );
++    hr = put( disp, L"Sides", ARGS( str_var( L"5" ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    check_str( disp, L"describe", L"n=5", ARGS( str_var( L"n=" ) ));
++    ok( get_id( disp, L"NotInInterface" ) == DISPID_UNKNOWN, "found a method of the class\n" );
++
++    hr = IDispatch_QueryInterface( disp, &IID_IShape, (void **)&shape );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    if (hr == S_OK)
++    {
++        ok( get_id( shape, L"Describe" ) == 11, "got id %ld\n", get_id( shape, L"Describe" ));
++        check_int( shape, L"Sides", 5, 0, NULL );
++        IDispatch_Release( shape );
++    }
++    IDispatch_Release( disp );
++}
++
++static void test_members(void)
++{
++    static const struct
++    {
++        const WCHAR *name;
++        VARTYPE vt;
++    }
++    types[] =
++    {
++        { L"System.Int16", VT_I2 }, { L"System.Int32", VT_I4 }, { L"System.Int64", VT_I8 },
++        { L"System.Byte", VT_UI1 }, { L"System.UInt32", VT_UI4 }, { L"System.Single", VT_R4 },
++        { L"System.Double", VT_R8 }, { L"System.Boolean", VT_BOOL }, { L"System.String", VT_BSTR },
++        { L"System.DateTime", VT_DATE }, { L"System.Decimal", VT_CY }, { L"System.Decimal", VT_DECIMAL },
++        { L"System.DBNull", VT_NULL }, { L"null", VT_EMPTY },
++    };
++    SAFEARRAYBOUND bounds[2] = { { 2, 0 }, { 3, 1 } };
++    IDispatch *disp, *shape;
++    IEnumVARIANT *enumerator;
++    VARIANT var, var2, vars[4];
++    LONG index[2];
++    EXCEPINFO info;
++    ITypeInfo *typeinfo;
++    SAFEARRAY *array;
++    ULONG fetched;
++    BSTR str;
++    HRESULT hr;
++    UINT i, count;
++
++    hr = CoCreateInstance( &CLSID_Members, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&disp );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    if (FAILED(hr)) return;
++
++    /* properties and fields */
++    check_int( disp, L"Field", 7, 0, NULL );
++    hr = put( disp, L"Field", ARGS( double_var( 8.0 ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    check_int( disp, L"Field", 8, 0, NULL );
++    check_int( disp, L"Constant", 9, 0, NULL );
++    check_str( disp, L"Text", L"text", 0, NULL );
++    hr = put( disp, L"text", ARGS( int_var( 12 ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    check_str( disp, L"TEXT", L"12", 0, NULL );
++    hr = invoke_id( disp, DISPID_VALUE, DISPATCH_PROPERTYPUT, NULL, NULL, ARGS( int_var( 2 ), str_var( L"item" ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    check_str( disp, L"Item", L"item", ARGS( int_var( 2 ) ));
++
++    /* which methods are there? */
++    check_int( disp, L"Over", 1, ARGS( int_var( 1 ) ));
++    check_int( disp, L"Over_2", 2, ARGS( int_var( 1 ) ));
++    check_int( disp, L"Over_3", 3, ARGS( int_var( 1 ), int_var( 2 ) ));
++    ok( get_id( disp, L"Over_4" ) == DISPID_UNKNOWN, "found an invisible method\n" );
++    ok( get_id( disp, L"Static" ) == DISPID_UNKNOWN, "found a static method\n" );
++    ok( get_id( disp, L"Invisible" ) == DISPID_UNKNOWN, "found an invisible method\n" );
++    ok( get_id( disp, L"Numbered" ) == 100, "got id %ld\n", get_id( disp, L"Numbered" ));
++    check_int( disp, L"Sides", 4, 0, NULL );
++
++    /* the interface has its own ids */
++    hr = IDispatch_QueryInterface( disp, &IID_IShape, (void **)&shape );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    if (hr == S_OK)
++    {
++        ok( get_id( shape, L"Sides" ) == 10, "got id %ld\n", get_id( shape, L"Sides" ));
++        ok( get_id( shape, L"Text" ) == DISPID_UNKNOWN, "found a member of the class\n" );
++        check_str( shape, L"Describe", L"the members", ARGS( str_var( L"the " ) ));
++        IDispatch_Release( shape );
++    }
++
++    /* types of arguments and results */
++    for (i = 0; i < ARRAY_SIZE(types); i++)
++    {
++        winetest_push_context( "type %u", types[i].vt );
++        V_VT(&var) = VT_I4;
++        V_I4(&var) = 1;
++        if (types[i].vt == VT_NULL || types[i].vt == VT_EMPTY) V_VT(&var) = types[i].vt;
++        else VariantChangeType( &var, &var, 0, types[i].vt );
++        ok( V_VT(&var) == types[i].vt, "got type %u\n", V_VT(&var) );
++        check_str( disp, L"TypeOf", types[i].name, ARGS( ref_var( &var ) ));
++        hr = invoke( disp, L"Echo", DISPATCH_METHOD, &var2, NULL, ARGS( ref_var( &var ) ));
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        ok( V_VT(&var2) == (types[i].vt == VT_CY ? VT_DECIMAL : types[i].vt), "got type %u\n", V_VT(&var2) );
++        if (types[i].vt != VT_NULL && types[i].vt != VT_EMPTY)
++        {
++            VariantChangeType( &var2, &var2, 0, VT_R8 );
++            ok( V_VT(&var2) == VT_R8 && fabs( V_R8(&var2) ) == 1.0, "got %s\n", debugstr_variant(&var2) );
++        }
++        VariantClear( &var2 );
++        VariantClear( &var );
++        winetest_pop_context();
++    }
++    check_str( disp, L"TypeOf", L"DispatchTest.Members", ARGS( disp_var( disp ) ));
++    check_int( disp, L"After", 6, ARGS( int_var( 5 ) ));
++    check_bool( disp, L"Not", TRUE, ARGS( int_var( 0 ) ));
++    check_bool( disp, L"IsSelf", TRUE, ARGS( disp_var( disp ) ));
++    check_str( disp, L"Nothing", L"(null)", 0, NULL );
++    hr = invoke( disp, L"Upper", DISPATCH_METHOD, &var, NULL, ARGS( int_var( 'x' ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&var) == VT_UI2 && V_UI2(&var) == 'X', "got %s\n", debugstr_variant(&var) );
++    hr = invoke( disp, L"Long", DISPATCH_METHOD, &var, NULL, ARGS( int_var( 3 ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&var) == VT_I8 && V_I8(&var) == 3, "got %s\n", debugstr_variant(&var) );
++    hr = invoke( disp, L"Twice", DISPATCH_METHOD, &var, NULL, ARGS( double_var( 1.25 ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&var) == VT_DECIMAL, "got type %u\n", V_VT(&var) );
++    hr = VariantChangeType( &var, &var, 0, VT_R8 );
++    ok( hr == S_OK && V_R8(&var) == 2.5, "got %s\n", debugstr_variant(&var) );
++    V_VT(&var2) = VT_DATE;
++    V_DATE(&var2) = 40000.5;
++    hr = invoke( disp, L"NextDay", DISPATCH_METHOD, &var, NULL, ARGS( ref_var( &var2 ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&var) == VT_DATE && V_DATE(&var) == 40001.5, "got %s\n", debugstr_variant(&var) );
++    hr = invoke( disp, L"Where", DISPATCH_METHOD, &var, NULL, 0, NULL );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&var) == VT_DISPATCH || broken( V_VT(&var) == VT_RECORD ), "got type %u\n", V_VT(&var) );
++    if (V_VT(&var) == VT_DISPATCH) check_int( V_DISPATCH(&var), L"Y", 4, 0, NULL );
++    VariantClear( &var );
++
++    /* references */
++    V_VT(&var) = VT_I4;
++    V_I4(&var) = 42;
++    V_VT(&var2) = VT_BSTR;
++    V_BSTR(&var2) = SysAllocString( L"three" );
++    hr = call( disp, L"Swap", ARGS( ref_var( &var ), ref_var( &var2 ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&var) == VT_I4 && V_I4(&var) == 5, "got %s\n", debugstr_variant(&var) );
++    ok( V_VT(&var2) == VT_BSTR && !wcscmp( V_BSTR(&var2), L"42" ), "got %s\n", debugstr_variant(&var2) );
++    hr = call( disp, L"Get", ARGS( ref_var( &var2 ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&var2) == VT_R8 && V_R8(&var2) == 1.5, "got %s\n", debugstr_variant(&var2) );
++
++    /* any number of arguments */
++    check_int( disp, L"Count", 0, ARGS( str_var( L"" ) ));
++    check_int( disp, L"Count", 1, ARGS( str_var( L"" ), int_var( 1 ) ));
++    check_int( disp, L"Count", 3, ARGS( str_var( L"" ), int_var( 1 ), str_var( L"2" ), empty_var() ));
++    V_VT(&var) = VT_ARRAY | VT_VARIANT;
++    V_ARRAY(&var) = SafeArrayCreateVector( VT_VARIANT, 0, 4 );
++    check_int( disp, L"Count", 4, ARGS( str_var( L"" ), var ));
++    check_str( disp, L"Optional", L"ab", ARGS( str_var( L"a" ), str_var( L"b" ) ));
++    check_str( disp, L"Optional", L"adefault", ARGS( str_var( L"a" ) ));
++    check_str( disp, L"Optional", L"adefault", ARGS( str_var( L"a" ), missing_var() ));
++
++    /* arrays */
++    V_VT(&var) = VT_ARRAY | VT_UI1;
++    V_ARRAY(&var) = SafeArrayCreateVector( VT_UI1, 0, 4 );
++    hr = call( disp, L"Fill", ARGS( ref_var( &var ) ));
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( !memcmp( V_ARRAY(&var)->pvData, "\1\2\3\4", 4 ), "wrong data\n" );
++    VariantClear( &var );
++    hr = invoke( disp, L"Strings", DISPATCH_METHOD, &var, NULL, 0, NULL );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&var) == (VT_ARRAY | VT_BSTR), "got type %#x\n", V_VT(&var) );
++    if (V_VT(&var) == (VT_ARRAY | VT_BSTR))
++    {
++        BSTR *strings = V_ARRAY(&var)->pvData;
++        ok( V_ARRAY(&var)->rgsabound[0].cElements == 3, "got %lu\n", V_ARRAY(&var)->rgsabound[0].cElements );
++        ok( !wcscmp( strings[0], L"one" ) && !strings[1] && !wcscmp( strings[2], L"three" ), "wrong strings\n" );
++    }
++    VariantClear( &var );
++    hr = invoke( disp, L"Matrix", DISPATCH_METHOD, &var, NULL, 0, NULL );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&var) == (VT_ARRAY | VT_I4), "got type %#x\n", V_VT(&var) );
++    if (V_VT(&var) == (VT_ARRAY | VT_I4))
++    {
++        int value = 0;
++        ok( SafeArrayGetDim( V_ARRAY(&var) ) == 2, "got %u\n", SafeArrayGetDim( V_ARRAY(&var) ));
++        index[0] = 1;
++        index[1] = 0;
++        hr = SafeArrayGetElement( V_ARRAY(&var), index, &value );
++        ok( hr == S_OK && value == 4, "got %#lx, %d\n", hr, value );
++        index[1] = 2;
++        hr = SafeArrayGetElement( V_ARRAY(&var), index, &value );
++        ok( hr == S_OK && value == 6, "got %#lx, %d\n", hr, value );
++        check_int( disp, L"Element", 3, ARGS( ref_var( &var ), int_var( 0 ), int_var( 2 ) ));
++    }
++    VariantClear( &var );
++    bounds[1].lLbound = 0;
++    array = SafeArrayCreate( VT_VARIANT, 2, bounds );
++    var2 = int_var( 77 );
++    index[0] = 1;
++    index[1] = 2;
++    SafeArrayPutElement( array, index, &var2 );
++    V_VT(&var) = VT_ARRAY | VT_VARIANT;
++    V_ARRAY(&var) = array;
++    check_int( disp, L"Element", 77, ARGS( var, int_var( 1 ), int_var( 2 ) ));
++
++    /* enumerators that the compiler made */
++    hr = invoke( disp, L"Numbers", DISPATCH_METHOD, &var, NULL, 0, NULL );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    ok( V_VT(&var) == VT_DISPATCH || V_VT(&var) == VT_UNKNOWN, "got type %u\n", V_VT(&var) );
++    if (V_VT(&var) == VT_DISPATCH && (enumerator = get_enumerator( V_DISPATCH(&var) )))
++    {
++        hr = IEnumVARIANT_Next( enumerator, 4, vars, &fetched );
++        ok( hr == S_FALSE, "got hr %#lx\n", hr );
++        ok( fetched == 3, "got %lu\n", fetched );
++        ok( V_VT(&vars[0]) == VT_I4 && V_I4(&vars[0]) == 1, "got %s\n", debugstr_variant(&vars[0]) );
++        ok( V_VT(&vars[1]) == VT_BSTR, "got %s\n", debugstr_variant(&vars[1]) );
++        ok( V_VT(&vars[2]) == VT_EMPTY, "got %s\n", debugstr_variant(&vars[2]) );
++        VariantClear( &vars[1] );
++        IEnumVARIANT_Release( enumerator );
++    }
++    VariantClear( &var );
++
++    /* errors */
++    hr = invoke( disp, L"Throw", DISPATCH_METHOD, NULL, &info, ARGS( str_var( L"message" ) ));
++    ok( hr == DISP_E_EXCEPTION, "got hr %#lx\n", hr );
++    ok( info.scode == COR_E_INVALIDOPERATION, "got scode %#lx\n", info.scode );
++    ok( info.bstrDescription && !wcscmp( info.bstrDescription, L"message" ), "got %s\n", debugstr_w(info.bstrDescription) );
++    ok( info.bstrSource && !wcscmp( info.bstrSource, L"dispatchtest" ), "got %s\n", debugstr_w(info.bstrSource) );
++    SysFreeString( info.bstrDescription );
++    SysFreeString( info.bstrSource );
++    hr = call( disp, L"ThrowError", ARGS( int_var( 0x80041234 ) ));
++    ok( hr == 0x80041234, "got hr %#lx\n", hr );
++    hr = call( disp, L"Throw", 0, NULL );
++    ok( FAILED(hr), "got hr %#lx\n", hr );
++    hr = call( disp, L"Over", ARGS( str_var( L"text" ) ));
++    ok( FAILED(hr), "got hr %#lx\n", hr );
++    hr = put( disp, L"Constant", ARGS( int_var( 1 ) ));
++    ok( FAILED(hr), "got hr %#lx\n", hr );
++    check_int( disp, L"Constant", 9, 0, NULL );
++
++    /* type information */
++    hr = IDispatch_GetTypeInfoCount( disp, &count );
++    ok( hr == S_OK, "got hr %#lx\n", hr );
++    if (count && SUCCEEDED(IDispatch_GetTypeInfo( disp, 0, LOCALE_USER_DEFAULT, &typeinfo )))
++    {
++        TYPEATTR *attr;
++        DISPID id;
++        WCHAR *name = (WCHAR *)L"Over_2";
++
++        hr = ITypeInfo_GetDocumentation( typeinfo, MEMBERID_NIL, &str, NULL, NULL, NULL );
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        ok( !wcscmp( str, L"Members" ) || broken( !wcscmp( str, L"_Members" )), "got %s\n", debugstr_w(str) );
++        SysFreeString( str );
++        hr = ITypeInfo_GetIDsOfNames( typeinfo, &name, 1, &id );
++        ok( hr == S_OK || broken( FAILED(hr) ), "got hr %#lx\n", hr );
++        if (hr == S_OK) ok( id == get_id( disp, L"Over_2" ), "got id %#lx\n", id );
++        hr = ITypeInfo_GetTypeAttr( typeinfo, &attr );
++        ok( hr == S_OK, "got hr %#lx\n", hr );
++        ok( attr->typekind == TKIND_DISPATCH, "got kind %u\n", attr->typekind );
++        if (id != DISPID_UNKNOWN)
++        {
++            FUNCDESC *desc;
++            BSTR names[2];
++
++            /* the methods of IDispatch are there as well */
++            hr = ITypeInfo_GetFuncDesc( typeinfo, attr->cFuncs - 1, &desc );
++            ok( hr == S_OK, "got hr %#lx\n", hr );
++            hr = ITypeInfo_GetNames( typeinfo, desc->memid, names, 1, &count );
++            ok( hr == S_OK, "got hr %#lx\n", hr );
++            ok( count == 1, "got %u\n", count );
++            ok( get_id( disp, names[0] ) == desc->memid, "got id %#lx for %s\n", desc->memid, debugstr_w(names[0]) );
++            SysFreeString( names[0] );
++            ITypeInfo_ReleaseFuncDesc( typeinfo, desc );
++        }
++        ITypeInfo_ReleaseTypeAttr( typeinfo, attr );
++        ITypeInfo_Release( typeinfo );
++    }
++    IDispatch_Release( disp );
++}
++
++START_TEST(dispatch)
++{
++    char dll[MAX_PATH];
++    char **argv;
++    IUnknown *unk;
++    HRESULT hr;
++
++    CoInitialize( NULL );
++    if (winetest_get_mainargs( &argv ) > 2)
++    {
++        test_shape();
++        test_members();
++        hr = CoCreateInstance( &CLSID_Broken, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&unk );
++        ok( hr == COR_E_INVALIDOPERATION, "got hr %#lx\n", hr );
++        CoUninitialize();
++        return;
++    }
++
++    test_collections();
++    test_encoding();
++
++    if (!compile_classes( dll )) skip( "no compiler\n" );
++    else if (!register_class( &CLSID_Shape, "DispatchTest.Shape", dll )) skip( "no rights to register classes\n" );
++    else
++    {
++        char cmdline[MAX_PATH + 20];
++        STARTUPINFOA si = { sizeof(si) };
++        PROCESS_INFORMATION pi;
++
++        register_class( &CLSID_Members, "DispatchTest.Members", dll );
++        register_class( &CLSID_Broken, "DispatchTest.Broken", dll );
++
++        /* the library is in use until the process ends */
++        sprintf( cmdline, "\"%s\" dispatch classes", argv[0] );
++        ok( CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi ), "got error %lu\n", GetLastError() );
++        wait_child_process( &pi );
++
++        unregister_class( &CLSID_Shape );
++        unregister_class( &CLSID_Members );
++        unregister_class( &CLSID_Broken );
++        ok( DeleteFileA( dll ), "got error %lu\n", GetLastError() );
++    }
++    CoUninitialize();
++}
+diff --git a/dlls/mscoree/tests/dispatch.cs b/dlls/mscoree/tests/dispatch.cs
+new file mode 100644
+index 00000000..ba29dc3d
+--- /dev/null
++++ b/dlls/mscoree/tests/dispatch.cs
+@@ -0,0 +1,101 @@
++/*
++ * Classes for the tests of IDispatch
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++using System;
++using System.Collections;
++using System.Runtime.InteropServices;
++
++namespace DispatchTest
++{
++    public enum Color { Red, Green = 5, Blue }
++
++    public struct Point
++    {
++        public int X, Y;
++    }
++
++    [Guid("5f3b1c52-6b0e-4d0a-9a53-0a4c8f1d2e01"), ComVisible(true), InterfaceType(ComInterfaceType.InterfaceIsDual)]
++    public interface IShape
++    {
++        [DispId(10)] int Sides { get; set; }
++        [DispId(11)] string Describe(string prefix);
++    }
++
++    [Guid("5f3b1c52-6b0e-4d0a-9a53-0a4c8f1d2e02"), ComVisible(true), ClassInterface(ClassInterfaceType.None)]
++    public class Shape : IShape
++    {
++        int sides = 3;
++        int IShape.Sides { get { return sides; } set { sides = value; } }
++        string IShape.Describe(string prefix) { return prefix + sides; }
++        public void NotInInterface() { }
++    }
++
++    /* implements the same interface, but shows its own members */
++    [Guid("5f3b1c52-6b0e-4d0a-9a53-0a4c8f1d2e03"), ComVisible(true), ClassInterface(ClassInterfaceType.AutoDispatch)]
++    public class Members : IShape
++    {
++        public int Field = 7;
++        public readonly int Constant = 9;
++        string text = "text";
++        object[] items = new object[4];
++
++        public string Text { get { return text; } set { text = value; } }
++        public object this[int index] { get { return items[index]; } set { items[index] = value; } }
++        public int Sides { get { return 4; } set { } }
++        public string Describe(string prefix) { return prefix + "members"; }
++
++        public int Over(int a) { return 1; }
++        [ComVisible(false)] public int Over(double a) { return -1; }
++        public int Over(string a) { return 2; }
++        public int Over(int a, int b) { return 3; }
++        public static int Static() { return 0; }
++        [ComVisible(false)] public int Invisible() { return 0; }
++        [DispId(100)] public int Numbered() { return 100; }
++
++        public void Swap(ref int number, ref string str) { int old = number; number = str.Length; str = old.ToString(); }
++        public void Get(out object obj) { obj = 1.5; }
++        public object Echo(object obj) { return obj; }
++        public string TypeOf(object obj) { return obj == null ? "null" : obj.GetType().FullName; }
++        public int Count(string name, params object[] list) { return list.Length; }
++        public string Optional(string a, [Optional, DefaultParameterValue("default")] string b) { return a + b; }
++        public Color After(Color color) { return color + 1; }
++        public decimal Twice(decimal value) { return value * 2; }
++        public DateTime NextDay(DateTime date) { return date.AddDays(1); }
++        public bool Not(bool value) { return !value; }
++        public char Upper(char c) { return char.ToUpper(c); }
++        public long Long(long value) { return value; }
++        public string Nothing() { return null; }
++        public void Fill(byte[] data) { for (int i = 0; i < data.Length; i++) data[i] = (byte)(i + 1); }
++        public string[] Strings() { return new string[] { "one", null, "three" }; }
++        public int[,] Matrix() { return new int[,] { { 1, 2, 3 }, { 4, 5, 6 } }; }
++        public int Element(object matrix, int i, int j) { return Convert.ToInt32(((Array)matrix).GetValue(i, j)); }
++        public Point Where() { Point p = new Point(); p.X = 3; p.Y = 4; return p; }
++        public Members Self() { return this; }
++        public bool IsSelf(object obj) { return obj == this; }
++        public IEnumerable Numbers() { yield return 1; yield return "two"; yield return null; }
++        public void Throw(string message) { throw new InvalidOperationException(message); }
++        public void ThrowError(int error) { throw new COMException("failed", error); }
++    }
++
++    [Guid("5f3b1c52-6b0e-4d0a-9a53-0a4c8f1d2e04"), ComVisible(true)]
++    public class Broken
++    {
++        public Broken() { throw new InvalidOperationException("broken"); }
++    }
++}
+diff --git a/dlls/mscoree/tests/resource.rc b/dlls/mscoree/tests/resource.rc
+index 34516f74..353fd6a7 100644
+--- a/dlls/mscoree/tests/resource.rc
++++ b/dlls/mscoree/tests/resource.rc
+@@ -29,6 +29,9 @@ comtest_exe.manifest RCDATA comtest_exe.manifest
+ /* @makedep: comtest_dll.manifest */
+ comtest_dll.manifest RCDATA comtest_dll.manifest
+ 
++/* @makedep: dispatch.cs */
++dispatch.cs RCDATA dispatch.cs
++
+ /* @makedep: loadpaths.exe.cs */
+ loadpaths.exe.cs RCDATA loadpaths.exe.cs
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 22:11:43 +0000
+Subject: [PATCH] vbscript: Let UBound() and LBound() work with typed arrays.
+
+Methods of objects return byte arrays, for example, whose size scripts want
+to know.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/vbscript/global.c      | 20 ++++----------------
+ dlls/vbscript/tests/api.vbs |  5 +++++
+ dlls/vbscript/tests/run.c   |  8 ++++++++
+ 3 files changed, 17 insertions(+), 16 deletions(-)
+
+diff --git a/dlls/vbscript/global.c b/dlls/vbscript/global.c
+index b88309a4..9ad52189 100644
+--- a/dlls/vbscript/global.c
++++ b/dlls/vbscript/global.c
+@@ -1233,17 +1233,11 @@ static HRESULT Global_LBound(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt,
+         array_arg = &default_value;
+     }
+ 
+-    switch(V_VT(array_arg)) {
+-    case VT_VARIANT|VT_ARRAY:
+-        sa = V_ARRAY(array_arg);
+-        break;
+-    case VT_VARIANT|VT_ARRAY|VT_BYREF:
+-        sa = *V_ARRAYREF(array_arg);
+-        break;
+-    default:
++    if(!V_ISARRAY(array_arg)) {
+         VariantClear(&default_value);
+         return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
+     }
++    sa = V_ISBYREF(array_arg) ? *V_ARRAYREF(array_arg) : V_ARRAY(array_arg);
+ 
+     if(!sa) {
+         hres = MAKE_VBSERROR(VBSE_OUT_OF_BOUNDS);
+@@ -1292,17 +1286,11 @@ static HRESULT Global_UBound(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt,
+         array_arg = &default_value;
+     }
+ 
+-    switch(V_VT(array_arg)) {
+-    case VT_VARIANT|VT_ARRAY:
+-        sa = V_ARRAY(array_arg);
+-        break;
+-    case VT_VARIANT|VT_ARRAY|VT_BYREF:
+-        sa = *V_ARRAYREF(array_arg);
+-        break;
+-    default:
++    if(!V_ISARRAY(array_arg)) {
+         VariantClear(&default_value);
+         return MAKE_VBSERROR(VBSE_TYPE_MISMATCH);
+     }
++    sa = V_ISBYREF(array_arg) ? *V_ARRAYREF(array_arg) : V_ARRAY(array_arg);
+ 
+     if(!sa) {
+         hres = MAKE_VBSERROR(VBSE_OUT_OF_BOUNDS);
+diff --git a/dlls/vbscript/tests/api.vbs b/dlls/vbscript/tests/api.vbs
+index 0d3d5e0c..94588a2e 100644
+--- a/dlls/vbscript/tests/api.vbs
++++ b/dlls/vbscript/tests/api.vbs
+@@ -323,6 +323,11 @@ ok x(1) = 2, "x(1) = " & x(1)
+ ok x(32) = 33, "x(32) = " & x(32)
+ ok ubound(x) = 32, "ubound(x) = " & ubound(x)
+ 
++x = byteArray
++Call ok(UBound(x) = 4, "UBound(byteArray) = " & UBound(x))
++Call ok(LBound(x) = 1, "LBound(byteArray) = " & LBound(x))
++Call ok(UBound(byteArray, 1) = 4, "UBound(byteArray) = " & UBound(byteArray, 1))
++
+ Dim arr2(2, 4)
+ Call ok(UBound(arr2) = 2, "UBound(x) = " & UBound(x))
+ Call ok(UBound(arr2, 1) = 2, "UBound(x) = " & UBound(x))
+diff --git a/dlls/vbscript/tests/run.c b/dlls/vbscript/tests/run.c
+index bf575cd1..f294aa34 100644
+--- a/dlls/vbscript/tests/run.c
++++ b/dlls/vbscript/tests/run.c
+@@ -153,6 +153,7 @@ DEFINE_EXPECT(OnLeaveScript);
+ #define DISPID_GLOBAL_MAXCHARSIZE     1029
+ #define DISPID_GLOBAL_INVOKEDISP      1030
+ #define DISPID_GLOBAL_INVOKEMETHOD    1031
++#define DISPID_GLOBAL_BYTEARRAY       1032
+ 
+ #define DISPID_TESTOBJ_PROPGET      2000
+ #define DISPID_TESTOBJ_PROPPUT      2001
+@@ -1300,6 +1301,7 @@ static HRESULT WINAPI Global_GetDispID(IDispatchEx *iface, BSTR bstrName, DWORD
+         { L"globalCallback",  DISPID_GLOBAL_GLOBALCALLBACK },
+         { L"invokeDisp",      DISPID_GLOBAL_INVOKEDISP },
+         { L"invokeMethod",    DISPID_GLOBAL_INVOKEMETHOD },
++        { L"byteArray",       DISPID_GLOBAL_BYTEARRAY },
+         { L"testObj",         DISPID_GLOBAL_TESTOBJ },
+         /* host property sharing its name with a builtin function */
+         { L"InputBox",        DISPID_GLOBAL_TESTOBJ },
+@@ -1427,6 +1429,12 @@ static HRESULT WINAPI Global_InvokeEx(IDispatchEx *iface, DISPID id, LCID lcid,
+         V_I4(pvarRes) = MaxCharSize;
+         return S_OK;
+ 
++    case DISPID_GLOBAL_BYTEARRAY:
++        V_VT(pvarRes) = VT_ARRAY|VT_UI1;
++        V_ARRAY(pvarRes) = SafeArrayCreateVector(VT_UI1, 1, 4);
++        ok(V_ARRAY(pvarRes) != NULL, "SafeArrayCreateVector failed\n");
++        return S_OK;
++
+     case DISPID_GLOBAL_INVOKEDISP: {
+         DISPPARAMS params = { NULL, NULL, 0, 0 };
+         VARIANT *arg = pdp->rgvarg;
+-- 
+2.43.0
+

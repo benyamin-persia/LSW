@@ -303,7 +303,7 @@ for t in $tests; do
 		;;
 	commands)
 		# command line programs of Windows, and what deleting does with links
-		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc xcopy powercfg robocopy volumes delete scripts cmd find findstr icacls setx certutil shutdown curl tar comp replace compact mountvol cmdkey system sfc query bitsadmin ping nslookup bcdedit wmic wmiscripts wmiobjects wmiperf wevtutil dism makecab where wsf netstat w32tm doskey subst tskill session help label mshta whoami runas cipher eventcreate auditpol gpresult regini ftp nbtstat at volume_tools remote_tools sdbinst nltest perf wmievents diskpart diskimage mode powershell msiexec netsh_http winhttp wininet mail discs certificates pictures player}; do
+		for t in ${COMMANDS:-choice more tree clip forfiles tzutil lists takeown waitfor sc xcopy powercfg robocopy volumes delete scripts cmd find findstr icacls setx certutil shutdown curl tar comp replace compact mountvol cmdkey system sfc query bitsadmin ping nslookup bcdedit wmic wmiscripts wmiobjects wmiperf wevtutil dism makecab where wsf netstat w32tm doskey subst tskill session help label mshta whoami runas cipher eventcreate auditpol gpresult regini ftp nbtstat at volume_tools remote_tools sdbinst nltest perf wmievents diskpart diskimage mode powershell msiexec netsh_http winhttp wininet mail discs certificates pictures player dotnet automation upnp}; do
 			TIMEOUT=2400 check "commands: $t" 0 " 0 failures" env LSW_TESTS="$bin" python3 "$top/tests/win/commands.py" "$top/build/tools/lsw" $t
 		done
 		;;

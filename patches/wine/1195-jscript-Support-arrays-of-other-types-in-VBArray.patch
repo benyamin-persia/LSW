@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 22:19:57 +0000
+Subject: [PATCH] jscript: Support arrays of other types in VBArray.
+
+Methods of objects return arrays of bytes, for example hashes, which are read
+with "new VBArray(bytes).toArray()".
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/jscript/jsutils.c    | 17 ++++++--------
+ dlls/jscript/tests/api.js |  7 ++++++
+ dlls/jscript/tests/run.c  | 12 ++++++++++
+ dlls/jscript/vbarray.c    | 47 ++++++++++++++++++++++++++++++---------
+ 4 files changed, 63 insertions(+), 20 deletions(-)
+
+diff --git a/dlls/jscript/jsutils.c b/dlls/jscript/jsutils.c
+index 1c681852..60dc0b37 100644
+--- a/dlls/jscript/jsutils.c
++++ b/dlls/jscript/jsutils.c
+@@ -890,19 +890,16 @@ HRESULT to_object(script_ctx_t *ctx, jsval_t val, IDispatch **disp)
+         WARN("object expected\n");
+         return JS_E_OBJECT_EXPECTED;
+     case JSV_VARIANT:
+-        switch(V_VT(get_variant(val))) {
+-        case VT_ARRAY|VT_VARIANT:
+-            hres = create_vbarray(ctx, V_ARRAY(get_variant(val)), &dispex);
+-            if(FAILED(hres))
+-                return hres;
+-
+-            *disp = to_disp(dispex);
+-            break;
+-
+-        default:
++        if((V_VT(get_variant(val)) & ~VT_TYPEMASK) != VT_ARRAY) {
+             FIXME("Unsupported %s\n", debugstr_variant(get_variant(val)));
+             return E_NOTIMPL;
+         }
++
++        hres = create_vbarray(ctx, V_ARRAY(get_variant(val)), &dispex);
++        if(FAILED(hres))
++            return hres;
++
++        *disp = to_disp(dispex);
+         break;
+     }
+ 
+diff --git a/dlls/jscript/tests/api.js b/dlls/jscript/tests/api.js
+index 2801f486..9c71212f 100644
+--- a/dlls/jscript/tests/api.js
++++ b/dlls/jscript/tests/api.js
+@@ -3282,6 +3282,13 @@ ok(tmp.getItem(1, 2) == 3, "tmp.getItem(1, 2) = " + tmp.getItem(1, 2));
+ ok(tmp.getItem(2, 3) == 33, "tmp.getItem(2, 3) = " + tmp.getItem(2, 3));
+ ok(tmp.getItem(3, 2) == 13, "tmp.getItem(3, 2) = " + tmp.getItem(3, 2));
+ ok(tmp.toArray() == "2,3,12,13,22,23,32,33,42,43", "tmp.toArray() = " + tmp.toArray());
++
++tmp = new VBArray(createByteArray());
++ok(tmp.lbound() == 1, "tmp.lbound() = " + tmp.lbound());
++ok(tmp.ubound() == 3, "tmp.ubound() = " + tmp.ubound());
++ok(tmp.getItem(2) === 128, "tmp.getItem(2) = " + tmp.getItem(2));
++ok(tmp.toArray() == "1,128,255", "tmp.toArray() = " + tmp.toArray());
++ok(createByteArray().getItem(3) === 255, "getItem(3) = " + createByteArray().getItem(3));
+ ok(createArray().toArray() == "2,3,12,13,22,23,32,33,42,43",
+         "createArray.toArray()=" + createArray().toArray());
+ 
+diff --git a/dlls/jscript/tests/run.c b/dlls/jscript/tests/run.c
+index 9e4fd50d..4f37cd06 100644
+--- a/dlls/jscript/tests/run.c
++++ b/dlls/jscript/tests/run.c
+@@ -180,6 +180,7 @@ DEFINE_EXPECT(BindHandler);
+ #define DISPID_GLOBAL_VCY           0x1024
+ #define DISPID_GLOBAL_TODOWINE      0x1025
+ #define DISPID_GLOBAL_TESTDESTROBJ  0x1026
++#define DISPID_GLOBAL_CREATEBYTES   0x1027
+ 
+ #define DISPID_GLOBAL_TESTPROPDELETE      0x2000
+ #define DISPID_GLOBAL_TESTNOPROPDELETE    0x2001
+@@ -1096,6 +1097,11 @@ static HRESULT WINAPI Global_GetDispID(IDispatchEx *iface, BSTR bstrName, DWORD
+         *pid = DISPID_GLOBAL_CREATEARRAY;
+         return S_OK;
+     }
++    if(!lstrcmpW(bstrName, L"createByteArray")) {
++        test_grfdex(grfdex, fdexNameCaseSensitive);
++        *pid = DISPID_GLOBAL_CREATEBYTES;
++        return S_OK;
++    }
+     if(!lstrcmpW(bstrName, L"propGetFunc")) {
+         test_grfdex(grfdex, fdexNameCaseSensitive);
+         *pid = DISPID_GLOBAL_PROPGETFUNC;
+@@ -1591,6 +1597,12 @@ static HRESULT WINAPI Global_InvokeEx(IDispatchEx *iface, DISPID id, LCID lcid,
+         return S_OK;
+     }
+ 
++    case DISPID_GLOBAL_CREATEBYTES:
++        V_VT(pvarRes) = VT_ARRAY|VT_UI1;
++        V_ARRAY(pvarRes) = SafeArrayCreateVector(VT_UI1, 1, 3);
++        memcpy(V_ARRAY(pvarRes)->pvData, "\x01\x80\xff", 3);
++        return S_OK;
++
+     case DISPID_GLOBAL_PROPGETFUNC:
+         switch(wFlags) {
+         case INVOKE_FUNC:
+diff --git a/dlls/jscript/vbarray.c b/dlls/jscript/vbarray.c
+index 55500c86..bd94881d 100644
+--- a/dlls/jscript/vbarray.c
++++ b/dlls/jscript/vbarray.c
+@@ -55,13 +55,35 @@ static HRESULT VBArray_dimensions(script_ctx_t *ctx, jsval_t vthis, WORD flags,
+     return S_OK;
+ }
+ 
++/* VARIANTs are the usual elements, but methods of objects return arrays of bytes or strings, too */
++static HRESULT get_element_value(script_ctx_t *ctx, void *data, VARTYPE vt, jsval_t *r)
++{
++    VARIANT ref, value;
++    HRESULT hres;
++
++    if(vt == VT_VARIANT)
++        return variant_to_jsval(ctx, data, r);
++
++    V_VT(&ref) = VT_BYREF|vt;
++    V_BYREF(&ref) = data;
++    V_VT(&value) = VT_EMPTY;
++    hres = VariantCopyInd(&value, &ref);
++    if(FAILED(hres))
++        return hres;
++
++    hres = variant_to_jsval(ctx, &value, r);
++    VariantClear(&value);
++    return hres;
++}
++
+ static HRESULT VBArray_getItem(script_ctx_t *ctx, jsval_t vthis, WORD flags, unsigned argc, jsval_t *argv,
+         jsval_t *r)
+ {
+     VBArrayInstance *vbarray;
+     unsigned i;
+     LONG *indexes;
+-    VARIANT out;
++    VARTYPE vt;
++    void *data;
+     HRESULT hres;
+ 
+     TRACE("\n");
+@@ -85,7 +107,7 @@ static HRESULT VBArray_getItem(script_ctx_t *ctx, jsval_t vthis, WORD flags, uns
+         }
+     }
+ 
+-    hres = SafeArrayGetElement(vbarray->safearray, indexes, (void*)&out);
++    hres = SafeArrayPtrOfIndex(vbarray->safearray, indexes, &data);
+     free(indexes);
+     if(hres == DISP_E_BADINDEX)
+         return JS_E_SUBSCRIPT_OUT_OF_RANGE;
+@@ -93,8 +115,9 @@ static HRESULT VBArray_getItem(script_ctx_t *ctx, jsval_t vthis, WORD flags, uns
+         return hres;
+ 
+     if(r) {
+-        hres = variant_to_jsval(ctx, &out, r);
+-        VariantClear(&out);
++        hres = SafeArrayGetVartype(vbarray->safearray, &vt);
++        if(SUCCEEDED(hres))
++            hres = get_element_value(ctx, data, vt, r);
+     }
+     return hres;
+ }
+@@ -136,7 +159,8 @@ static HRESULT VBArray_toArray(script_ctx_t *ctx, jsval_t vthis, WORD flags, uns
+     VBArrayInstance *vbarray;
+     jsdisp_t *array;
+     jsval_t val;
+-    VARIANT *v;
++    BYTE *data;
++    VARTYPE vt;
+     LONG i, size = 1, ubound, lbound;
+     HRESULT hres;
+ 
+@@ -152,7 +176,11 @@ static HRESULT VBArray_toArray(script_ctx_t *ctx, jsval_t vthis, WORD flags, uns
+         size *= ubound-lbound+1;
+     }
+ 
+-    hres = SafeArrayAccessData(vbarray->safearray, (void**)&v);
++    hres = SafeArrayGetVartype(vbarray->safearray, &vt);
++    if(FAILED(hres))
++        return hres;
++
++    hres = SafeArrayAccessData(vbarray->safearray, (void**)&data);
+     if(FAILED(hres))
+         return hres;
+ 
+@@ -163,7 +191,7 @@ static HRESULT VBArray_toArray(script_ctx_t *ctx, jsval_t vthis, WORD flags, uns
+     }
+ 
+     for(i=0; i<size; i++) {
+-        hres = variant_to_jsval(ctx, v, &val);
++        hres = get_element_value(ctx, data + i * SafeArrayGetElemsize(vbarray->safearray), vt, &val);
+         if(SUCCEEDED(hres)) {
+             hres = jsdisp_propput_idx(array, i, val);
+             jsval_release(val);
+@@ -173,7 +201,6 @@ static HRESULT VBArray_toArray(script_ctx_t *ctx, jsval_t vthis, WORD flags, uns
+             jsdisp_release(array);
+             return hres;
+         }
+-        v++;
+     }
+ 
+     SafeArrayUnaccessData(vbarray->safearray);
+@@ -286,13 +313,13 @@ static HRESULT VBArrayConstr_value(script_ctx_t *ctx, jsval_t vthis, WORD flags,
+ 
+     switch(flags) {
+     case DISPATCH_METHOD:
+-        if(argc<1 || !is_variant(argv[0]) || V_VT(get_variant(argv[0])) != (VT_ARRAY|VT_VARIANT))
++        if(argc<1 || !is_variant(argv[0]) || (V_VT(get_variant(argv[0])) & ~VT_TYPEMASK) != VT_ARRAY)
+             return JS_E_VBARRAY_EXPECTED;
+ 
+         return r ? jsval_copy(argv[0], r) : S_OK;
+ 
+     case DISPATCH_CONSTRUCT:
+-        if(argc<1 || !is_variant(argv[0]) || V_VT(get_variant(argv[0])) != (VT_ARRAY|VT_VARIANT))
++        if(argc<1 || !is_variant(argv[0]) || (V_VT(get_variant(argv[0])) & ~VT_TYPEMASK) != VT_ARRAY)
+             return JS_E_VBARRAY_EXPECTED;
+         if(!r)
+             return S_OK;
+-- 
+2.43.0
+

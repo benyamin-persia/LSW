@@ -652,6 +652,22 @@ a list of frames: moving pixels (RotateFlip, Crop) keeps their format, palettes 
 `player.c` has the interfaces, `playback.c` the graph of quartz and the states. The events of the graph are looked at in the window procedure and when a script asks for a state, so a loop that never looks after messages sees the end of a sound, too.
 A handler can change the media while its event is sent; `generation` in the player tells the code that sent it to stop there. `silent.c` is a renderer that throws the sound away in time; it is used when quartz can't make one for the sound device.
 
+## .NET, COM+, networks and UPnP from scripts (`mscoree.dll`, `comadmin.dll`, `netprofm.dll`, `upnp.dll`)
+
+Mono makes the COM wrappers of managed objects, but their `IDispatch` can't call anything. The slots of `IDispatch` in Mono's tables are replaced when a wrapper is handed out, and calls go through Mono's embedding functions. The dispatch ids and the
+names of overloads depend on the order of the methods in .NET Framework, which Mono's `mscorlib` doesn't keep: `sort_overloads()` has a table for the classes where it matters, and methods with `Span` or `Memory` are left out, because .NET Framework doesn't have them.
+
+`tables.c` lists every collection with its properties, types, defaults and limits, everything else goes by these tables. An object is a key in `HKLM\Software\Wine\COMAdmin` (the 64-bit view, both architectures see the same catalog) named after its key property,
+its related collections are folders below it, and only values that aren't the default are written. `install.c` runs `regsvr32` of the right architecture and takes the classes that have the DLL as server afterwards; interfaces and methods come from the type library. Removing the last component of an installed DLL
+unregisters it, like on Windows; imported ones are left alone. Passwords of applications aren't stored.
+
+What a script or program calls a network, and its category, is in `NetworkList\Profiles\{guid}` like on Windows. The profile is made when the interface is seen for the first time.
+
+`finder.c` speaks SSDP with a socket for every IPv4 address, because the routing table only sends multicast to one interface. `device.c` reads a description once into a tree (`struct description`) that never changes; the objects for devices and services are small and share it. `service.c` loads the
+description of a service when it is needed and turns arguments and results into SOAP and back with the types from there (`value.c`). A subscription to events (`events.c`) has a thread with a socket of its own, on the address that the device sees, and doesn't keep the service alive.
+Calls to programs go through `callback.c`: in a single-threaded apartment they arrive as window messages in the thread that registered the callback, so scripts get them in `WScript.Sleep`. What devices say isn't trusted: a description has to be on the computer that announced it, addresses for requests on the
+computer with the description, there are limits for sizes and depths, redirections aren't followed, and an event needs the right subscription.
+
 ## Directories that a program provides (`server/virtfs.c`, `dlls/ntdll/unix/virtfile.c`)
 
 A provider (`projectedfslib.dll`) says what is in a directory, and all programs see it. A program that misses a file, or

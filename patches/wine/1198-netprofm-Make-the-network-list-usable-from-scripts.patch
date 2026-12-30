@@ -1,0 +1,1532 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 22:31:06 +0000
+Subject: [PATCH] netprofm: Make the network list usable from scripts.
+
+Scripts read the names of networks and set their category with it. Names and
+categories are kept where Windows has them in the registry. A network keeps
+its manager now, and GetNetworkConnections() doesn't return the connections
+of other networks any more.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/netprofm/Makefile.in        |   6 +-
+ dlls/netprofm/dispatch.c         | 232 ++++++++++++++++++++++++
+ dlls/netprofm/list.c             | 295 ++++++++++++++++++++++---------
+ dlls/netprofm/main.c             |  14 ++
+ dlls/netprofm/netprofm.idl       |  22 ++-
+ dlls/netprofm/netprofm_private.h |  24 +++
+ dlls/netprofm/profile.c          | 176 ++++++++++++++++++
+ dlls/netprofm/tests/list.c       | 242 ++++++++++++++++++++++++-
+ include/netlistmgr.idl           |   7 +
+ 9 files changed, 922 insertions(+), 96 deletions(-)
+ create mode 100644 dlls/netprofm/dispatch.c
+ create mode 100644 dlls/netprofm/profile.c
+
+diff --git a/dlls/netprofm/Makefile.in b/dlls/netprofm/Makefile.in
+index 488a79ca..5493b359 100644
+--- a/dlls/netprofm/Makefile.in
++++ b/dlls/netprofm/Makefile.in
+@@ -1,7 +1,9 @@
+ MODULE    = netprofm.dll
+-IMPORTS   = iphlpapi
++IMPORTS   = iphlpapi oleaut32 ole32 advapi32
+ 
+ SOURCES = \
++	dispatch.c \
+ 	list.c \
+ 	main.c \
+-	netprofm.idl
++	netprofm.idl \
++	profile.c
+diff --git a/dlls/netprofm/dispatch.c b/dlls/netprofm/dispatch.c
+new file mode 100644
+index 00000000..f92b8620
+--- /dev/null
++++ b/dlls/netprofm/dispatch.c
+@@ -0,0 +1,232 @@
++/*
++ * Network lists for scripts
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++
++#include <stdarg.h>
++#include "windef.h"
++#include "winbase.h"
++#include "objbase.h"
++#include "oleauto.h"
++#include "netlistmgr.h"
++
++#include "wine/debug.h"
++#include "netprofm_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(netprofm);
++
++static const GUID LIBID_NETWORKLIST = {0xdcb00d01, 0x570f, 0x4a9b, {0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b}};
++
++static const IID *const typeinfo_ids[LAST_tid] =
++{
++    &IID_INetworkListManager,
++    &IID_IEnumNetworks,
++    &IID_IEnumNetworkConnections,
++    &IID_INetwork,
++    &IID_INetworkConnection
++};
++
++static ITypeInfo *typeinfos[LAST_tid];
++
++static HRESULT load_typeinfo( enum typeinfo_id tid )
++{
++    ITypeInfo *typeinfo;
++    ITypeLib *typelib;
++    HRESULT hr;
++
++    if (typeinfos[tid]) return S_OK;
++
++    if (FAILED(hr = LoadRegTypeLib( &LIBID_NETWORKLIST, 1, 0, LOCALE_SYSTEM_DEFAULT, &typelib )))
++    {
++        ERR( "Failed to load the type library, hr %#lx.\n", hr );
++        return hr;
++    }
++    hr = ITypeLib_GetTypeInfoOfGuid( typelib, typeinfo_ids[tid], &typeinfo );
++    ITypeLib_Release( typelib );
++    if (FAILED(hr))
++    {
++        ERR( "Failed to get the type info of %s, hr %#lx.\n", debugstr_guid( typeinfo_ids[tid] ), hr );
++        return hr;
++    }
++    if (InterlockedCompareExchangePointer( (void **)&typeinfos[tid], typeinfo, NULL )) ITypeInfo_Release( typeinfo );
++    return S_OK;
++}
++
++void release_typeinfos(void)
++{
++    int i;
++
++    for (i = 0; i < LAST_tid; i++) if (typeinfos[i]) ITypeInfo_Release( typeinfos[i] );
++}
++
++HRESULT dispatch_get_typeinfo( enum typeinfo_id tid, UINT index, ITypeInfo **info )
++{
++    HRESULT hr;
++
++    *info = NULL;
++    if (index) return DISP_E_BADINDEX;
++    if (FAILED(hr = load_typeinfo( tid ))) return hr;
++    *info = typeinfos[tid];
++    ITypeInfo_AddRef( *info );
++    return S_OK;
++}
++
++HRESULT dispatch_get_ids( enum typeinfo_id tid, LPOLESTR *names, UINT count, DISPID *dispid )
++{
++    HRESULT hr = load_typeinfo( tid );
++    return FAILED(hr) ? hr : ITypeInfo_GetIDsOfNames( typeinfos[tid], names, count, dispid );
++}
++
++HRESULT dispatch_invoke( enum typeinfo_id tid, void *iface, DISPID member, WORD flags, DISPPARAMS *params, VARIANT *result,
++                         EXCEPINFO *excep_info, UINT *arg_err )
++{
++    HRESULT hr = load_typeinfo( tid );
++    return FAILED(hr) ? hr : ITypeInfo_Invoke( typeinfos[tid], iface, member, flags, params, result, excep_info, arg_err );
++}
++
++struct enum_variant
++{
++    IEnumVARIANT IEnumVARIANT_iface;
++    LONG refs;
++    ULONG count, pos;
++    IDispatch *items[1];
++};
++
++static inline struct enum_variant *impl_from_IEnumVARIANT( IEnumVARIANT *iface )
++{
++    return CONTAINING_RECORD( iface, struct enum_variant, IEnumVARIANT_iface );
++}
++
++static HRESULT WINAPI enum_variant_QueryInterface( IEnumVARIANT *iface, REFIID riid, void **obj )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_guid( riid ), obj );
++
++    if (IsEqualIID( riid, &IID_IEnumVARIANT ) || IsEqualIID( riid, &IID_IUnknown ))
++    {
++        *obj = iface;
++        IEnumVARIANT_AddRef( iface );
++        return S_OK;
++    }
++    WARN( "interface not supported %s\n", debugstr_guid( riid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI enum_variant_AddRef( IEnumVARIANT *iface )
++{
++    struct enum_variant *iter = impl_from_IEnumVARIANT( iface );
++    return InterlockedIncrement( &iter->refs );
++}
++
++static ULONG WINAPI enum_variant_Release( IEnumVARIANT *iface )
++{
++    struct enum_variant *iter = impl_from_IEnumVARIANT( iface );
++    LONG refs = InterlockedDecrement( &iter->refs );
++    ULONG i;
++
++    if (!refs)
++    {
++        for (i = 0; i < iter->count; i++) IDispatch_Release( iter->items[i] );
++        free( iter );
++    }
++    return refs;
++}
++
++static HRESULT WINAPI enum_variant_Next( IEnumVARIANT *iface, ULONG count, VARIANT *ret, ULONG *fetched )
++{
++    struct enum_variant *iter = impl_from_IEnumVARIANT( iface );
++    ULONG i;
++
++    TRACE( "%p, %lu, %p, %p\n", iface, count, ret, fetched );
++
++    for (i = 0; i < count && iter->pos < iter->count; i++)
++    {
++        V_VT( &ret[i] ) = VT_DISPATCH;
++        V_DISPATCH( &ret[i] ) = iter->items[iter->pos++];
++        IDispatch_AddRef( V_DISPATCH( &ret[i] ) );
++    }
++    if (fetched) *fetched = i;
++    return i < count ? S_FALSE : S_OK;
++}
++
++static HRESULT WINAPI enum_variant_Skip( IEnumVARIANT *iface, ULONG count )
++{
++    struct enum_variant *iter = impl_from_IEnumVARIANT( iface );
++    ULONG left = iter->count - iter->pos;
++
++    TRACE( "%p, %lu\n", iface, count );
++
++    iter->pos += min( count, left );
++    return count > left ? S_FALSE : S_OK;
++}
++
++static HRESULT WINAPI enum_variant_Reset( IEnumVARIANT *iface )
++{
++    struct enum_variant *iter = impl_from_IEnumVARIANT( iface );
++
++    TRACE( "%p\n", iface );
++
++    iter->pos = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI enum_variant_Clone( IEnumVARIANT *iface, IEnumVARIANT **ret )
++{
++    struct enum_variant *iter = impl_from_IEnumVARIANT( iface );
++    HRESULT hr;
++    ULONG i;
++
++    TRACE( "%p, %p\n", iface, ret );
++
++    for (i = 0; i < iter->count; i++) IDispatch_AddRef( iter->items[i] );
++    if (SUCCEEDED(hr = create_enum_variant( iter->items, iter->count, ret ))) impl_from_IEnumVARIANT( *ret )->pos = iter->pos;
++    return hr;
++}
++
++static const IEnumVARIANTVtbl enum_variant_vtbl =
++{
++    enum_variant_QueryInterface,
++    enum_variant_AddRef,
++    enum_variant_Release,
++    enum_variant_Next,
++    enum_variant_Skip,
++    enum_variant_Reset,
++    enum_variant_Clone
++};
++
++/* takes over the references of the items, also if it fails */
++HRESULT create_enum_variant( IDispatch **items, ULONG count, IEnumVARIANT **ret )
++{
++    struct enum_variant *iter;
++    ULONG i;
++
++    *ret = NULL;
++    if (!(iter = calloc( 1, offsetof( struct enum_variant, items[count + 1] ))))
++    {
++        for (i = 0; i < count; i++) IDispatch_Release( items[i] );
++        return E_OUTOFMEMORY;
++    }
++    iter->IEnumVARIANT_iface.lpVtbl = &enum_variant_vtbl;
++    iter->refs = 1;
++    iter->count = count;
++    memcpy( iter->items, items, count * sizeof(*items) );
++    *ret = &iter->IEnumVARIANT_iface;
++    return S_OK;
++}
+diff --git a/dlls/netprofm/list.c b/dlls/netprofm/list.c
+index 197e3504..1f08a736 100644
+--- a/dlls/netprofm/list.c
++++ b/dlls/netprofm/list.c
+@@ -39,6 +39,8 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(netprofm);
+ 
++/* The manager owns the networks and connections, that is one reference. While somebody else has others, they keep the
++ * manager. */
+ struct network
+ {
+     INetwork             INetwork_iface;
+@@ -60,6 +62,7 @@ struct connection
+     struct list            entry;
+     GUID                   id;
+     INetwork              *network;
++    INetworkListManager   *mgr;
+     VARIANT_BOOL           connected_to_internet_v4;
+     VARIANT_BOOL           connected_to_internet_v6;
+     VARIANT_BOOL           connected_v4;
+@@ -315,8 +318,12 @@ static ULONG WINAPI network_AddRef(
+ {
+     struct network *network = impl_from_INetwork( iface );
+ 
++    LONG refs = InterlockedIncrement( &network->refs );
++
+     TRACE( "%p\n", network );
+-    return InterlockedIncrement( &network->refs );
++
++    if (refs == 2) INetworkListManager_AddRef( network->mgr );
++    return refs;
+ }
+ 
+ static ULONG WINAPI network_Release(
+@@ -330,9 +337,9 @@ static ULONG WINAPI network_Release(
+     if (!(refs = InterlockedDecrement( &network->refs )))
+     {
+         list_remove( &network->entry );
+-        INetworkListManager_Release( network->mgr );
+         free( network );
+     }
++    else if (refs == 1) INetworkListManager_Release( network->mgr );
+     return refs;
+ }
+ 
+@@ -340,8 +347,10 @@ static HRESULT WINAPI network_GetTypeInfoCount(
+     INetwork *iface,
+     UINT *count )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %p\n", iface, count );
++
++    *count = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI network_GetTypeInfo(
+@@ -350,8 +359,9 @@ static HRESULT WINAPI network_GetTypeInfo(
+     LCID lcid,
+     ITypeInfo **info )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %u, %#lx, %p\n", iface, index, lcid, info );
++
++    return dispatch_get_typeinfo( INetwork_tid, index, info );
+ }
+ 
+ static HRESULT WINAPI network_GetIDsOfNames(
+@@ -362,8 +372,9 @@ static HRESULT WINAPI network_GetIDsOfNames(
+     LCID lcid,
+     DISPID *dispid )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %s, %p, %u, %#lx, %p\n", iface, debugstr_guid(riid), names, count, lcid, dispid );
++
++    return dispatch_get_ids( INetwork_tid, names, count, dispid );
+ }
+ 
+ static HRESULT WINAPI network_Invoke(
+@@ -377,40 +388,54 @@ static HRESULT WINAPI network_Invoke(
+     EXCEPINFO *excep_info,
+     UINT *arg_err )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %ld, %s, %#lx, %#x, %p, %p, %p, %p\n", iface, member, debugstr_guid(riid), lcid, flags,
++           params, result, excep_info, arg_err );
++
++    return dispatch_invoke( INetwork_tid, iface, member, flags, params, result, excep_info, arg_err );
+ }
+ 
+ static HRESULT WINAPI network_GetName(
+     INetwork *iface,
+     BSTR *pszNetworkName )
+ {
+-    FIXME( "%p, %p\n", iface, pszNetworkName );
+-    return E_NOTIMPL;
++    struct network *network = impl_from_INetwork( iface );
++
++    TRACE( "%p, %p\n", iface, pszNetworkName );
++
++    return get_profile_string( &network->id, L"ProfileName", pszNetworkName );
+ }
+ 
+ static HRESULT WINAPI network_SetName(
+     INetwork *iface,
+     BSTR szNetworkNewName )
+ {
+-    FIXME( "%p, %s\n", iface, debugstr_w(szNetworkNewName) );
+-    return E_NOTIMPL;
++    struct network *network = impl_from_INetwork( iface );
++
++    TRACE( "%p, %s\n", iface, debugstr_w(szNetworkNewName) );
++
++    return set_profile_string( &network->id, L"ProfileName", szNetworkNewName );
+ }
+ 
+ static HRESULT WINAPI network_GetDescription(
+     INetwork *iface,
+     BSTR *pszDescription )
+ {
+-    FIXME( "%p, %p\n", iface, pszDescription );
+-    return E_NOTIMPL;
++    struct network *network = impl_from_INetwork( iface );
++
++    TRACE( "%p, %p\n", iface, pszDescription );
++
++    return get_profile_string( &network->id, L"Description", pszDescription );
+ }
+ 
+ static HRESULT WINAPI network_SetDescription(
+     INetwork *iface,
+     BSTR szDescription )
+ {
+-    FIXME( "%p, %s\n", iface, debugstr_w(szDescription) );
+-    return E_NOTIMPL;
++    struct network *network = impl_from_INetwork( iface );
++
++    TRACE( "%p, %s\n", iface, debugstr_w(szDescription) );
++
++    return set_profile_string( &network->id, L"Description", szDescription );
+ }
+ 
+ static HRESULT WINAPI network_GetNetworkId(
+@@ -442,7 +467,7 @@ static inline struct list_manager *impl_from_INetworkListManager(
+ }
+ 
+ static HRESULT create_connections_enum(
+-    struct list_manager *, IEnumNetworkConnections** );
++    struct list_manager *, struct network *, IEnumNetworkConnections** );
+ 
+ static HRESULT WINAPI network_GetNetworkConnections(
+     INetwork *iface,
+@@ -452,7 +477,7 @@ static HRESULT WINAPI network_GetNetworkConnections(
+     struct list_manager *mgr = impl_from_INetworkListManager( network->mgr );
+ 
+     TRACE( "%p, %p\n", iface, ppEnum );
+-    return create_connections_enum( mgr, ppEnum );
++    return create_connections_enum( mgr, network, ppEnum );
+ }
+ 
+ static HRESULT WINAPI network_GetTimeCreatedAndConnected(
+@@ -462,9 +487,15 @@ static HRESULT WINAPI network_GetTimeCreatedAndConnected(
+     DWORD *pdwLowDateTimeConnected,
+     DWORD *pdwHighDateTimeConnected )
+ {
+-    FIXME( "%p, %p, %p, %p, %p\n", iface, pdwLowDateTimeCreated, pdwHighDateTimeCreated,
++    struct network *network = impl_from_INetwork( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %p, %p, %p, %p\n", iface, pdwLowDateTimeCreated, pdwHighDateTimeCreated,
+         pdwLowDateTimeConnected, pdwHighDateTimeConnected );
+-    return E_NOTIMPL;
++
++    hr = get_profile_time( &network->id, L"DateCreated", pdwLowDateTimeCreated, pdwHighDateTimeCreated );
++    if (FAILED( hr )) return hr;
++    return get_profile_time( &network->id, L"DateLastConnected", pdwLowDateTimeConnected, pdwHighDateTimeConnected );
+ }
+ 
+ static HRESULT WINAPI network_get_IsConnectedToInternet(
+@@ -521,9 +552,11 @@ static HRESULT WINAPI network_GetCategory(
+     INetwork *iface,
+     NLM_NETWORK_CATEGORY *pCategory )
+ {
+-    FIXME( "%p, %p\n", iface, pCategory );
++    struct network *network = impl_from_INetwork( iface );
++
++    TRACE( "%p, %p\n", iface, pCategory );
+ 
+-    *pCategory = NLM_NETWORK_CATEGORY_PUBLIC;
++    *pCategory = get_profile_category( &network->id );
+     return S_OK;
+ }
+ 
+@@ -531,8 +564,12 @@ static HRESULT WINAPI network_SetCategory(
+     INetwork *iface,
+     NLM_NETWORK_CATEGORY NewCategory )
+ {
+-    FIXME( "%p, %u\n", iface, NewCategory );
+-    return E_NOTIMPL;
++    struct network *network = impl_from_INetwork( iface );
++
++    TRACE( "%p, %u\n", iface, NewCategory );
++
++    if (NewCategory > NLM_NETWORK_CATEGORY_PRIVATE) return E_INVALIDARG;
++    return set_profile_category( &network->id, NewCategory );
+ }
+ 
+ static const struct INetworkVtbl network_vtbl =
+@@ -755,8 +792,10 @@ static HRESULT WINAPI networks_enum_GetTypeInfoCount(
+     IEnumNetworks *iface,
+     UINT *count )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %p\n", iface, count );
++
++    *count = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI networks_enum_GetTypeInfo(
+@@ -765,8 +804,9 @@ static HRESULT WINAPI networks_enum_GetTypeInfo(
+     LCID lcid,
+     ITypeInfo **info )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %u, %#lx, %p\n", iface, index, lcid, info );
++
++    return dispatch_get_typeinfo( IEnumNetworks_tid, index, info );
+ }
+ 
+ static HRESULT WINAPI networks_enum_GetIDsOfNames(
+@@ -777,8 +817,9 @@ static HRESULT WINAPI networks_enum_GetIDsOfNames(
+     LCID lcid,
+     DISPID *dispid )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %s, %p, %u, %#lx, %p\n", iface, debugstr_guid(riid), names, count, lcid, dispid );
++
++    return dispatch_get_ids( IEnumNetworks_tid, names, count, dispid );
+ }
+ 
+ static HRESULT WINAPI networks_enum_Invoke(
+@@ -792,15 +833,44 @@ static HRESULT WINAPI networks_enum_Invoke(
+     EXCEPINFO *excep_info,
+     UINT *arg_err )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %ld, %s, %#lx, %#x, %p, %p, %p, %p\n", iface, member, debugstr_guid(riid), lcid, flags,
++           params, result, excep_info, arg_err );
++
++    return dispatch_invoke( IEnumNetworks_tid, iface, member, flags, params, result, excep_info, arg_err );
+ }
+ 
+ static HRESULT WINAPI networks_enum_get__NewEnum(
+     IEnumNetworks *iface, IEnumVARIANT **ppEnumVar )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    struct networks_enum *iter = impl_from_IEnumNetworks( iface );
++    IDispatch **items = NULL, **tmp;
++    ULONG count = 0, size = 0;
++    IEnumNetworks *clone;
++    INetwork *item;
++    HRESULT hr;
++
++    TRACE( "%p, %p\n", iter, ppEnumVar );
++
++    if (FAILED(hr = IEnumNetworks_Clone( iface, &clone ))) return hr;
++    while (IEnumNetworks_Next( clone, 1, &item, NULL ) == S_OK)
++    {
++        if (count == size)
++        {
++            size += 16;
++            if (!(tmp = realloc( items, size * sizeof(*items) )))
++            {
++                INetwork_Release( item );
++                break;
++            }
++            items = tmp;
++        }
++        items[count++] = (IDispatch *)item;
++    }
++    IEnumNetworks_Release( clone );
++
++    hr = create_enum_variant( items, count, ppEnumVar );
++    free( items );
++    return hr;
+ }
+ 
+ static BOOL match_enum_network_flags( NLM_ENUM_NETWORK flags, struct network *network )
+@@ -850,17 +920,11 @@ static HRESULT WINAPI networks_enum_Skip(
+ 
+     TRACE( "%p, %lu\n", iter, count);
+ 
+-    if (!count) return S_OK;
+-    if (!iter->cursor) return S_FALSE;
+-
+-    for (;;)
++    while (iter->cursor && count)
+     {
+-        struct network *network;
++        struct network *network = LIST_ENTRY( iter->cursor, struct network, entry );
+         iter->cursor = list_next( &iter->mgr->networks, iter->cursor );
+-        if (!iter->cursor) break;
+-        network = LIST_ENTRY( iter->cursor, struct network, entry );
+         if (match_enum_network_flags( iter->flags, network )) count--;
+-        if (!count) break;
+     }
+ 
+     return count ? S_FALSE : S_OK;
+@@ -929,6 +993,7 @@ struct connections_enum
+     IEnumNetworkConnections IEnumNetworkConnections_iface;
+     LONG                    refs;
+     struct list_manager    *mgr;
++    struct network         *network;    /* NULL for the connections of all */
+     struct list            *cursor;
+ };
+ 
+@@ -990,8 +1055,10 @@ static HRESULT WINAPI connections_enum_GetTypeInfoCount(
+     IEnumNetworkConnections *iface,
+     UINT *count )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %p\n", iface, count );
++
++    *count = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI connections_enum_GetTypeInfo(
+@@ -1000,8 +1067,9 @@ static HRESULT WINAPI connections_enum_GetTypeInfo(
+     LCID lcid,
+     ITypeInfo **info )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %u, %#lx, %p\n", iface, index, lcid, info );
++
++    return dispatch_get_typeinfo( IEnumNetworkConnections_tid, index, info );
+ }
+ 
+ static HRESULT WINAPI connections_enum_GetIDsOfNames(
+@@ -1012,8 +1080,9 @@ static HRESULT WINAPI connections_enum_GetIDsOfNames(
+     LCID lcid,
+     DISPID *dispid )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %s, %p, %u, %#lx, %p\n", iface, debugstr_guid(riid), names, count, lcid, dispid );
++
++    return dispatch_get_ids( IEnumNetworkConnections_tid, names, count, dispid );
+ }
+ 
+ static HRESULT WINAPI connections_enum_Invoke(
+@@ -1027,15 +1096,49 @@ static HRESULT WINAPI connections_enum_Invoke(
+     EXCEPINFO *excep_info,
+     UINT *arg_err )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %ld, %s, %#lx, %#x, %p, %p, %p, %p\n", iface, member, debugstr_guid(riid), lcid, flags,
++           params, result, excep_info, arg_err );
++
++    return dispatch_invoke( IEnumNetworkConnections_tid, iface, member, flags, params, result, excep_info, arg_err );
+ }
+ 
+ static HRESULT WINAPI connections_enum_get__NewEnum(
+     IEnumNetworkConnections *iface, IEnumVARIANT **ppEnumVar )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    struct connections_enum *iter = impl_from_IEnumNetworkConnections( iface );
++    IDispatch **items = NULL, **tmp;
++    ULONG count = 0, size = 0;
++    IEnumNetworkConnections *clone;
++    INetworkConnection *item;
++    HRESULT hr;
++
++    TRACE( "%p, %p\n", iter, ppEnumVar );
++
++    if (FAILED(hr = IEnumNetworkConnections_Clone( iface, &clone ))) return hr;
++    while (IEnumNetworkConnections_Next( clone, 1, &item, NULL ) == S_OK)
++    {
++        if (count == size)
++        {
++            size += 16;
++            if (!(tmp = realloc( items, size * sizeof(*items) )))
++            {
++                INetworkConnection_Release( item );
++                break;
++            }
++            items = tmp;
++        }
++        items[count++] = (IDispatch *)item;
++    }
++    IEnumNetworkConnections_Release( clone );
++
++    hr = create_enum_variant( items, count, ppEnumVar );
++    free( items );
++    return hr;
++}
++
++static BOOL match_enum_connection( struct connections_enum *iter, struct connection *connection )
++{
++    return !iter->network || connection->network == &iter->network->INetwork_iface;
+ }
+ 
+ static HRESULT WINAPI connections_enum_Next(
+@@ -1054,9 +1157,10 @@ static HRESULT WINAPI connections_enum_Next(
+     while (iter->cursor && i < count)
+     {
+         struct connection *connection = LIST_ENTRY( iter->cursor, struct connection, entry );
++        iter->cursor = list_next( &iter->mgr->connections, iter->cursor );
++        if (!match_enum_connection( iter, connection )) continue;
+         ret[i] = &connection->INetworkConnection_iface;
+         INetworkConnection_AddRef( ret[i] );
+-        iter->cursor = list_next( &iter->mgr->connections, iter->cursor );
+         i++;
+     }
+     if (fetched) *fetched = i;
+@@ -1071,13 +1175,11 @@ static HRESULT WINAPI connections_enum_Skip(
+ 
+     TRACE( "%p, %lu\n", iter, count);
+ 
+-    if (!count) return S_OK;
+-    if (!iter->cursor) return S_FALSE;
+-
+-    while (count--)
++    while (iter->cursor && count)
+     {
++        struct connection *connection = LIST_ENTRY( iter->cursor, struct connection, entry );
+         iter->cursor = list_next( &iter->mgr->connections, iter->cursor );
+-        if (!iter->cursor) break;
++        if (match_enum_connection( iter, connection )) count--;
+     }
+ 
+     return count ? S_FALSE : S_OK;
+@@ -1100,7 +1202,7 @@ static HRESULT WINAPI connections_enum_Clone(
+     struct connections_enum *iter = impl_from_IEnumNetworkConnections( iface );
+ 
+     TRACE( "%p, %p\n", iter, ret );
+-    return create_connections_enum( iter->mgr, ret );
++    return create_connections_enum( iter->mgr, iter->network, ret );
+ }
+ 
+ static const IEnumNetworkConnectionsVtbl connections_enum_vtbl =
+@@ -1120,7 +1222,7 @@ static const IEnumNetworkConnectionsVtbl connections_enum_vtbl =
+ };
+ 
+ static HRESULT create_connections_enum(
+-    struct list_manager *mgr, IEnumNetworkConnections **ret )
++    struct list_manager *mgr, struct network *network, IEnumNetworkConnections **ret )
+ {
+     struct connections_enum *iter;
+ 
+@@ -1129,6 +1231,7 @@ static HRESULT create_connections_enum(
+ 
+     iter->IEnumNetworkConnections_iface.lpVtbl = &connections_enum_vtbl;
+     iter->mgr         = mgr;
++    iter->network     = network;
+     INetworkListManager_AddRef( &mgr->INetworkListManager_iface );
+     iter->cursor      = list_head( &iter->mgr->connections );
+     iter->refs        = 1;
+@@ -1210,8 +1313,10 @@ static HRESULT WINAPI list_manager_GetTypeInfoCount(
+     INetworkListManager *iface,
+     UINT *count )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %p\n", iface, count );
++
++    *count = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI list_manager_GetTypeInfo(
+@@ -1220,8 +1325,9 @@ static HRESULT WINAPI list_manager_GetTypeInfo(
+     LCID lcid,
+     ITypeInfo **info )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %u, %#lx, %p\n", iface, index, lcid, info );
++
++    return dispatch_get_typeinfo( INetworkListManager_tid, index, info );
+ }
+ 
+ static HRESULT WINAPI list_manager_GetIDsOfNames(
+@@ -1232,8 +1338,9 @@ static HRESULT WINAPI list_manager_GetIDsOfNames(
+     LCID lcid,
+     DISPID *dispid )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %s, %p, %u, %#lx, %p\n", iface, debugstr_guid(riid), names, count, lcid, dispid );
++
++    return dispatch_get_ids( INetworkListManager_tid, names, count, dispid );
+ }
+ 
+ static HRESULT WINAPI list_manager_Invoke(
+@@ -1247,8 +1354,10 @@ static HRESULT WINAPI list_manager_Invoke(
+     EXCEPINFO *excep_info,
+     UINT *arg_err )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %ld, %s, %#lx, %#x, %p, %p, %p, %p\n", iface, member, debugstr_guid(riid), lcid, flags,
++           params, result, excep_info, arg_err );
++
++    return dispatch_invoke( INetworkListManager_tid, iface, member, flags, params, result, excep_info, arg_err );
+ }
+ 
+ static HRESULT WINAPI list_manager_GetNetworks(
+@@ -1283,6 +1392,7 @@ static HRESULT WINAPI list_manager_GetNetwork(
+         }
+     }
+ 
++    *ppNetwork = NULL;
+     return S_FALSE;
+ }
+ 
+@@ -1293,7 +1403,7 @@ static HRESULT WINAPI list_manager_GetNetworkConnections(
+     struct list_manager *mgr = impl_from_INetworkListManager( iface );
+ 
+     TRACE( "%p, %p\n", iface, ppEnum );
+-    return create_connections_enum( mgr, ppEnum );
++    return create_connections_enum( mgr, NULL, ppEnum );
+ }
+ 
+ static HRESULT WINAPI list_manager_GetNetworkConnection(
+@@ -1317,10 +1427,11 @@ static HRESULT WINAPI list_manager_GetNetworkConnection(
+         }
+     }
+ 
++    *ppNetworkConnection = NULL;
+     return S_FALSE;
+ }
+ 
+-static HRESULT WINAPI list_manager_IsConnectedToInternet(
++static HRESULT WINAPI list_manager_get_IsConnectedToInternet(
+     INetworkListManager *iface,
+     VARIANT_BOOL *pbIsConnected )
+ {
+@@ -1342,7 +1453,7 @@ static HRESULT WINAPI list_manager_IsConnectedToInternet(
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI list_manager_IsConnected(
++static HRESULT WINAPI list_manager_get_IsConnected(
+     INetworkListManager *iface,
+     VARIANT_BOOL *pbIsConnected )
+ {
+@@ -1405,8 +1516,8 @@ static const INetworkListManagerVtbl list_manager_vtbl =
+     list_manager_GetNetwork,
+     list_manager_GetNetworkConnections,
+     list_manager_GetNetworkConnection,
+-    list_manager_IsConnectedToInternet,
+-    list_manager_IsConnected,
++    list_manager_get_IsConnectedToInternet,
++    list_manager_get_IsConnected,
+     list_manager_GetConnectivity
+ };
+ 
+@@ -1514,8 +1625,12 @@ static ULONG WINAPI connection_AddRef(
+ {
+     struct connection *connection = impl_from_INetworkConnection( iface );
+ 
++    LONG refs = InterlockedIncrement( &connection->refs );
++
+     TRACE( "%p\n", connection );
+-    return InterlockedIncrement( &connection->refs );
++
++    if (refs == 2) INetworkListManager_AddRef( connection->mgr );
++    return refs;
+ }
+ 
+ static ULONG WINAPI connection_Release(
+@@ -1529,9 +1644,9 @@ static ULONG WINAPI connection_Release(
+     if (!(refs = InterlockedDecrement( &connection->refs )))
+     {
+         list_remove( &connection->entry );
+-        INetwork_Release( connection->network );
+         free( connection );
+     }
++    else if (refs == 1) INetworkListManager_Release( connection->mgr );
+     return refs;
+ }
+ 
+@@ -1539,8 +1654,10 @@ static HRESULT WINAPI connection_GetTypeInfoCount(
+     INetworkConnection *iface,
+     UINT *count )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %p\n", iface, count );
++
++    *count = 1;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI connection_GetTypeInfo(
+@@ -1549,8 +1666,9 @@ static HRESULT WINAPI connection_GetTypeInfo(
+     LCID lcid,
+     ITypeInfo **info )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %u, %#lx, %p\n", iface, index, lcid, info );
++
++    return dispatch_get_typeinfo( INetworkConnection_tid, index, info );
+ }
+ 
+ static HRESULT WINAPI connection_GetIDsOfNames(
+@@ -1561,8 +1679,9 @@ static HRESULT WINAPI connection_GetIDsOfNames(
+     LCID lcid,
+     DISPID *dispid )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %s, %p, %u, %#lx, %p\n", iface, debugstr_guid(riid), names, count, lcid, dispid );
++
++    return dispatch_get_ids( INetworkConnection_tid, names, count, dispid );
+ }
+ 
+ static HRESULT WINAPI connection_Invoke(
+@@ -1576,8 +1695,10 @@ static HRESULT WINAPI connection_Invoke(
+     EXCEPINFO *excep_info,
+     UINT *arg_err )
+ {
+-    FIXME("\n");
+-    return E_NOTIMPL;
++    TRACE( "%p, %ld, %s, %#lx, %#x, %p, %p, %p, %p\n", iface, member, debugstr_guid(riid), lcid, flags,
++           params, result, excep_info, arg_err );
++
++    return dispatch_invoke( INetworkConnection_tid, iface, member, flags, params, result, excep_info, arg_err );
+ }
+ 
+ static HRESULT WINAPI connection_GetNetwork(
+@@ -1897,9 +2018,9 @@ static void init_networks( struct list_manager *mgr )
+         }
+ 
+         network->mgr = &mgr->INetworkListManager_iface;
+-        INetworkListManager_AddRef( network->mgr );
++        connection->mgr = &mgr->INetworkListManager_iface;
+         connection->network = &network->INetwork_iface;
+-        INetwork_AddRef( connection->network );
++        create_profile( &id, aa->IfType == IF_TYPE_IEEE80211 );
+ 
+         list_add_tail( &mgr->networks, &network->entry );
+         list_add_tail( &mgr->connections, &connection->entry );
+diff --git a/dlls/netprofm/main.c b/dlls/netprofm/main.c
+index dc925049..744e6cff 100644
+--- a/dlls/netprofm/main.c
++++ b/dlls/netprofm/main.c
+@@ -100,6 +100,20 @@ static const struct IClassFactoryVtbl netprofm_cf_vtbl =
+ 
+ static struct netprofm_cf list_manager_cf = { { &netprofm_cf_vtbl }, list_manager_create };
+ 
++BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, LPVOID reserved )
++{
++    switch (reason)
++    {
++    case DLL_PROCESS_ATTACH:
++        DisableThreadLibraryCalls( hinst );
++        break;
++    case DLL_PROCESS_DETACH:
++        if (!reserved) release_typeinfos();
++        break;
++    }
++    return TRUE;
++}
++
+ /***********************************************************************
+  *      DllGetClassObject (NETPROFM.@)
+  */
+diff --git a/dlls/netprofm/netprofm.idl b/dlls/netprofm/netprofm.idl
+index 31a45654..8931233c 100644
+--- a/dlls/netprofm/netprofm.idl
++++ b/dlls/netprofm/netprofm.idl
+@@ -18,6 +18,26 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#pragma makedep register
++#pragma makedep regtypelib
+ 
+ #include "netlistmgr.idl"
++
++[
++    uuid(dcb00d01-570f-4a9b-8d69-199fdba5723b),
++    version(1.0),
++    helpstring("Network List Manager 1.0 Type Library")
++]
++library NETWORKLIST
++{
++    importlib("stdole2.tlb");
++
++    interface INetworkListManager;
++    interface INetworkListManagerEvents;
++    interface IEnumNetworks;
++    interface INetwork;
++    interface INetworkEvents;
++    interface IEnumNetworkConnections;
++    interface INetworkConnection;
++    interface INetworkConnectionEvents;
++    coclass NetworkListManager;
++}
+diff --git a/dlls/netprofm/netprofm_private.h b/dlls/netprofm/netprofm_private.h
+index 86da00d4..3e417f58 100644
+--- a/dlls/netprofm/netprofm_private.h
++++ b/dlls/netprofm/netprofm_private.h
+@@ -17,3 +17,27 @@
+  */
+ 
+ HRESULT list_manager_create(void **);
++
++enum typeinfo_id
++{
++    INetworkListManager_tid,
++    IEnumNetworks_tid,
++    IEnumNetworkConnections_tid,
++    INetwork_tid,
++    INetworkConnection_tid,
++    LAST_tid
++};
++
++HRESULT dispatch_get_typeinfo( enum typeinfo_id tid, UINT index, ITypeInfo **info );
++HRESULT dispatch_get_ids( enum typeinfo_id tid, LPOLESTR *names, UINT count, DISPID *dispid );
++HRESULT dispatch_invoke( enum typeinfo_id tid, void *iface, DISPID member, WORD flags, DISPPARAMS *params, VARIANT *result,
++                         EXCEPINFO *excep_info, UINT *arg_err );
++void release_typeinfos(void);
++HRESULT create_enum_variant( IDispatch **items, ULONG count, IEnumVARIANT **ret );
++
++void create_profile( const GUID *id, BOOL wireless );
++HRESULT get_profile_string( const GUID *id, const WCHAR *name, BSTR *ret );
++HRESULT set_profile_string( const GUID *id, const WCHAR *name, const WCHAR *value );
++DWORD get_profile_category( const GUID *id );
++HRESULT set_profile_category( const GUID *id, DWORD category );
++HRESULT get_profile_time( const GUID *id, const WCHAR *name, DWORD *low, DWORD *high );
+diff --git a/dlls/netprofm/profile.c b/dlls/netprofm/profile.c
+new file mode 100644
+index 00000000..187a54e9
+--- /dev/null
++++ b/dlls/netprofm/profile.c
+@@ -0,0 +1,176 @@
++/*
++ * Names and categories of networks
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdio.h>
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "objbase.h"
++#include "oleauto.h"
++
++#include "wine/debug.h"
++#include "netprofm_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(netprofm);
++
++/* The place where Windows keeps them, too. Programs and scripts change the category there. */
++static const WCHAR profiles_key[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList\\Profiles";
++
++static HRESULT open_profile( const GUID *id, DWORD access, HKEY *key )
++{
++    WCHAR path[ARRAY_SIZE(profiles_key) + 40];
++    DWORD err;
++    int len;
++
++    len = swprintf( path, ARRAY_SIZE(path), L"%s\\", profiles_key );
++    StringFromGUID2( id, path + len, ARRAY_SIZE(path) - len );
++    if ((err = RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, access | KEY_WOW64_64KEY, key )))
++        WARN( "Failed to open %s, error %lu.\n", debugstr_w( path ), err );
++    return HRESULT_FROM_WIN32( err );
++}
++
++static BOOL is_name_used( HKEY profiles, const WCHAR *name )
++{
++    WCHAR subkey[40], str[256];
++    DWORD i, len, size;
++
++    for (i = 0;; i++)
++    {
++        len = ARRAY_SIZE(subkey);
++        if (RegEnumKeyExW( profiles, i, subkey, &len, NULL, NULL, NULL, NULL )) return FALSE;
++        size = sizeof(str);
++        if (!RegGetValueW( profiles, subkey, L"ProfileName", RRF_RT_REG_SZ, NULL, str, &size ) && !wcsicmp( str, name )) return TRUE;
++    }
++}
++
++static void set_string( HKEY key, const WCHAR *name, const WCHAR *value )
++{
++    RegSetValueExW( key, name, 0, REG_SZ, (const BYTE *)value, (wcslen( value ) + 1) * sizeof(WCHAR) );
++}
++
++static void set_dword( HKEY key, const WCHAR *name, DWORD value )
++{
++    RegSetValueExW( key, name, 0, REG_DWORD, (const BYTE *)&value, sizeof(value) );
++}
++
++/* Remembers a network when it is seen for the first time. */
++void create_profile( const GUID *id, BOOL wireless )
++{
++    HKEY profiles, key;
++    WCHAR str[40];
++    SYSTEMTIME now;
++    DWORD disposition;
++    int i;
++
++    if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, profiles_key, 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &profiles, NULL ))
++        return;
++    StringFromGUID2( id, str, ARRAY_SIZE(str) );
++    if (!RegCreateKeyExW( profiles, str, 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &key, &disposition ))
++    {
++        if (disposition == REG_CREATED_NEW_KEY)
++        {
++            wcscpy( str, L"Network" );
++            for (i = 2; is_name_used( profiles, str ); i++) swprintf( str, ARRAY_SIZE(str), L"Network %u", i );
++
++            GetLocalTime( &now );
++            set_string( key, L"ProfileName", str );
++            set_string( key, L"Description", str );
++            set_dword( key, L"Managed", 0 );
++            set_dword( key, L"Category", 0 );
++            set_dword( key, L"NameType", wireless ? 0x47 : 6 );
++            RegSetValueExW( key, L"DateCreated", 0, REG_BINARY, (const BYTE *)&now, sizeof(now) );
++            RegSetValueExW( key, L"DateLastConnected", 0, REG_BINARY, (const BYTE *)&now, sizeof(now) );
++        }
++        RegCloseKey( key );
++    }
++    RegCloseKey( profiles );
++}
++
++HRESULT get_profile_string( const GUID *id, const WCHAR *name, BSTR *ret )
++{
++    WCHAR str[256] = L"Network";
++    DWORD size = sizeof(str);
++    HKEY key;
++
++    if (!ret) return E_POINTER;
++    if (SUCCEEDED(open_profile( id, KEY_READ, &key )))
++    {
++        if (RegGetValueW( key, NULL, name, RRF_RT_REG_SZ, NULL, str, &size )) wcscpy( str, L"Network" );
++        RegCloseKey( key );
++    }
++    return (*ret = SysAllocString( str )) ? S_OK : E_OUTOFMEMORY;
++}
++
++HRESULT set_profile_string( const GUID *id, const WCHAR *name, const WCHAR *value )
++{
++    HRESULT hr;
++    HKEY key;
++
++    if (!value) return E_POINTER;
++    if (wcslen( value ) >= 128) return HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
++    if (FAILED(hr = open_profile( id, KEY_SET_VALUE, &key ))) return hr;
++    set_string( key, name, value );
++    RegCloseKey( key );
++    return S_OK;
++}
++
++DWORD get_profile_category( const GUID *id )
++{
++    DWORD value = 0, size = sizeof(value);
++    HKEY key;
++
++    if (SUCCEEDED(open_profile( id, KEY_READ, &key )))
++    {
++        if (RegGetValueW( key, NULL, L"Category", RRF_RT_REG_DWORD, NULL, &value, &size ) || value > 2) value = 0;
++        RegCloseKey( key );
++    }
++    return value;
++}
++
++HRESULT set_profile_category( const GUID *id, DWORD category )
++{
++    HRESULT hr;
++    HKEY key;
++
++    if (FAILED(hr = open_profile( id, KEY_SET_VALUE, &key ))) return hr;
++    set_dword( key, L"Category", category );
++    RegCloseKey( key );
++    return S_OK;
++}
++
++HRESULT get_profile_time( const GUID *id, const WCHAR *name, DWORD *low, DWORD *high )
++{
++    SYSTEMTIME local, utc;
++    DWORD size = sizeof(local);
++    FILETIME time;
++    HRESULT hr;
++    HKEY key;
++
++    if (FAILED(hr = open_profile( id, KEY_READ, &key ))) return hr;
++    hr = HRESULT_FROM_WIN32( RegGetValueW( key, NULL, name, RRF_RT_REG_BINARY, NULL, &local, &size ));
++    RegCloseKey( key );
++    if (FAILED(hr)) return hr;
++    if (size != sizeof(local) || !TzSpecificLocalTimeToSystemTime( NULL, &local, &utc ) || !SystemTimeToFileTime( &utc, &time ))
++        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
++    *low = time.dwLowDateTime;
++    *high = time.dwHighDateTime;
++    return S_OK;
++}
+diff --git a/dlls/netprofm/tests/list.c b/dlls/netprofm/tests/list.c
+index 12a54477..88f26052 100644
+--- a/dlls/netprofm/tests/list.c
++++ b/dlls/netprofm/tests/list.c
+@@ -44,15 +44,15 @@ static void test_INetwork( INetwork *network, INetworkConnection *conn )
+ 
+     str = NULL;
+     hr = INetwork_GetName( network, &str );
+-    todo_wine ok( hr == S_OK, "got %08lx\n", hr );
+-    todo_wine ok( str != NULL, "str not set\n" );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    ok( str != NULL, "str not set\n" );
+     if (str) trace( "name %s\n", wine_dbgstr_w(str) );
+     SysFreeString( str );
+ 
+     str = NULL;
+     hr = INetwork_GetDescription( network, &str );
+-    todo_wine ok( hr == S_OK, "got %08lx\n", hr );
+-    todo_wine ok( str != NULL, "str not set\n" );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    ok( str != NULL, "str not set\n" );
+     if (str) trace( "description %s\n", wine_dbgstr_w(str) );
+     SysFreeString( str );
+ 
+@@ -288,12 +288,12 @@ static void test_INetworkListManager( void )
+     trace( "GetConnectivity: %08x\n", connectivity );
+ 
+     connected = 0xdead;
+-    hr = INetworkListManager_IsConnected( mgr, &connected );
++    hr = INetworkListManager_get_IsConnected( mgr, &connected );
+     ok( hr == S_OK, "got %08lx\n", hr );
+     ok( connected == VARIANT_TRUE || connected == VARIANT_FALSE, "expected boolean value\n" );
+ 
+     connected = 0xdead;
+-    hr = INetworkListManager_IsConnectedToInternet( mgr, &connected );
++    hr = INetworkListManager_get_IsConnectedToInternet( mgr, &connected );
+     ok( hr == S_OK, "got %08lx\n", hr );
+     ok( connected == VARIANT_TRUE || connected == VARIANT_FALSE, "expected boolean value\n" );
+ 
+@@ -460,9 +460,239 @@ static void test_INetworkListManager( void )
+     ok( !ref1, "ref = %lu\n", ref1 );
+ }
+ 
++static const GUID no_iid;
++
++static HRESULT call_method( IDispatch *disp, const WCHAR *name, VARIANT *arg, VARIANT *ret )
++{
++    DISPPARAMS params = { arg, NULL, arg ? 1 : 0, 0 };
++    OLECHAR *str = (WCHAR *)name;
++    EXCEPINFO ei = { 0 };
++    DISPID id;
++    HRESULT hr;
++
++    hr = IDispatch_GetIDsOfNames( disp, &no_iid, &str, 1, 0, &id );
++    ok( hr == S_OK, "%s: got %08lx\n", wine_dbgstr_w(name), hr );
++    VariantInit( ret );
++    hr = IDispatch_Invoke( disp, id, &no_iid, 0, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &params, ret, &ei, NULL );
++    return hr == DISP_E_EXCEPTION ? ei.scode : hr;
++}
++
++static void check_type_name( IDispatch *disp, const WCHAR *expect )
++{
++    ITypeInfo *info;
++    UINT count = 0;
++    HRESULT hr;
++    BSTR name;
++
++    hr = IDispatch_GetTypeInfoCount( disp, &count );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    ok( count == 1, "got %u\n", count );
++    hr = IDispatch_GetTypeInfo( disp, 0, 0, &info );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    hr = ITypeInfo_GetDocumentation( info, MEMBERID_NIL, &name, NULL, NULL, NULL );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    ok( !wcscmp( name, expect ), "got %s\n", wine_dbgstr_w(name) );
++    SysFreeString( name );
++    ITypeInfo_Release( info );
++}
++
++/* what a loop in a script does */
++static IEnumVARIANT *get_enumerator( IDispatch *disp )
++{
++    DISPPARAMS params = { 0 };
++    IEnumVARIANT *iter;
++    VARIANT ret;
++    HRESULT hr;
++
++    VariantInit( &ret );
++    hr = IDispatch_Invoke( disp, DISPID_NEWENUM, &no_iid, 0, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &params, &ret, NULL, NULL );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    ok( V_VT( &ret ) == VT_UNKNOWN, "got type %u\n", V_VT( &ret ) );
++    hr = IUnknown_QueryInterface( V_UNKNOWN( &ret ), &IID_IEnumVARIANT, (void **)&iter );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    VariantClear( &ret );
++    return iter;
++}
++
++static void test_scripting( void )
++{
++    IDispatch *mgr, *networks, *network, *connections;
++    IEnumVARIANT *iter, *iter2;
++    VARIANT ret, arg, item, name, category;
++    unsigned int count = 0, disconnected = 0;
++    ULONG fetched;
++    HRESULT hr;
++
++    hr = CoCreateInstance( &CLSID_NetworkListManager, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&mgr );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    check_type_name( mgr, L"INetworkListManager" );
++
++    hr = call_method( mgr, L"IsConnected", NULL, &ret );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    ok( V_VT( &ret ) == VT_BOOL, "got type %u\n", V_VT( &ret ) );
++    hr = call_method( mgr, L"IsConnectedToInternet", NULL, &ret );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    ok( V_VT( &ret ) == VT_BOOL, "got type %u\n", V_VT( &ret ) );
++    hr = call_method( mgr, L"GetConnectivity", NULL, &ret );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    ok( V_VT( &ret ) == VT_I4, "got type %u\n", V_VT( &ret ) );
++
++    V_VT( &arg ) = VT_I2;
++    V_I2( &arg ) = NLM_ENUM_NETWORK_DISCONNECTED;
++    hr = call_method( mgr, L"GetNetworks", &arg, &ret );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    iter = get_enumerator( V_DISPATCH( &ret ) );
++    while (IEnumVARIANT_Next( iter, 1, &item, NULL ) == S_OK)
++    {
++        disconnected++;
++        VariantClear( &item );
++    }
++    IEnumVARIANT_Release( iter );
++    VariantClear( &ret );
++
++    V_I2( &arg ) = NLM_ENUM_NETWORK_ALL;
++    hr = call_method( mgr, L"GetNetworks", &arg, &ret );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    ok( V_VT( &ret ) == VT_DISPATCH, "got type %u\n", V_VT( &ret ) );
++    networks = V_DISPATCH( &ret );
++    check_type_name( networks, L"IEnumNetworks" );
++    iter = get_enumerator( networks );
++    /* networks keep what they need */
++    IDispatch_Release( networks );
++    IDispatch_Release( mgr );
++
++    while (IEnumVARIANT_Next( iter, 1, &item, &fetched ) == S_OK)
++    {
++        ok( fetched == 1, "got %lu\n", fetched );
++        ok( V_VT( &item ) == VT_DISPATCH, "got type %u\n", V_VT( &item ) );
++        network = V_DISPATCH( &item );
++        if (!count++) check_type_name( network, L"INetwork" );
++
++        hr = call_method( network, L"GetName", NULL, &name );
++        ok( hr == S_OK, "got %08lx\n", hr );
++        ok( V_VT( &name ) == VT_BSTR && *V_BSTR( &name ), "got %s\n", wine_dbgstr_variant( &name ) );
++        hr = call_method( network, L"GetCategory", NULL, &category );
++        ok( hr == S_OK, "got %08lx\n", hr );
++        ok( V_VT( &category ) == VT_I4 && V_I4( &category ) >= 0 && V_I4( &category ) <= 2, "got %s\n",
++            wine_dbgstr_variant( &category ) );
++
++        if (count == 1 && winetest_platform_is_wine)
++        {
++            V_VT( &arg ) = VT_BSTR;
++            V_BSTR( &arg ) = SysAllocString( L"Wine's test" );
++            hr = call_method( network, L"SetName", &arg, &ret );
++            ok( hr == S_OK, "got %08lx\n", hr );
++            hr = call_method( network, L"GetName", NULL, &ret );
++            ok( hr == S_OK, "got %08lx\n", hr );
++            ok( !wcscmp( V_BSTR( &ret ), V_BSTR( &arg ) ), "got %s\n", wine_dbgstr_variant( &ret ) );
++            VariantClear( &ret );
++            VariantClear( &arg );
++            hr = call_method( network, L"SetName", &name, &ret );
++            ok( hr == S_OK, "got %08lx\n", hr );
++
++            V_VT( &arg ) = VT_I4;
++            V_I4( &arg ) = NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED;
++            hr = call_method( network, L"SetCategory", &arg, &ret );
++            ok( hr == E_INVALIDARG, "got %08lx\n", hr );
++            V_I4( &arg ) = V_I4( &category ) == NLM_NETWORK_CATEGORY_PRIVATE ? NLM_NETWORK_CATEGORY_PUBLIC
++                                                                            : NLM_NETWORK_CATEGORY_PRIVATE;
++            hr = call_method( network, L"SetCategory", &arg, &ret );
++            ok( hr == S_OK, "got %08lx\n", hr );
++            hr = call_method( network, L"GetCategory", NULL, &ret );
++            ok( hr == S_OK, "got %08lx\n", hr );
++            ok( V_I4( &ret ) == V_I4( &arg ), "got %s\n", wine_dbgstr_variant( &ret ) );
++            if (V_I4( &category ) < NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED)
++            {
++                hr = call_method( network, L"SetCategory", &category, &ret );
++                ok( hr == S_OK, "got %08lx\n", hr );
++            }
++        }
++        VariantClear( &name );
++
++        /* only those of this network */
++        hr = call_method( network, L"GetNetworkConnections", NULL, &ret );
++        ok( hr == S_OK, "got %08lx\n", hr );
++        connections = V_DISPATCH( &ret );
++        check_type_name( connections, L"IEnumNetworkConnections" );
++        iter2 = get_enumerator( connections );
++        VariantClear( &ret );
++        while (IEnumVARIANT_Next( iter2, 1, &arg, NULL ) == S_OK)
++        {
++            check_type_name( V_DISPATCH( &arg ), L"INetworkConnection" );
++            hr = call_method( V_DISPATCH( &arg ), L"GetNetwork", NULL, &ret );
++            ok( hr == S_OK, "got %08lx\n", hr );
++            ok( V_DISPATCH( &ret ) == network, "got another network\n" );
++            VariantClear( &ret );
++            VariantClear( &arg );
++        }
++        IEnumVARIANT_Release( iter2 );
++        VariantClear( &item );
++    }
++
++    hr = IEnumVARIANT_Next( iter, 1, &item, &fetched );
++    ok( hr == S_FALSE, "got %08lx\n", hr );
++    ok( !fetched, "got %lu\n", fetched );
++    hr = IEnumVARIANT_Reset( iter );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    hr = IEnumVARIANT_Skip( iter, count );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    hr = IEnumVARIANT_Skip( iter, 1 );
++    ok( hr == S_FALSE, "got %08lx\n", hr );
++    IEnumVARIANT_Release( iter );
++    trace( "%u networks, %u disconnected\n", count, disconnected );
++}
++
++static void test_lifetime( void )
++{
++    INetworkConnection *conn, *conn2;
++    IEnumNetworkConnections *iter;
++    INetworkListManager *mgr;
++    INetwork *network;
++    DWORD times[4];
++    HRESULT hr;
++    ULONG ref;
++
++    CoCreateInstance( &CLSID_NetworkListManager, NULL, CLSCTX_INPROC_SERVER, &IID_INetworkListManager, (void **)&mgr );
++    INetworkListManager_GetNetworkConnections( mgr, &iter );
++    hr = IEnumNetworkConnections_Next( iter, 1, &conn, NULL );
++    IEnumNetworkConnections_Release( iter );
++    ref = INetworkListManager_Release( mgr );
++    if (hr != S_OK)
++    {
++        ok( !ref, "got %lu\n", ref );
++        skip( "no network\n" );
++        return;
++    }
++
++    /* the manager is still needed */
++    hr = INetworkConnection_GetNetwork( conn, &network );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    INetworkConnection_Release( conn );
++    hr = INetwork_GetNetworkConnections( network, &iter );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    hr = IEnumNetworkConnections_Next( iter, 1, &conn2, NULL );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    INetworkConnection_Release( conn2 );
++    hr = IEnumNetworkConnections_Reset( iter );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    hr = IEnumNetworkConnections_Skip( iter, 1 );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    hr = IEnumNetworkConnections_Skip( iter, 1 );
++    ok( hr == S_FALSE, "got %08lx\n", hr );
++    IEnumNetworkConnections_Release( iter );
++
++    memset( times, 0, sizeof(times) );
++    hr = INetwork_GetTimeCreatedAndConnected( network, &times[0], &times[1], &times[2], &times[3] );
++    ok( hr == S_OK, "got %08lx\n", hr );
++    ok( times[1] > 0x01d00000 && times[3] >= times[1], "got %#lx, %#lx\n", times[1], times[3] );
++    INetwork_Release( network );
++}
++
+ START_TEST( list )
+ {
+     CoInitialize( NULL );
+     test_INetworkListManager();
++    test_scripting();
++    test_lifetime();
+     CoUninitialize();
+ }
+diff --git a/include/netlistmgr.idl b/include/netlistmgr.idl
+index d12b4a5f..f9e82ddb 100644
+--- a/include/netlistmgr.idl
++++ b/include/netlistmgr.idl
+@@ -232,27 +232,34 @@ interface IEnumNetworkConnections : IDispatch
+ ]
+ interface INetworkListManager : IDispatch
+ {
++    [id(1)]
+     HRESULT GetNetworks(
+         [in] NLM_ENUM_NETWORK Flags,
+         [out, retval] IEnumNetworks **ppEnumNetwork);
+ 
++    [id(2)]
+     HRESULT GetNetwork(
+         [in] GUID gdNetworkId,
+         [out, retval] INetwork **ppNetwork);
+ 
++    [id(3)]
+     HRESULT GetNetworkConnections(
+         [out, retval] IEnumNetworkConnections **ppEnum);
+ 
++    [id(4)]
+     HRESULT GetNetworkConnection(
+         [in] GUID gdNetworkConnectionId,
+         [out, retval] INetworkConnection **ppNetworkConnection);
+ 
++    [propget, id(5)]
+     HRESULT IsConnectedToInternet(
+         [out, retval] VARIANT_BOOL *pbIsConnected);
+ 
++    [propget, id(6)]
+     HRESULT IsConnected(
+         [out, retval] VARIANT_BOOL *pbIsConnected);
+ 
++    [id(7)]
+     HRESULT GetConnectivity(
+         [out, retval] NLM_CONNECTIVITY *pConnectivity);
+ }
+-- 
+2.43.0
+

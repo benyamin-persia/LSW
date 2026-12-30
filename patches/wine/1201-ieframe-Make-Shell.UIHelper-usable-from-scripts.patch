@@ -1,0 +1,444 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 23:45:11 +0000
+Subject: [PATCH] ieframe: Make Shell.UIHelper usable from scripts.
+
+The class is registered, but nobody could create it, and it didn't know the
+names of its methods. Programs can add favorites now. That still isn't done for
+web pages, because there is no dialog that asks if the page may do it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ieframe/ieframe.h             |   2 +
+ dlls/ieframe/ieframe_main.c        |  15 +++
+ dlls/ieframe/shelluihelper.c       | 144 ++++++++++++++++++++++++++---
+ dlls/ieframe/tests/Makefile.in     |   3 +-
+ dlls/ieframe/tests/shelluihelper.c | 138 +++++++++++++++++++++++++++
+ 5 files changed, 288 insertions(+), 14 deletions(-)
+ create mode 100644 dlls/ieframe/tests/shelluihelper.c
+
+diff --git a/dlls/ieframe/ieframe.h b/dlls/ieframe/ieframe.h
+index 602bb1c5..e854af7a 100644
+--- a/dlls/ieframe/ieframe.h
++++ b/dlls/ieframe/ieframe.h
+@@ -307,6 +307,7 @@ void unregister_iewindow_class(void);
+ #define TID_LIST \
+     XCLSID(WebBrowser) \
+     XCLSID(WebBrowser_V1) \
++    XIID(IShellUIHelper2) \
+     XIID(IWebBrowser2)
+ 
+ typedef enum {
+@@ -323,6 +324,7 @@ HRESULT get_typeinfo(tid_t,ITypeInfo**);
+ HRESULT WINAPI CUrlHistory_Create(IClassFactory*,IUnknown*,REFIID,void**);
+ HRESULT WINAPI InternetExplorer_Create(IClassFactory*,IUnknown*,REFIID,void**);
+ HRESULT WINAPI InternetShortcut_Create(IClassFactory*,IUnknown*,REFIID,void**);
++HRESULT WINAPI ShellUIHelper_Create(IClassFactory*,IUnknown*,REFIID,void**);
+ HRESULT WINAPI WebBrowser_Create(IClassFactory*,IUnknown*,REFIID,void**);
+ HRESULT WINAPI WebBrowserV1_Create(IClassFactory*,IUnknown*,REFIID,void**);
+ HRESULT WINAPI InternetExplorerManager_Create(IClassFactory*,IUnknown*,REFIID,void**);
+diff --git a/dlls/ieframe/ieframe_main.c b/dlls/ieframe/ieframe_main.c
+index 8775e244..8812db7c 100644
+--- a/dlls/ieframe/ieframe_main.c
++++ b/dlls/ieframe/ieframe_main.c
+@@ -178,6 +178,16 @@ static const IClassFactoryVtbl CUrlHistoryFactoryVtbl = {
+ 
+ static IClassFactory CUrlHistoryFactory = { &CUrlHistoryFactoryVtbl };
+ 
++static const IClassFactoryVtbl ShellUIHelperFactoryVtbl = {
++    ClassFactory_QueryInterface,
++    ClassFactory_AddRef,
++    ClassFactory_Release,
++    ShellUIHelper_Create,
++    ClassFactory_LockServer
++};
++
++static IClassFactory ShellUIHelperFactory = { &ShellUIHelperFactoryVtbl };
++
+ /******************************************************************
+  *              DllMain (ieframe.@)
+  */
+@@ -226,6 +236,11 @@ HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID *ppv)
+         return IClassFactory_QueryInterface(&CUrlHistoryFactory, riid, ppv);
+     }
+ 
++    if(IsEqualGUID(&CLSID_ShellUIHelper, rclsid)) {
++        TRACE("(CLSID_ShellUIHelper %s %p)\n", debugstr_guid(riid), ppv);
++        return IClassFactory_QueryInterface(&ShellUIHelperFactory, riid, ppv);
++    }
++
+     FIXME("%s %s %p\n", debugstr_guid(rclsid), debugstr_guid(riid), ppv);
+     return CLASS_E_CLASSNOTAVAILABLE;
+ }
+diff --git a/dlls/ieframe/shelluihelper.c b/dlls/ieframe/shelluihelper.c
+index 0db09bb0..35f89222 100644
+--- a/dlls/ieframe/shelluihelper.c
++++ b/dlls/ieframe/shelluihelper.c
+@@ -17,6 +17,8 @@
+  */
+ 
+ #include "ieframe.h"
++#include "shlwapi.h"
++#include "intshcut.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -25,6 +27,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(ieframe);
+ struct ShellUIHelper {
+     IShellUIHelper2 IShellUIHelper2_iface;
+     LONG ref;
++    BOOL trusted;   /* used by a program, not by a web page */
+ };
+ 
+ static inline ShellUIHelper *impl_from_IShellUIHelper2(IShellUIHelper2 *iface)
+@@ -94,21 +97,32 @@ static HRESULT WINAPI ShellUIHelper2_GetTypeInfoCount(IShellUIHelper2 *iface, UI
+ static HRESULT WINAPI ShellUIHelper2_GetTypeInfo(IShellUIHelper2 *iface, UINT iTInfo, LCID lcid, LPTYPEINFO *ppTInfo)
+ {
+     ShellUIHelper *This = impl_from_IShellUIHelper2(iface);
+-    FIXME("(%p)->(%d %ld %p)\n", This, iTInfo, lcid, ppTInfo);
+-    return E_NOTIMPL;
++    HRESULT hres;
++
++    TRACE("(%p)->(%d %ld %p)\n", This, iTInfo, lcid, ppTInfo);
++
++    *ppTInfo = NULL;
++    if(iTInfo)
++        return DISP_E_BADINDEX;
++    hres = get_typeinfo(IShellUIHelper2_tid, ppTInfo);
++    if(SUCCEEDED(hres))
++        ITypeInfo_AddRef(*ppTInfo);
++    return hres;
+ }
+ 
+ static HRESULT WINAPI ShellUIHelper2_GetIDsOfNames(IShellUIHelper2 *iface, REFIID riid, LPOLESTR *rgszNames, UINT cNames,
+         LCID lcid, DISPID *rgDispId)
+ {
+     ShellUIHelper *This = impl_from_IShellUIHelper2(iface);
+-    unsigned i;
++    ITypeInfo *typeinfo;
++    HRESULT hres;
+ 
+-    FIXME("(%p)->(%s %p %d %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
+-    for(i = 0; i < cNames; i++)
+-        FIXME("%s\n", debugstr_w(rgszNames[i]));
++    TRACE("(%p)->(%s %p %d %ld %p)\n", This, debugstr_guid(riid), rgszNames, cNames, lcid, rgDispId);
+ 
+-    return DISP_E_UNKNOWNNAME;
++    hres = get_typeinfo(IShellUIHelper2_tid, &typeinfo);
++    if(FAILED(hres))
++        return hres;
++    return ITypeInfo_GetIDsOfNames(typeinfo, rgszNames, cNames, rgDispId);
+ }
+ 
+ static HRESULT WINAPI ShellUIHelper2_Invoke(IShellUIHelper2 *iface, DISPID dispIdMember,
+@@ -116,9 +130,16 @@ static HRESULT WINAPI ShellUIHelper2_Invoke(IShellUIHelper2 *iface, DISPID dispI
+         EXCEPINFO *pExepInfo, UINT *puArgErr)
+ {
+     ShellUIHelper *This = impl_from_IShellUIHelper2(iface);
+-    FIXME("(%p)->(%ld %s %ld %08x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid),
++    ITypeInfo *typeinfo;
++    HRESULT hres;
++
++    TRACE("(%p)->(%ld %s %ld %08x %p %p %p %p)\n", This, dispIdMember, debugstr_guid(riid),
+           lcid, wFlags, pDispParams, pVarResult, pExepInfo, puArgErr);
+-    return E_NOTIMPL;
++
++    hres = get_typeinfo(IShellUIHelper2_tid, &typeinfo);
++    if(FAILED(hres))
++        return hres;
++    return ITypeInfo_Invoke(typeinfo, iface, dispIdMember, wFlags, pDispParams, pVarResult, pExepInfo, puArgErr);
+ }
+ 
+ static HRESULT WINAPI ShellUIHelper2_ResetFirstBootMode(IShellUIHelper2 *iface)
+@@ -142,11 +163,84 @@ static HRESULT WINAPI ShellUIHelper2_RefreshOfflineDesktop(IShellUIHelper2 *ifac
+     return E_NOTIMPL;
+ }
+ 
++static HRESULT save_favorite(const WCHAR *url, const WCHAR *title)
++{
++    WCHAR path[MAX_PATH], name[MAX_PATH], *p;
++    IUniformResourceLocatorW *locator;
++    IPersistFile *file;
++    DWORD len;
++    HRESULT hres;
++
++    if(title) {
++        lstrcpynW(name, title, 128);
++    }else {
++        len = ARRAY_SIZE(name);
++        hres = UrlGetPartW(url, name, &len, URL_PART_HOSTNAME, 0);
++        if(FAILED(hres))
++            return E_INVALIDARG;
++    }
++    for(p = name; *p; p++) {
++        if(*p < ' ' || wcschr(L"<>:\"/\\|?*", *p))
++            *p = '_';
++    }
++    while(p > name && (p[-1] == ' ' || p[-1] == '.'))
++        *--p = 0;
++    if(!name[0])
++        return E_INVALIDARG;
++
++    hres = SHGetFolderPathW(NULL, CSIDL_FAVORITES | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path);
++    if(hres != S_OK)
++        return FAILED(hres) ? hres : E_FAIL;
++    if(lstrlenW(path) + lstrlenW(name) + 6 > ARRAY_SIZE(path))
++        return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
++    lstrcatW(path, L"\\");
++    lstrcatW(path, name);
++    lstrcatW(path, L".url");
++
++    hres = InternetShortcut_Create(NULL, NULL, &IID_IUniformResourceLocatorW, (void**)&locator);
++    if(FAILED(hres))
++        return hres;
++    hres = locator->lpVtbl->SetURL(locator, url, 0);
++    if(SUCCEEDED(hres))
++        hres = locator->lpVtbl->QueryInterface(locator, &IID_IPersistFile, (void**)&file);
++    if(SUCCEEDED(hres)) {
++        hres = IPersistFile_Save(file, path, TRUE);
++        IPersistFile_Release(file);
++    }
++    locator->lpVtbl->Release(locator);
++    return hres;
++}
++
+ static HRESULT WINAPI ShellUIHelper2_AddFavourite(IShellUIHelper2 *iface, BSTR URL, VARIANT *Title)
+ {
+     ShellUIHelper *This = impl_from_IShellUIHelper2(iface);
+-    FIXME("(%p)->(%s %s)\n", This, debugstr_w(URL), debugstr_variant(Title));
+-    return E_NOTIMPL;
++    VARIANT str;
++    HRESULT hres;
++
++    TRACE("(%p)->(%s %s)\n", This, debugstr_w(URL), debugstr_variant(Title));
++
++    /* native asks the user, which matters for web pages */
++    if(!This->trusted) {
++        FIXME("(%p)->(%s %s) for a web page\n", This, debugstr_w(URL), debugstr_variant(Title));
++        return E_NOTIMPL;
++    }
++    if(!URL || !URL[0])
++        return E_INVALIDARG;
++
++    VariantInit(&str);
++    if(Title) {
++        hres = VariantCopyInd(&str, Title);
++        if(FAILED(hres))
++            return hres;
++    }
++    if(V_VT(&str) == VT_EMPTY || V_VT(&str) == VT_NULL || V_VT(&str) == VT_ERROR)
++        return save_favorite(URL, NULL);
++
++    hres = VariantChangeType(&str, &str, 0, VT_BSTR);
++    if(SUCCEEDED(hres))
++        hres = save_favorite(URL, V_BSTR(&str) && *V_BSTR(&str) ? V_BSTR(&str) : NULL);
++    VariantClear(&str);
++    return hres;
+ }
+ 
+ static HRESULT WINAPI ShellUIHelper2_AddChannel(IShellUIHelper2 *iface, BSTR URL)
+@@ -168,8 +262,11 @@ static HRESULT WINAPI ShellUIHelper2_AddDesktopComponent(IShellUIHelper2 *iface,
+ static HRESULT WINAPI ShellUIHelper2_IsSubscribed(IShellUIHelper2 *iface, BSTR URL, VARIANT_BOOL *pBool)
+ {
+     ShellUIHelper *This = impl_from_IShellUIHelper2(iface);
+-    FIXME("(%p)->(%s %p)\n", This, debugstr_w(URL), pBool);
+-    return E_NOTIMPL;
++    TRACE("(%p)->(%s %p)\n", This, debugstr_w(URL), pBool);
++
++    /* there are no channels */
++    *pBool = VARIANT_FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI ShellUIHelper2_NavigateAndFind(IShellUIHelper2 *iface, BSTR URL, BSTR strQuery, VARIANT *varTargetFrame)
+@@ -376,7 +473,28 @@ HRESULT create_shell_ui_helper(IShellUIHelper2 **_ret)
+ 
+     ret->IShellUIHelper2_iface.lpVtbl = &ShellUIHelper2Vtbl;
+     ret->ref = 1;
++    ret->trusted = FALSE;
+ 
+     *_ret = &ret->IShellUIHelper2_iface;
+     return S_OK;
+ }
++
++HRESULT WINAPI ShellUIHelper_Create(IClassFactory *iface, IUnknown *outer, REFIID riid, void **ppv)
++{
++    IShellUIHelper2 *helper;
++    HRESULT hres;
++
++    TRACE("(%p %s %p)\n", outer, debugstr_guid(riid), ppv);
++
++    *ppv = NULL;
++    if(outer)
++        return CLASS_E_NOAGGREGATION;
++
++    hres = create_shell_ui_helper(&helper);
++    if(FAILED(hres))
++        return hres;
++    impl_from_IShellUIHelper2(helper)->trusted = TRUE;
++    hres = IShellUIHelper2_QueryInterface(helper, riid, ppv);
++    IShellUIHelper2_Release(helper);
++    return hres;
++}
+diff --git a/dlls/ieframe/tests/Makefile.in b/dlls/ieframe/tests/Makefile.in
+index 70dc9d30..575398ee 100644
+--- a/dlls/ieframe/tests/Makefile.in
++++ b/dlls/ieframe/tests/Makefile.in
+@@ -1,7 +1,8 @@
+ TESTDLL   = ieframe.dll
+-IMPORTS   = ole32 oleaut32 user32 gdi32 advapi32
++IMPORTS   = ole32 oleaut32 user32 gdi32 advapi32 shell32
+ 
+ SOURCES = \
+ 	ie.c \
+ 	intshcut.c \
++	shelluihelper.c \
+ 	webbrowser.c
+diff --git a/dlls/ieframe/tests/shelluihelper.c b/dlls/ieframe/tests/shelluihelper.c
+new file mode 100644
+index 00000000..d220cbe1
+--- /dev/null
++++ b/dlls/ieframe/tests/shelluihelper.c
+@@ -0,0 +1,138 @@
++/*
++ * Tests of Shell.UIHelper
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++
++#include <stdarg.h>
++#include <stdio.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "exdisp.h"
++#include "shlobj.h"
++
++#include "wine/test.h"
++
++static const WCHAR url[] = L"http://lsw-test.example/page?a=b";
++
++static HRESULT invoke(IDispatch *disp, const WCHAR *name, WORD flags, VARIANT *args, UINT count, VARIANT *result)
++{
++    DISPPARAMS params = {args, NULL, count, 0};
++    WCHAR *names = (WCHAR*)name;
++    DISPID id;
++    HRESULT hres;
++
++    hres = IDispatch_GetIDsOfNames(disp, &IID_NULL, &names, 1, LOCALE_USER_DEFAULT, &id);
++    if(FAILED(hres))
++        return hres;
++    VariantInit(result);
++    return IDispatch_Invoke(disp, id, &IID_NULL, LOCALE_USER_DEFAULT, flags, &params, result, NULL, NULL);
++}
++
++#define check_favorite(a) check_favorite_(__LINE__, a)
++static void check_favorite_(int line, const WCHAR *name)
++{
++    WCHAR path[MAX_PATH], buffer[256];
++    HRESULT hres;
++
++    hres = SHGetFolderPathW(NULL, CSIDL_FAVORITES, NULL, 0, path);
++    ok_(__FILE__, line)(hres == S_OK, "got hr %#lx\n", hres);
++    lstrcatW(path, L"\\");
++    lstrcatW(path, name);
++    buffer[0] = 0;
++    GetPrivateProfileStringW(L"InternetShortcut", L"URL", L"", buffer, ARRAY_SIZE(buffer), path);
++    ok_(__FILE__, line)(!wcscmp(buffer, url), "got %s\n", wine_dbgstr_w(buffer));
++    ok_(__FILE__, line)(DeleteFileW(path), "got error %lu\n", GetLastError());
++}
++
++START_TEST(shelluihelper)
++{
++    IShellUIHelper2 *helper;
++    VARIANT args[2], result;
++    ITypeInfo *typeinfo;
++    VARIANT_BOOL b;
++    IDispatch *disp;
++    CLSID clsid;
++    HRESULT hres;
++    UINT count;
++    BSTR str;
++
++    CoInitialize(NULL);
++
++    hres = CLSIDFromProgID(L"Shell.UIHelper", &clsid);
++    ok(hres == S_OK, "got hr %#lx\n", hres);
++    ok(IsEqualGUID(&clsid, &CLSID_ShellUIHelper), "got %s\n", wine_dbgstr_guid(&clsid));
++    hres = CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void**)&disp);
++    ok(hres == S_OK, "got hr %#lx\n", hres);
++    if(FAILED(hres)) {
++        CoUninitialize();
++        return;
++    }
++    hres = IDispatch_QueryInterface(disp, &IID_IShellUIHelper2, (void**)&helper);
++    ok(hres == S_OK, "got hr %#lx\n", hres);
++
++    count = 0;
++    hres = IDispatch_GetTypeInfoCount(disp, &count);
++    ok(hres == S_OK && count == 1, "got hr %#lx, %u\n", hres, count);
++    hres = IDispatch_GetTypeInfo(disp, 0, 0, &typeinfo);
++    ok(hres == S_OK, "got hr %#lx\n", hres);
++    ITypeInfo_Release(typeinfo);
++    hres = IDispatch_GetTypeInfo(disp, 1, 0, &typeinfo);
++    ok(hres == DISP_E_BADINDEX, "got hr %#lx\n", hres);
++
++    str = SysAllocString(url);
++    b = VARIANT_TRUE;
++    hres = IShellUIHelper2_IsSubscribed(helper, str, &b);
++    ok(hres == S_OK && b == VARIANT_FALSE, "got hr %#lx, %d\n", hres, b);
++
++    /* native shows dialogs from here on */
++    if(!winetest_platform_is_wine) {
++        SysFreeString(str);
++        IShellUIHelper2_Release(helper);
++        IDispatch_Release(disp);
++        CoUninitialize();
++        return;
++    }
++
++    /* the arguments are in reverse order */
++    V_VT(&args[1]) = VT_BSTR;
++    V_BSTR(&args[1]) = str;
++    V_VT(&args[0]) = VT_BSTR;
++    V_BSTR(&args[0]) = SysAllocString(L"..\\LSW: a/b?. ");
++    hres = invoke(disp, L"addfavorite", DISPATCH_METHOD, args, 2, &result);
++    ok(hres == S_OK, "got hr %#lx\n", hres);
++    check_favorite(L".._LSW_ a_b_.url");
++    SysFreeString(V_BSTR(&args[0]));
++
++    hres = invoke(disp, L"AddFavorite", DISPATCH_METHOD, args + 1, 1, &result);
++    ok(hres == S_OK, "got hr %#lx\n", hres);
++    check_favorite(L"lsw-test.example.url");
++    hres = invoke(disp, L"NoSuchMethod", DISPATCH_METHOD, NULL, 0, &result);
++    ok(hres == DISP_E_UNKNOWNNAME, "got hr %#lx\n", hres);
++
++    hres = IShellUIHelper2_AddFavorite(helper, NULL, NULL);
++    ok(hres == E_INVALIDARG, "got hr %#lx\n", hres);
++
++    SysFreeString(str);
++    IShellUIHelper2_Release(helper);
++    IDispatch_Release(disp);
++    CoUninitialize();
++}
+-- 
+2.43.0
+
