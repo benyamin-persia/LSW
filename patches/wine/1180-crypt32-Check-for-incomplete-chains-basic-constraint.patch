@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 22:05:17 +0000
+Subject: [PATCH] crypt32: Check for incomplete chains, basic constraints and
+ names in the policies.
+
+A chain that ended in the middle, because the issuer of its last certificate
+wasn't found, passed both the basic and the SSL policy. So did a certificate
+from an issuer that isn't an authority, which allowed the owner of any ordinary
+certificate to issue others for every name.
+
+winhttp and wininet look at the errors of the chain themselves and weren't
+affected, but programs that call crypt32 directly and WinVerifyTrust() were.
+
+The tests for the new errors follow the documentation, they haven't been run on
+Windows.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/crypt32/chain.c       | 69 ++++++++++++++++++++++++++++++++++++++
+ dlls/crypt32/tests/chain.c | 27 +++++++++++++--
+ 2 files changed, 94 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/crypt32/chain.c b/dlls/crypt32/chain.c
+index aff7c81f..ea58467e 100644
+--- a/dlls/crypt32/chain.c
++++ b/dlls/crypt32/chain.c
+@@ -3047,6 +3047,13 @@ static BOOL find_chain_first_element_with_error(PCCERT_CHAIN_CONTEXT chain, DWOR
+     return FALSE;
+ }
+ 
++/* A name constraint that is known to be violated, as opposed to one that isn't
++ * understood.
++ */
++#define NAME_CONSTRAINT_ERRORS (CERT_TRUST_INVALID_NAME_CONSTRAINTS | \
++ CERT_TRUST_HAS_NOT_PERMITTED_NAME_CONSTRAINT | \
++ CERT_TRUST_HAS_EXCLUDED_NAME_CONSTRAINT)
++
+ static BOOL WINAPI verify_base_policy(LPCSTR szPolicyOID,
+  PCCERT_CHAIN_CONTEXT pChainContext, PCERT_CHAIN_POLICY_PARA pPolicyPara,
+  PCERT_CHAIN_POLICY_STATUS pPolicyStatus)
+@@ -3082,6 +3089,22 @@ static BOOL WINAPI verify_base_policy(LPCSTR szPolicyOID,
+          CERT_TRUST_IS_UNTRUSTED_ROOT, &pPolicyStatus->lChainIndex,
+          &pPolicyStatus->lElementIndex);
+     }
++    if (!pPolicyStatus->dwError &&
++     pChainContext->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN &&
++     !(checks & CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG))
++    {
++        pPolicyStatus->dwError = CERT_E_CHAINING;
++        /* No element is wrong, there is one missing */
++        pPolicyStatus->lChainIndex = 0;
++    }
++    if (!pPolicyStatus->dwError &&
++     pChainContext->TrustStatus.dwErrorStatus & CERT_TRUST_IS_REVOKED)
++    {
++        pPolicyStatus->dwError = CERT_E_REVOKED;
++        find_element_with_error(pChainContext,
++         CERT_TRUST_IS_REVOKED, &pPolicyStatus->lChainIndex,
++         &pPolicyStatus->lElementIndex);
++    }
+     if (!pPolicyStatus->dwError &&
+      pChainContext->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_TIME_VALID &&
+      !(checks & CERT_CHAIN_POLICY_IGNORE_NOT_TIME_VALID_FLAG))
+@@ -3101,6 +3124,25 @@ static BOOL WINAPI verify_base_policy(LPCSTR szPolicyOID,
+          CERT_TRUST_IS_NOT_VALID_FOR_USAGE, &pPolicyStatus->lChainIndex,
+          &pPolicyStatus->lElementIndex);
+     }
++    if (!pPolicyStatus->dwError &&
++     pChainContext->TrustStatus.dwErrorStatus &
++     CERT_TRUST_INVALID_BASIC_CONSTRAINTS &&
++     !(checks & CERT_CHAIN_POLICY_IGNORE_INVALID_BASIC_CONSTRAINTS_FLAG))
++    {
++        pPolicyStatus->dwError = TRUST_E_BASIC_CONSTRAINTS;
++        find_element_with_error(pChainContext,
++         CERT_TRUST_INVALID_BASIC_CONSTRAINTS, &pPolicyStatus->lChainIndex,
++         &pPolicyStatus->lElementIndex);
++    }
++    if (!pPolicyStatus->dwError &&
++     pChainContext->TrustStatus.dwErrorStatus & NAME_CONSTRAINT_ERRORS &&
++     !(checks & CERT_CHAIN_POLICY_IGNORE_INVALID_NAME_FLAG))
++    {
++        pPolicyStatus->dwError = CERT_E_INVALID_NAME;
++        find_element_with_error(pChainContext,
++         NAME_CONSTRAINT_ERRORS, &pPolicyStatus->lChainIndex,
++         &pPolicyStatus->lElementIndex);
++    }
+     if (!pPolicyStatus->dwError &&
+      pChainContext->TrustStatus.dwErrorStatus &
+      CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT &&
+@@ -3573,6 +3615,15 @@ static BOOL WINAPI verify_ssl_policy(LPCSTR szPolicyOID,
+         /* For a cyclic chain, which element is a cycle isn't meaningful */
+         pPolicyStatus->lElementIndex = -1;
+     }
++    else if (pChainContext->TrustStatus.dwErrorStatus &
++     CERT_TRUST_IS_PARTIAL_CHAIN &&
++     !(checks & SECURITY_FLAG_IGNORE_UNKNOWN_CA) &&
++     !(baseChecks & CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG))
++    {
++        pPolicyStatus->dwError = CERT_E_UNTRUSTEDROOT;
++        /* No element is wrong, there is one missing */
++        pPolicyStatus->lChainIndex = 0;
++    }
+     else if (pChainContext->TrustStatus.dwErrorStatus &
+      CERT_TRUST_IS_NOT_TIME_VALID &&
+      !(checks & SECURITY_FLAG_IGNORE_CERT_DATE_INVALID) &&
+@@ -3608,6 +3659,24 @@ static BOOL WINAPI verify_ssl_policy(LPCSTR szPolicyOID,
+     {
+         pPolicyStatus->dwError = CRYPT_E_REVOCATION_OFFLINE;
+     }
++    else if (pChainContext->TrustStatus.dwErrorStatus &
++     CERT_TRUST_INVALID_BASIC_CONSTRAINTS &&
++     !(baseChecks & CERT_CHAIN_POLICY_IGNORE_INVALID_BASIC_CONSTRAINTS_FLAG))
++    {
++        pPolicyStatus->dwError = TRUST_E_BASIC_CONSTRAINTS;
++        find_element_with_error(pChainContext,
++         CERT_TRUST_INVALID_BASIC_CONSTRAINTS, &pPolicyStatus->lChainIndex,
++         &pPolicyStatus->lElementIndex);
++    }
++    else if (pChainContext->TrustStatus.dwErrorStatus &
++     NAME_CONSTRAINT_ERRORS &&
++     !(baseChecks & CERT_CHAIN_POLICY_IGNORE_INVALID_NAME_FLAG))
++    {
++        pPolicyStatus->dwError = CERT_E_INVALID_NAME;
++        find_element_with_error(pChainContext,
++         NAME_CONSTRAINT_ERRORS, &pPolicyStatus->lChainIndex,
++         &pPolicyStatus->lElementIndex);
++    }
+     else if (pChainContext->TrustStatus.dwErrorStatus &
+      CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT)
+     {
+diff --git a/dlls/crypt32/tests/chain.c b/dlls/crypt32/tests/chain.c
+index d886a037..5262cbbf 100644
+--- a/dlls/crypt32/tests/chain.c
++++ b/dlls/crypt32/tests/chain.c
+@@ -4608,6 +4608,14 @@ static void testGetCertChain(void)
+     ok(simple_chain->TrustStatus.dwInfoStatus == CERT_TRUST_HAS_PREFERRED_ISSUER,
+        "simple_chain->TrustStatus.dwInfoStatus = %lx\n", simple_chain->TrustStatus.dwInfoStatus);
+     ok(simple_chain->cElement == 3, "simple_chain->cElement = %lu\n", simple_chain->cElement);
++    if (simple_chain->cElement != 3)
++    {
++        skip("The issuer of the certificate could not be downloaded.\n");
++        CertFreeCertificateChain(chain);
++        CertFreeCertificateContext(cert);
++        CertCloseStore(store, 0);
++        return;
++    }
+ 
+     for(i=0; i < simple_chain->cElement; i++) {
+         chain_elem = simple_chain->rgpElement[i];
+@@ -5251,8 +5259,10 @@ static void check_ssl_policy(void)
+ 
+     /* Check again with the openssl cert, which has a wildcard in its name,
+      * with various combinations of matching and non-matching names.
++     * Not every system has the root of this chain, and it doesn't matter here.
+      * With "a.openssl.org": match
+      */
++    sslPolicyPara.fdwChecks = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+     sslPolicyPara.pwszServerName = (WCHAR *)L"a.openssl.org";
+     CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_SSL, NULL,
+      opensslPolicyCheckWithMatchingName, &oct2009, &policyPara);
+@@ -5268,6 +5278,7 @@ static void check_ssl_policy(void)
+     sslPolicyPara.pwszServerName = (WCHAR *)L"a.b.openssl.org";
+     CHECK_CHAIN_POLICY_STATUS(CERT_CHAIN_POLICY_SSL, NULL,
+      opensslPolicyCheckWithoutMatchingName, &oct2009, &policyPara);
++    sslPolicyPara.fdwChecks = 0;
+     /* Check again with the cs.stanford.edu, which has both cs.stanford.edu
+      * and www.cs.stanford.edu in its subject alternative name.
+      * With "cs.stanford.edu": match
+@@ -5467,6 +5478,16 @@ static void test_VerifyCertChainPolicy_flags(void)
+         { CERT_TRUST_IS_SELF_SIGNED, 2, 0, 0, TRUST_E_CERT_SIGNATURE },
+         { CERT_TRUST_IS_SELF_SIGNED, 2, 0, SECURITY_FLAG_IGNORE_UNKNOWN_CA, TRUST_E_CERT_SIGNATURE },
+         { CERT_TRUST_IS_SELF_SIGNED, 2, CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG, 0, TRUST_E_CERT_SIGNATURE },
++
++        /* No element is to blame for an incomplete chain. */
++        { CERT_TRUST_IS_PARTIAL_CHAIN, ~0u, 0, 0, CERT_E_UNTRUSTEDROOT },
++        { CERT_TRUST_IS_PARTIAL_CHAIN, ~0u, 0, SECURITY_FLAG_IGNORE_UNKNOWN_CA, ERROR_SUCCESS },
++        { CERT_TRUST_IS_PARTIAL_CHAIN, ~0u, CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG, 0, ERROR_SUCCESS },
++
++        { CERT_TRUST_INVALID_BASIC_CONSTRAINTS, 1, 0, 0, TRUST_E_BASIC_CONSTRAINTS },
++        { CERT_TRUST_INVALID_BASIC_CONSTRAINTS, 1, CERT_CHAIN_POLICY_IGNORE_INVALID_BASIC_CONSTRAINTS_FLAG, 0, ERROR_SUCCESS },
++        { CERT_TRUST_INVALID_NAME_CONSTRAINTS, 1, 0, 0, CERT_E_INVALID_NAME },
++        { CERT_TRUST_INVALID_NAME_CONSTRAINTS, 1, CERT_CHAIN_POLICY_IGNORE_INVALID_NAME_FLAG, 0, ERROR_SUCCESS },
+     };
+ 
+     BOOL ret;
+@@ -5523,7 +5544,8 @@ static void test_VerifyCertChainPolicy_flags(void)
+         winetest_push_context("test %u", i);
+         *(DWORD *)&chain->TrustStatus.dwErrorStatus = tests[i].trust_status;
+         chain->rgpChain[0]->TrustStatus.dwErrorStatus = chain->TrustStatus.dwErrorStatus;
+-        chain->rgpChain[0]->rgpElement[tests[i].index]->TrustStatus.dwErrorStatus = chain->TrustStatus.dwErrorStatus;
++        if (tests[i].index != ~0u)
++            chain->rgpChain[0]->rgpElement[tests[i].index]->TrustStatus.dwErrorStatus = chain->TrustStatus.dwErrorStatus;
+         policy_para.dwFlags = tests[i].policy_flags;
+         ssl_para.cbSize = sizeof(ssl_para);
+         ssl_para.fdwChecks = tests[i].ssl_policy_flags;
+@@ -5541,7 +5563,8 @@ static void test_VerifyCertChainPolicy_flags(void)
+             ok(status.lChainIndex == -1, "got %ld.\n", status.lChainIndex);
+             ok(status.lElementIndex == -1, "got %ld.\n", status.lElementIndex);
+         }
+-        chain->rgpChain[0]->rgpElement[tests[i].index]->TrustStatus.dwErrorStatus = 0;
++        if (tests[i].index != ~0u)
++            chain->rgpChain[0]->rgpElement[tests[i].index]->TrustStatus.dwErrorStatus = 0;
+         winetest_pop_context();
+     }
+     for (i = 0; i < chain->rgpChain[0]->cElement; ++i)
+-- 
+2.43.0
+

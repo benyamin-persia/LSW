@@ -317,4 +317,6 @@ LGPL-2.1, dxvk-nvapi, Microsoft's driver framework (`kmdf/LICENSE.MIT`) and Micr
 (`libs/symcrypt`) and the texts of the errors of `esent.dll` under the MIT license, and the fonts, which are the
 Liberation fonts under the names that Windows uses, under the SIL Open Font License, and the icons of the
 Uno Platform under the Apache License 2.0. The list of games in `tools/steam-games.h` comes from Proton, under a BSD
-license. Wine's header `mi.h` is that of mingw-w64, in the public domain.
+license. Wine's header `mi.h` is that of mingw-w64, in the public domain. The list of certificate
+authorities that vouch for signed programs (`signing-roots.sst`) comes from the [Common CA Database](https://www.ccadb.org)
+under the Community Data License Agreement – Permissive – Version 2.0 (`scripts/CDLA-Permissive-2.0.txt`).

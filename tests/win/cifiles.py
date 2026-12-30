@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Make the signed programs for the test "ci": cifiles.py PROGRAM OUTPUT-DIRECTORY
+"""Make the signed programs for the tests "ci" and "signing": cifiles.py PROGRAM OUTPUT-DIRECTORY
 
 Each is a copy of PROGRAM with a signature (Authenticode: PKCS #7 with the digest of the file) that is right or wrong in
 its own way.  The certificates are made here too.  expected.txt says what the check has to find:
 
-    name status algorithm subject time subject-of-the-stamp"""
-import datetime, hashlib, os, struct, sys
+    name status algorithm subject time subject-of-the-stamp
+
+trust.txt says the same for WinVerifyTrust(), with different lists of the roots that vouch for programs, each in a directory:
+
+    directory name error (1: any)"""
+import datetime, hashlib, importlib.util, os, struct, sys
 from msix import der, oid, openssl, SPC_INDIRECT_DATA
 
 DATA, SIGNED_DATA = oid('1.2.840.113549.1.7.1'), oid('1.2.840.113549.1.7.2')
@@ -21,6 +25,19 @@ HASHES = {'md5': ('1.2.840.113549.2.5', 0x8003), 'sha1': ('1.3.14.3.2.26', 0x800
 RSA = der(0x30, oid('1.2.840.113549.1.1.1'), der(5))
 OK, INVALID_FORMAT, INVALID_HASH, REVOKED, EXPIRED, INVALID_SIGNATURE = (0, 0xc000007b, 0xc0000428, 0xc0000603, 0xc0000605,
                                                                          0xc000a000)
+TRUST = {OK: 0, REVOKED: 0x800b0111, EXPIRED: 0x800b0101}
+NO_SIGNATURE, UNKNOWN_FORM, BAD_DIGEST, BAD_SIGNATURE = 0x800b0100, 0x800b0003, 0x80096010, 0x80096004
+ANY_ERROR = 1
+UNTRUSTED, CHAINING, WRONG_USAGE, NO_AUTHORITY = 0x800b0109, 0x800b010a, 0x800b0110, 0x80096019
+
+
+def signing_roots():
+    """scripts/signing-roots.py"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'scripts', 'signing-roots.py')
+    spec = importlib.util.spec_from_file_location('signing_roots', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def number(value):
@@ -105,15 +122,17 @@ def countersignature(stamper, time, hash='sha1', claim=None):
     return make
 
 
+def token_message(stamper, time, hash, data, *optional, type=TOKEN_INFO):
+    """a time stamp as in RFC 3161"""
+    info = der(0x30, number(1), oid('1.2.3.4'), der(0x30, algorithm(hash), der(4, digest(hash, data))), number(77),
+               der(0x18, time), *optional)
+    attributes = [attribute(CONTENT_TYPE, type), attribute(DIGEST, der(4, digest(hash, info)))]
+    return message(3, hash, der(0x30, type, der(0xa0, der(4, info))), [stamper], stamper.signer_info(hash, attributes))
+
+
 def token(stamper, time, hash='sha256', other=b''):
-    """a time stamp as in RFC 3161; with other, for some other signature"""
-    def make(signature):
-        info = der(0x30, number(1), oid('1.2.3.4'), der(0x30, algorithm(hash), der(4, digest(hash, other or signature))),
-                   number(77), der(0x18, time))
-        attributes = [attribute(CONTENT_TYPE, TOKEN_INFO), attribute(DIGEST, der(4, digest(hash, info)))]
-        return attribute(TOKEN, message(3, hash, der(0x30, TOKEN_INFO, der(0xa0, der(4, info))), [stamper],
-                                        stamper.signer_info(hash, attributes)))
-    return make
+    """the same as an attribute; with other, for some other signature"""
+    return lambda signature: attribute(TOKEN, token_message(stamper, time, hash, other or signature))
 
 
 class Program:
@@ -129,10 +148,11 @@ class Program:
         return digest(hash, self.data[:self.header + 64] + self.data[self.header + 68:self.directory] +
                       self.data[self.directory + 8:])
 
+    kind = der(0x30, oid('1.3.6.1.4.1.311.2.1.15'), der(0x30, der(3, b'\0'), der(0xa0, der(0xa2, der(0x80)))))
+
     def signature(self, signer, others=(), hash='sha256', unsigned=b'', file_digest=None, wrong_content=None):
         def content(d):
-            return der(0x30, oid('1.3.6.1.4.1.311.2.1.15'), der(0x30, der(3, b'\0'), der(0xa0, der(0xa2, der(0x80))))) + der(
-                0x30, algorithm(hash), der(4, d))
+            return self.kind + der(0x30, algorithm(hash), der(4, d))
         inner = content(file_digest or self.digest(hash))
         info = signer.signer_info(hash, [attribute(CONTENT_TYPE, SPC_INDIRECT_DATA), attribute(DIGEST, der(4, digest(hash, inner)))],
                                   unsigned)
@@ -149,6 +169,99 @@ class Program:
         struct.pack_into('<II', out, self.directory, len(out), len(table))
         struct.pack_into('<I', out, self.header + 64, 0x12345678)   # not part of the digest
         return out + table + behind
+
+
+class Installer(Program):
+    """an MSI file, [MS-CFB]: names with the data of the streams, or with a dict for a storage"""
+    kind = der(0x30, oid('1.3.6.1.4.1.311.2.1.30'), der(0x30, number(1), der(4, bytes.fromhex('f1100c0000000000c000000000000046')),
+                                                       *[number(0)] * 5))
+    CLASS = bytes.fromhex('84100c0000000000c000000000000046')
+    SIGNATURE, METADATA = '\5DigitalSignature', '\5MsiDigitalSignatureEx'
+
+    def __init__(self, content, metadata=None):
+        self.content, self.metadata = content, metadata
+
+    def entry(self, name, data):
+        """class or size, state bits, and times"""
+        if not name:
+            return self.CLASS + struct.pack('<I', 5)
+        times = struct.pack('<QQ', len(name) << 50, len(name) << 51)
+        return (bytes(range(16)) + struct.pack('<I', 6) if isinstance(data, dict) else struct.pack('<II', len(data), 0)) + times
+
+    def walk(self, name, data, metadata):
+        """what the digests are of: the names in the order of their bytes"""
+        own = self.entry(name, data)
+        out = name.encode('utf-16le') + own if metadata else b''
+        if not isinstance(data, dict):
+            return out or data
+        for child in sorted(data, key=lambda n: n.encode('utf-16le')):
+            out += self.walk(child, data[child], metadata)
+        return out if metadata else out + own[:16]
+
+    def digest(self, hash):
+        first = digest(self.metadata, self.walk('', self.content, True)) if self.metadata else b''
+        return digest(hash, first + self.walk('', self.content, False))
+
+    def signed(self, signature):
+        content = {**self.content, self.SIGNATURE: signature}
+        if self.metadata:
+            content[self.METADATA] = digest(self.metadata, self.walk('', self.content, True))
+        return self.file(content)
+
+    def file(self, content):
+        NONE, END = 0xffffffff, 0xfffffffe
+        entries, sectors, fat, small, small_fat = [], [], [], [], []
+
+        def store(data, sectors, fat, size):
+            first = len(sectors)
+            sectors += [data[i:i + size].ljust(size, b'\0') for i in range(0, len(data), size)]
+            fat += [*range(first + 1, len(sectors)), END]
+            return first
+
+        def tree(names, content):
+            """all entries are black, so it has to be balanced only as well as it can"""
+            if not names:
+                return NONE
+            index, middle = len(entries), len(names) // 2
+            entries.append(None)
+            name, data = names[middle], content[names[middle]]
+            children, start, size = NONE, 0, 0
+            left, right = tree(names[:middle], content), tree(names[middle + 1:], content)
+            if isinstance(data, dict):
+                children = order(data)
+            else:
+                size = len(data)
+                start = store(data, small, small_fat, 64) if size < 4096 else store(data, sectors, fat, 512)
+            add(index, name, data, left, right, children, start, size)
+            return index
+
+        def order(content):
+            return tree(sorted(content, key=lambda n: (len(n), n.upper())), content)
+
+        def add(index, name, data, left, right, children, start, size):
+            own, text = self.entry(name, data), (name or 'Root Entry').encode('utf-16le')
+            if not name:
+                own += bytes(16)
+            elif not isinstance(data, dict):
+                own = bytes(16) + own[4:]
+            entries[index] = text.ljust(64, b'\0') + struct.pack(
+                '<HBBIII', len(text) + 2, 5 if not name else 1 if isinstance(data, dict) else 2, 1, left, right, children
+            ) + own + struct.pack('<IQ', start, size)
+
+        entries.append(None)
+        children = order(content)
+        together = b''.join(small)
+        add(0, '', content, NONE, NONE, children, store(together, sectors, fat, 512), len(together))
+        directory = store(b''.join(entries).ljust(-(-len(entries) // 4) * 512, b'\0'), sectors, fat, 512)
+        table = struct.pack('<%dI' % len(small_fat), *small_fat)
+        small_table = store(table.ljust(-(-len(table) // 512) * 512, b'\xff'), sectors, fat, 512)
+        count = next(n for n in range(1, 110) if n * 128 >= len(fat) + n)
+        first = len(sectors)
+        fat += [0xfffffffd] * count
+        table = struct.pack('<%dI' % len(fat), *fat).ljust(count * 512, b'\xff')
+        return bytearray(bytes.fromhex('d0cf11e0a1b11ae1') + bytes(16) + struct.pack(
+            '<HHHHH6xIIIIIIIII', 0x3e, 3, 0xfffe, 9, 6, 0, count, directory, 0, 4096, small_table, -(-len(small_fat) // 128), END, 0
+        ) + struct.pack('<109I', *range(first, first + count), *[NONE] * (109 - count)) + b''.join(sectors) + table)
 
 
 def filetime(year, month):
@@ -174,31 +287,33 @@ def main(source, directory):
     banned = Certificate(directory, 'LSW Test Banned', middle, [CODE_SIGNING])
     stamper = Certificate(directory, 'LSW Test Clock', root, [TIME_STAMPING], years=(2014, 2024))
     false_stamper = Certificate(directory, 'LSW Foreign Clock', foreign, [TIME_STAMPING], years=(2014, 2024))
-    for cert in (root, foreign, banned):
-        with open(os.path.join(directory, cert.name.split()[1].lower() + ('' if cert is not banned else '-banned') + '.cer'), 'wb') as f:
+    for file, cert in (('test', root), ('foreign', foreign), ('test-banned', banned), ('ca', middle), ('signer', signer),
+                       ('server', server), ('usurper', usurper), ('clock', stamper)):
+        with open(os.path.join(directory, file + '.cer'), 'wb') as f:
             f.write(cert.der)
 
-    expected = []
+    expected, trust = [], []
 
-    def add(name, data, status, hash='', subject='', time=0, clock=''):
+    def add(name, data, status, hash='', subject='', time=0, clock='', error=None):
         with open(os.path.join(directory, name), 'wb') as f:
             f.write(data)
+        trust.append(('normal', name, TRUST[status] if error is None else error))
         expected.append('%s;%x;%x;%s;%x;%s\r\n' % (name, status, HASHES[hash][1] if hash else 0, subject, time, clock))
 
     def sign(cert, *others, **args):
         return program.signature(cert, [middle, *others], **args)
 
     t2017, late, before = utc(2017, 3), utc(2019, 3), filetime(2017, 3)
-    add('unsigned.exe', program.data, INVALID_HASH)
-    add('text.exe', b'This is not a program. ' * 100, INVALID_FORMAT)
-    add('tiny.exe', b'MZ', INVALID_FORMAT)
+    add('unsigned.exe', program.data, INVALID_HASH, error=NO_SIGNATURE)
+    add('text.exe', b'This is not a program. ' * 100, INVALID_FORMAT, error=UNKNOWN_FORM)
+    add('tiny.exe', b'MZ', INVALID_FORMAT, error=ANY_ERROR)
     add('good.exe', program.signed(sign(signer)), OK, 'sha256', signer.name)
     add('sha1.exe', program.signed(sign(signer, hash='sha1')), OK, 'sha1', signer.name)
     add('sha384.exe', program.signed(sign(signer, hash='sha384')), OK, 'sha384', signer.name)
     add('sha512.exe', program.signed(sign(signer, hash='sha512')), OK, 'sha512', signer.name)
-    add('md5.exe', program.signed(sign(signer, hash='md5')), INVALID_HASH)
+    add('md5.exe', program.signed(sign(signer, hash='md5')), INVALID_HASH, error=0)   # as in Windows without a policy
     add('curve.exe', program.signed(sign(curve)), OK, 'sha256', curve.name)
-    add('two.exe', program.signed(sign(old, hash='sha1'), sign(signer)), OK, 'sha256', signer.name)
+    add('two.exe', program.signed(sign(old, hash='sha1'), sign(signer)), OK, 'sha256', signer.name, error=TRUST[EXPIRED])
     add('nested.exe', program.signed(sign(signer, hash='sha1', unsigned=lambda s: attribute(NESTED, sign(curve)))), OK, 'sha256',
         curve.name)
     # the digest in the inner signature is wrong, but the outer one is good
@@ -207,20 +322,21 @@ def main(source, directory):
 
     changed = program.signed(sign(signer))
     changed[program.directory + 200] ^= 1
-    add('changed.exe', changed, INVALID_HASH, 'sha256')
-    add('behind.exe', program.signed(sign(signer), behind=b'something more..'), INVALID_HASH)
+    add('changed.exe', changed, INVALID_HASH, 'sha256', error=BAD_DIGEST)
+    add('behind.exe', program.signed(sign(signer), behind=b'something more..'), INVALID_HASH, error=ANY_ERROR)
     # somebody writes the digest of another program into a signature that is right
     add('swapped.exe', program.signed(sign(signer, file_digest=bytes(32), wrong_content=program.digest('sha256'))),
-        INVALID_SIGNATURE, 'sha256')
+        INVALID_SIGNATURE, 'sha256', error=BAD_SIGNATURE)
     broken = sign(signer)
     broken = broken[:-20] + bytes(20)
-    add('broken.exe', program.signed(broken), INVALID_SIGNATURE, 'sha256')
-    add('short.exe', program.signed(sign(signer)[:-300]), INVALID_HASH)
-    add('foreign.exe', program.signed(program.signature(stranger, [foreign])), INVALID_HASH, 'sha256', stranger.name)
-    add('alone.exe', program.signed(program.signature(signer)), INVALID_HASH, 'sha256', signer.name)
-    add('usurper.exe', program.signed(sign(usurper, signer)), INVALID_HASH, 'sha256', usurper.name)
-    add('server.exe', program.signed(sign(server)), INVALID_HASH, 'sha256', server.name)
-    add('anything.exe', program.signed(sign(anything)), INVALID_HASH, 'sha256', anything.name)
+    add('broken.exe', program.signed(broken), INVALID_SIGNATURE, 'sha256', error=BAD_SIGNATURE)
+    add('short.exe', program.signed(sign(signer)[:-300]), INVALID_HASH, error=ANY_ERROR)
+    add('foreign.exe', program.signed(program.signature(stranger, [foreign])), INVALID_HASH, 'sha256', stranger.name,
+        error=UNTRUSTED)
+    add('alone.exe', program.signed(program.signature(signer)), INVALID_HASH, 'sha256', signer.name, error=CHAINING)
+    add('usurper.exe', program.signed(sign(usurper, signer)), INVALID_HASH, 'sha256', usurper.name, error=NO_AUTHORITY)
+    add('server.exe', program.signed(sign(server)), INVALID_HASH, 'sha256', server.name, error=WRONG_USAGE)
+    add('anything.exe', program.signed(sign(anything)), INVALID_HASH, 'sha256', anything.name, error=0)
     add('banned.exe', program.signed(sign(banned)), REVOKED, 'sha256', banned.name)
 
     add('expired.exe', program.signed(sign(old)), EXPIRED, 'sha256', old.name)
@@ -244,6 +360,72 @@ def main(source, directory):
     add('clock.exe', program.signed(sign(old, unsigned=token(false_stamper, b'20170301000000Z'))), EXPIRED, 'sha256', old.name)
     add('noclock.exe', program.signed(sign(old, unsigned=token(signer, b'20170301000000Z'))), EXPIRED, 'sha256', old.name)
     add('future.exe', program.signed(sign(signer, unsigned=token(stamper, b'20480301000000Z'))), OK, 'sha256', signer.name)
+
+    # installers: the digest is of the streams, and in newer ones of their names, sizes and times too
+    streams = {'aa': b'small', 'b': b'large' * 2000, '\u0141': b'before the others', 'empty': b'',
+               'storage': {'c': b'inside' * 100, 'inner': {}, Installer.SIGNATURE: b'only one of the root is left out'}}
+    for prefix, metadata in ('old', None), ('new', 'sha256'):
+        installer = Installer(streams, metadata)
+        good = installer.signed(installer.signature(signer, [middle]))
+        times, stream = struct.pack('<Q', len('storage') << 50), b'c' + bytes(63)
+        for change, found, instead, error in (
+                ('good', b'', b'', 0), ('changed', b'largelarge', b'largeLarge', BAD_DIGEST),
+                ('inner', b'insideinside', b'insideInside', BAD_DIGEST),
+                ('class', Installer.CLASS, b'\x86' + Installer.CLASS[1:], BAD_DIGEST),      # a patch instead of a package
+                ('name', stream, b'd' + stream[1:], BAD_DIGEST if metadata else 0),
+                ('time', times, bytes(8), BAD_DIGEST if metadata else 0),
+                ('state', Installer.CLASS + b'\5', Installer.CLASS + b'\4', BAD_DIGEST if metadata else 0)):
+            assert not found or found in good
+            add('%s-%s.msi' % (prefix, change), good.replace(found, instead, 1) if found else good, INVALID_FORMAT, error=error)
+        outer, inner = (good.index(n.encode('utf-16le').ljust(64, b'\0')) + 76 for n in ('storage', 'inner'))
+        loop = good[:inner] + good[outer:outer + 4] + good[inner + 4:]     # a storage that contains itself
+        add(prefix + '-loop.msi', loop, INVALID_FORMAT, error=ANY_ERROR)
+        add(prefix + '-foreign.msi', installer.signed(installer.signature(stranger, [foreign])), INVALID_FORMAT, error=UNTRUSTED)
+        add(prefix + '-none.msi', installer.file(streams), INVALID_FORMAT, error=ANY_ERROR)
+
+    # the roots that vouch for programs only
+    def add_roots(name, change=lambda data: data, cert=root, **args):
+        os.makedirs(os.path.join(directory, name), exist_ok=True)
+        data = b'\0\0\0\0CERT' + roots.Root('', **args).serialize(cert.der)
+        with open(os.path.join(directory, name, 'signing-roots.sst'), 'wb') as f:
+            f.write(change(data) + bytes(12))
+
+    roots = signing_roots()
+    day, both = datetime.date, {'code': None, 'time': None}
+    add_roots('normal', dates=both)
+    add_roots('code', dates={'code': None})                             # time stamps don't count
+    trust += [('code', 'good.exe', 0), ('code', 'expired.exe', TRUST[EXPIRED]), ('code', 'stamped.exe', TRUST[EXPIRED]),
+              ('code', 'token.exe', TRUST[EXPIRED])]
+    add_roots('time', dates={'time': None})
+    add_roots('before', dates={'code': day(2014, 12, 1), 'time': None})  # the certificate of "good.exe" is from 2010
+    trust += [('before', 'good.exe', 0), ('before', 'expired.exe', UNTRUSTED), ('before', 'stamped.exe', UNTRUSTED)]
+    add_roots('clock', dates={'code': None, 'time': day(2013, 12, 1)})   # the one of the time stamps is from 2014
+    trust += [('clock', 'good.exe', 0), ('clock', 'stamped.exe', TRUST[EXPIRED]), ('clock', 'token.exe', TRUST[EXPIRED])]
+    add_roots('until', dates=both, until=day(2017, 6, 1))
+    trust += [('until', 'good.exe', UNTRUSTED), ('until', 'token.exe', 0), ('until', 'stamped.exe', 0),
+              ('until', 'expired.exe', UNTRUSTED)]
+    add_roots('earlier', dates=both, until=day(2017, 2, 1))
+    trust += [('earlier', 'token.exe', UNTRUSTED), ('earlier', 'stamped.exe', UNTRUSTED)]
+    # a file that ends too early or isn't what it should be, and none at all
+    add_roots('cut', change=lambda data: data[:-20], dates=both)
+    add_roots('damaged', change=lambda data: data[::-1], dates=both)
+    add_roots('other', cert=foreign, dates=both)
+    trust.append(('other', 'foreign.exe', 0))
+    os.makedirs(os.path.join(directory, 'none'), exist_ok=True)
+    trust += [(name, file, error) for name in ('time', 'cut', 'damaged', 'other', 'none') for file, error in (
+        ('good.exe', UNTRUSTED if name in ('time', 'cut') else CHAINING), ('changed.exe', BAD_DIGEST))]
+    with open(os.path.join(directory, 'trust.txt'), 'w', newline='') as f:
+        f.write(''.join('%s;%s;%x\r\n' % t for t in sorted(trust, key=lambda t: t[0])))
+
+    # time stamps for CryptVerifyTimeStampSignature(): with everything that is optional, or with something that isn't one
+    everything = (der(0x30, number(5), der(0x80, b'\x1e'), der(0x81, b'\x64')), der(1, b'\xff'), number(0x123456789abcdef0),
+                  der(0xa0, der(0xa4, name('LSW Test Clock'))),
+                  der(0xa1, der(0x30, oid('1.2.3.5'), der(4, b'\x05\0')), der(0x30, oid('1.2.3.6'), der(1, b'\xff'), der(4, b'x'))))
+    for file, data in (('full', token_message(stamper, b'20170301000000.5Z', 'sha384', b'some data', *everything)),
+                       ('small', token_message(stamper, b'20170301000000Z', 'sha256', b'some data')),
+                       ('type', token_message(stamper, b'20170301000000Z', 'sha256', b'some data', type=oid('1.2.3.7')))):
+        with open(os.path.join(directory, file + '.stamp'), 'wb') as f:
+            f.write(data)
 
     with open(os.path.join(directory, 'expected.txt'), 'w', newline='') as f:
         f.write(''.join(expected))

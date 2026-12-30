@@ -32,6 +32,19 @@ if [ -z "$LSW_NO_ADDONS" ]; then
 	fetch "$LIBERATION" "$LIBERATION_SHA"
 	fetch "$ICONS_RAW/$ICONS" "$ICONS_SHA"
 	fetch "$ICONS_RAW/LICENSE.md" "$ICONS_LICENSE_SHA" LICENSE.uno-fonts
+
+	# the roots that vouch for signed programs; nobody keeps old versions of this list,
+	# so don't give up without it
+	if [ ! "$SRC/dl/signing-roots.sst" -nt "$top/scripts/signing-roots.txt" ]; then
+		tmp=$(mktemp -d)
+		trap 'rm -rf "$tmp"' EXIT
+		(for decade in $CCADB_DECADES; do
+			curl -fsSL -o "$tmp/$decade.csv" "$CCADB?NotBeforeDecade=$decade" || exit 1
+		done) && python3 -I "$top/scripts/signing-roots.py" build "$top/scripts/signing-roots.txt" \
+			"$SRC/dl/signing-roots.sst" "$tmp"/*.csv ||
+			echo "warning: no list of roots for signed programs, many will count as untrusted" >&2
+		rm -r "$tmp"
+	fi
 fi
 for p in "dxvk $DXVK_URL $DXVK_REV" "vkd3d-proton $VKD3D_URL $VKD3D_REV" "dxvk-nvapi $NVAPI_URL $NVAPI_REV"; do
 	# shellcheck disable=SC2086

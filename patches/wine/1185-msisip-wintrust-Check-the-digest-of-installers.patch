@@ -1,0 +1,388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 22:20:12 +0000
+Subject: [PATCH] msisip, wintrust: Check the digest of installers.
+
+WinVerifyTrust() accepted an MSI file with a good signature even if its content
+had been changed afterwards. The digest is of the streams in the order of their
+names and the classes of the storages. If there is a stream
+"MsiDigitalSignatureEx", it is also of the names, sizes, state bits and times.
+
+What a provider for some other kind of file finds counts now, too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/msisip/Makefile.in |   2 +-
+ dlls/msisip/main.c      | 279 ++++++++++++++++++++++++++++++++++++++++
+ dlls/msisip/msisip.spec |   2 +-
+ dlls/wintrust/softpub.c |  23 +++-
+ 4 files changed, 300 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/msisip/Makefile.in b/dlls/msisip/Makefile.in
+index 0e6ab325..64c2f02b 100644
+--- a/dlls/msisip/Makefile.in
++++ b/dlls/msisip/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = msisip.dll
+-IMPORTS   = crypt32 ole32
++IMPORTS   = crypt32 ole32 advapi32
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+diff --git a/dlls/msisip/main.c b/dlls/msisip/main.c
+index c5dde262..405bdda1 100644
+--- a/dlls/msisip/main.c
++++ b/dlls/msisip/main.c
+@@ -17,10 +17,12 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
+ #include "windef.h"
+ #include "winbase.h"
+ #include "wincrypt.h"
+ #include "mssip.h"
++#include "wintrust.h"
+ #define COBJMACROS
+ #include "objbase.h"
+ #include "initguid.h"
+@@ -188,6 +190,283 @@ end:
+     return ret;
+ }
+ 
++/* What is hashed is every stream without the signature itself, in the order of
++ * their names, and the classes of the storages.
++ */
++struct element
++{
++    STATSTG stat;
++    DWORD   name_size;
++};
++
++static int __cdecl compare_elements(const void *a, const void *b)
++{
++    const struct element *first = a, *second = b;
++    int ret = memcmp(first->stat.pwcsName, second->stat.pwcsName,
++     min(first->name_size, second->name_size));
++
++    return ret ? ret : (int)first->name_size - (int)second->name_size;
++}
++
++static void free_elements(struct element *elements, DWORD count)
++{
++    while (count)
++        CoTaskMemFree(elements[--count].stat.pwcsName);
++    free(elements);
++}
++
++static HRESULT get_elements(IStorage *stg, BOOL root, struct element **ret,
++ DWORD *ret_count)
++{
++    struct element *elements = NULL, *new_elements;
++    DWORD count = 0, size = 0, fetched;
++    IEnumSTATSTG *enumerator;
++    STATSTG stat;
++    HRESULT hr;
++
++    if (FAILED(hr = IStorage_EnumElements(stg, 0, NULL, 0, &enumerator)))
++        return hr;
++    while ((hr = IEnumSTATSTG_Next(enumerator, 1, &stat, &fetched)) == S_OK)
++    {
++        if (root && (!wcsicmp(stat.pwcsName, L"\5DigitalSignature") ||
++         !wcsicmp(stat.pwcsName, L"\5MsiDigitalSignatureEx")))
++        {
++            CoTaskMemFree(stat.pwcsName);
++            continue;
++        }
++        if (count == size)
++        {
++            size = size ? size * 2 : 64;
++            if (!(new_elements = realloc(elements, size * sizeof(*elements))))
++            {
++                CoTaskMemFree(stat.pwcsName);
++                hr = E_OUTOFMEMORY;
++                break;
++            }
++            elements = new_elements;
++        }
++        elements[count].stat = stat;
++        elements[count++].name_size = lstrlenW(stat.pwcsName) * sizeof(WCHAR);
++    }
++    IEnumSTATSTG_Release(enumerator);
++    if (FAILED(hr))
++    {
++        free_elements(elements, count);
++        return hr;
++    }
++    if (count)
++        qsort(elements, count, sizeof(*elements), compare_elements);
++    *ret = elements;
++    *ret_count = count;
++    return S_OK;
++}
++
++static HRESULT hash_data(HCRYPTHASH hash, const void *data, DWORD size)
++{
++    return CryptHashData(hash, data, size, 0) ? S_OK :
++     HRESULT_FROM_WIN32(GetLastError());
++}
++
++static HRESULT hash_stream(IStorage *stg, const WCHAR *name, HCRYPTHASH hash)
++{
++    IStream *stream;
++    BYTE buf[4096];
++    DWORD count;
++    HRESULT hr;
++
++    if (FAILED(hr = IStorage_OpenStream(stg, name, NULL,
++     STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stream)))
++        return hr;
++    while (SUCCEEDED(hr = IStream_Read(stream, buf, sizeof(buf), &count)) &&
++     count)
++        if (FAILED(hr = hash_data(hash, buf, count)))
++            break;
++    IStream_Release(stream);
++    return hr;
++}
++
++/* The digest in the stream "MsiDigitalSignatureEx" is of these. */
++static HRESULT hash_metadata(const STATSTG *stat, BOOL root, HCRYPTHASH hash)
++{
++    HRESULT hr = S_OK;
++
++    if (!root)
++        hr = hash_data(hash, stat->pwcsName,
++         lstrlenW(stat->pwcsName) * sizeof(WCHAR));
++    if (SUCCEEDED(hr) && stat->type == STGTY_STORAGE)
++        hr = hash_data(hash, &stat->clsid, sizeof(stat->clsid));
++    else if (SUCCEEDED(hr))
++        hr = hash_data(hash, &stat->cbSize.LowPart, sizeof(DWORD));
++    if (SUCCEEDED(hr))
++        hr = hash_data(hash, &stat->grfStateBits, sizeof(stat->grfStateBits));
++    if (SUCCEEDED(hr) && !root)
++        hr = hash_data(hash, &stat->ctime, sizeof(stat->ctime));
++    if (SUCCEEDED(hr) && !root)
++        hr = hash_data(hash, &stat->mtime, sizeof(stat->mtime));
++    return hr;
++}
++
++/* Storages in a damaged file may contain themselves. No file has more elements
++ * and data than it's long, though.
++ */
++struct limits
++{
++    ULONGLONG size;
++    DWORD     depth;
++};
++
++static HRESULT check_limits(const STATSTG *stat, BOOL metadata,
++ struct limits *limits)
++{
++    ULONGLONG size = 128; /* the directory entry */
++
++    if (stat->type == STGTY_STREAM && !metadata)
++        size += stat->cbSize.QuadPart;
++    if (size > limits->size || size < 128)
++        return STG_E_DOCFILECORRUPT;
++    limits->size -= size;
++    return S_OK;
++}
++
++static HRESULT hash_storage(IStorage *stg, const STATSTG *stat, BOOL root,
++ BOOL metadata, HCRYPTHASH hash, struct limits *limits)
++{
++    struct element *elements;
++    IStorage *child;
++    DWORD i, count;
++    HRESULT hr;
++
++    if (!limits->depth)
++        return STG_E_DOCFILECORRUPT;
++    if (FAILED(hr = get_elements(stg, root, &elements, &count)))
++        return hr;
++    limits->depth--;
++    if (metadata)
++        hr = hash_metadata(stat, root, hash);
++    for (i = 0; SUCCEEDED(hr) && i < count; i++)
++    {
++        const STATSTG *element = &elements[i].stat;
++
++        if (FAILED(hr = check_limits(element, metadata, limits)))
++            break;
++        if (element->type == STGTY_STORAGE)
++        {
++            if (FAILED(hr = IStorage_OpenStorage(stg, element->pwcsName, NULL,
++             STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &child)))
++                break;
++            hr = hash_storage(child, element, FALSE, metadata, hash, limits);
++            IStorage_Release(child);
++        }
++        else if (metadata)
++            hr = hash_metadata(element, FALSE, hash);
++        else
++            hr = hash_stream(stg, element->pwcsName, hash);
++    }
++    if (SUCCEEDED(hr) && !metadata)
++        hr = hash_data(hash, &stat->clsid, sizeof(stat->clsid));
++    limits->depth++;
++    free_elements(elements, count);
++    return hr;
++}
++
++static HRESULT compare_hash(HCRYPTHASH hash, const BYTE *expected, DWORD size)
++{
++    BYTE value[64];
++    DWORD value_size = sizeof(value);
++
++    if (!CryptGetHashParam(hash, HP_HASHVAL, value, &value_size, 0))
++        return HRESULT_FROM_WIN32(GetLastError());
++    return value_size == size && !memcmp(value, expected, size) ? S_OK :
++     TRUST_E_BAD_DIGEST;
++}
++
++/* Newer signatures also cover the names, sizes and times. The digest of these
++ * is in a stream of its own, and the first thing that the signed one is of.
++ */
++static HRESULT verify_metadata(IStorage *stg, const STATSTG *stat,
++ HCRYPTPROV prov, ALG_ID alg, HCRYPTHASH hash, struct limits limits)
++{
++    BYTE expected[64];
++    HCRYPTHASH metadata;
++    IStream *stream;
++    DWORD size;
++    HRESULT hr;
++
++    if (FAILED(hr = IStorage_OpenStream(stg, L"\5MsiDigitalSignatureEx", NULL,
++     STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stream)))
++        return hr == STG_E_FILENOTFOUND ? S_OK : hr;
++    hr = IStream_Read(stream, expected, sizeof(expected), &size);
++    IStream_Release(stream);
++    if (FAILED(hr))
++        return hr;
++    if (!CryptCreateHash(prov, alg, 0, 0, &metadata))
++        return HRESULT_FROM_WIN32(GetLastError());
++    if (SUCCEEDED(hr = hash_storage(stg, stat, TRUE, TRUE, metadata,
++     &limits)) &&
++     SUCCEEDED(hr = compare_hash(metadata, expected, size)))
++        hr = hash_data(hash, expected, size);
++    CryptDestroyHash(metadata);
++    return hr;
++}
++
++/***********************************************************************
++ *              MsiSIPVerifyIndirectData (MSISIP.@)
++ */
++BOOL WINAPI MsiSIPVerifyIndirectData(SIP_SUBJECTINFO *info,
++ SIP_INDIRECT_DATA *data)
++{
++    IStorage *stg = NULL;
++    WIN32_FILE_ATTRIBUTE_DATA file;
++    struct limits limits = { 0, 32 };
++    HCRYPTPROV prov = 0;
++    HCRYPTHASH hash = 0;
++    STATSTG stat;
++    ALG_ID alg;
++    HRESULT hr;
++
++    TRACE("(%p %p)\n", info, data);
++
++    if (!info || !data)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++    if (!(alg = CertOIDToAlgId(data->DigestAlgorithm.pszObjId)))
++    {
++        SetLastError(NTE_BAD_ALGID);
++        return FALSE;
++    }
++
++    if (!GetFileAttributesExW(info->pwsFileName, GetFileExInfoStandard, &file))
++        return FALSE;
++    limits.size = ((ULONGLONG)file.nFileSizeHigh << 32) | file.nFileSizeLow;
++
++    if (SUCCEEDED(hr = StgOpenStorage(info->pwsFileName, NULL,
++     STGM_DIRECT | STGM_READ | STGM_SHARE_DENY_WRITE, NULL, 0, &stg)) &&
++     SUCCEEDED(hr = IStorage_Stat(stg, &stat, STATFLAG_NONAME)))
++    {
++        if (!CryptAcquireContextW(&prov, NULL, MS_ENH_RSA_AES_PROV_W,
++         PROV_RSA_AES, CRYPT_VERIFYCONTEXT) ||
++         !CryptCreateHash(prov, alg, 0, 0, &hash))
++            hr = HRESULT_FROM_WIN32(GetLastError());
++        else if (SUCCEEDED(hr = verify_metadata(stg, &stat, prov, alg, hash,
++         limits)) &&
++         SUCCEEDED(hr = hash_storage(stg, &stat, TRUE, FALSE, hash, &limits)))
++            hr = compare_hash(hash, data->Digest.pbData, data->Digest.cbData);
++    }
++    if (hash)
++        CryptDestroyHash(hash);
++    if (prov)
++        CryptReleaseContext(prov, 0);
++    if (stg)
++        IStorage_Release(stg);
++
++    TRACE("returning %#lx\n", hr);
++    if (FAILED(hr))
++        SetLastError(hr);
++    return SUCCEEDED(hr);
++}
++
+ DEFINE_GUID(CLSID_MsiTransform, 0x000c1082,0x0000,0x0000,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
+ DEFINE_GUID(CLSID_MsiDatabase,  0x000c1084,0x0000,0x0000,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
+ DEFINE_GUID(CLSID_MsiPatch,     0x000c1086,0x0000,0x0000,0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
+diff --git a/dlls/msisip/msisip.spec b/dlls/msisip/msisip.spec
+index dda78c54..2483c5fe 100644
+--- a/dlls/msisip/msisip.spec
++++ b/dlls/msisip/msisip.spec
+@@ -3,6 +3,6 @@
+ 7 stub MsiSIPPutSignedDataMsg
+ 8 stub MsiSIPRemoveSignedDataMsg
+ 9 stub MsiSIPCreateIndirectData
+-10 stub MsiSIPVerifyIndirectData
++10 stdcall MsiSIPVerifyIndirectData(ptr ptr)
+ 11 stdcall -private DllRegisterServer()
+ 12 stdcall -private DllUnregisterServer()
+diff --git a/dlls/wintrust/softpub.c b/dlls/wintrust/softpub.c
+index 49dd855b..60c9725c 100644
+--- a/dlls/wintrust/softpub.c
++++ b/dlls/wintrust/softpub.c
+@@ -390,16 +390,31 @@ done:
+     return err;
+ }
+ 
++/* Other kinds of files than programs are up to the provider that knows them. */
++static DWORD SOFTPUB_VerifySubjectDigest(CRYPT_PROVIDER_DATA *data)
++{
++    SIP_DISPATCH_INFO *sip = data->pPDSip->pSip;
++    DWORD err;
++
++    SetLastError(ERROR_SUCCESS);
++    if (sip->pfVerify && sip->pfVerify(data->pPDSip->psSipSubjectInfo, data->pPDSip->psIndirectData))
++        return ERROR_SUCCESS;
++    err = GetLastError();
++    if (!sip->pfVerify || err == ERROR_NOT_SUPPORTED)
++    {
++        FIXME("The digest of %s is not checked\n", debugstr_guid(&data->pPDSip->gSubject));
++        return ERROR_SUCCESS;
++    }
++    return err ? err : TRUST_E_BAD_DIGEST;
++}
++
+ static DWORD SOFTPUB_VerifyImageHash(CRYPT_PROVIDER_DATA *data, HANDLE file)
+ {
+     SPC_INDIRECT_DATA_CONTENT *indirect = (SPC_INDIRECT_DATA_CONTENT *)data->pPDSip->psIndirectData;
+ 
+     if (((ULONG_PTR)indirect->Data.pszObjId >> 16) == 0 ||
+         strcmp(indirect->Data.pszObjId, SPC_PE_IMAGE_DATA_OBJID))
+-    {
+-        FIXME("Cannot verify hash for pszObjId=%s\n", debugstr_a(indirect->Data.pszObjId));
+-        return ERROR_SUCCESS;
+-    }
++        return SOFTPUB_VerifySubjectDigest(data);
+ 
+     return SOFTPUB_VerifyPEDigest(file, data->hProv, indirect->DigestAlgorithm.pszObjId, &indirect->Digest);
+ }
+-- 
+2.43.0
+

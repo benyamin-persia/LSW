@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 22:20:11 +0000
+Subject: [PATCH] ole32: Keep the state bits of storages, and tell their times.
+
+[MS-CFB] has a field for the state bits in the entry of every storage. They were
+forgotten when the file was closed, and those of files from Windows were lost
+when anything else in the entry was changed. STATSTG didn't have them for the
+elements of a storage, and its times were not initialized.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ole32/storage32.c       | 44 ++++++++++++++++----
+ dlls/ole32/storage32.h       |  7 +---
+ dlls/ole32/tests/storage32.c | 79 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 116 insertions(+), 14 deletions(-)
+
+diff --git a/dlls/ole32/storage32.c b/dlls/ole32/storage32.c
+index c74d0f2e..84f55492 100644
+--- a/dlls/ole32/storage32.c
++++ b/dlls/ole32/storage32.c
+@@ -1815,7 +1815,6 @@ static HRESULT WINAPI StorageBaseImpl_Stat(
+       grfStatFlag);
+ 
+     pstatstg->grfMode = This->openFlags;
+-    pstatstg->grfStateBits = This->stateBits;
+   }
+ 
+ end:
+@@ -2750,12 +2749,28 @@ static HRESULT WINAPI StorageBaseImpl_SetStateBits(
+   DWORD         grfMask)     /* [in] */
+ {
+   StorageBaseImpl *This = impl_from_IStorage(iface);
++  DirEntry currentEntry;
++  HRESULT hr;
++
++  TRACE("(%p, %#lx, %#lx)\n", iface, grfStateBits, grfMask);
+ 
+   if (This->reverted)
+     return STG_E_REVERTED;
+ 
+-  This->stateBits = (This->stateBits & ~grfMask) | (grfStateBits & grfMask);
+-  return S_OK;
++  if (STGM_ACCESS_MODE(This->openFlags) == STGM_READ)
++    return STG_E_ACCESSDENIED;
++
++  hr = StorageBaseImpl_ReadDirEntry(This, This->storageDirEntry, &currentEntry);
++  if (SUCCEEDED(hr))
++  {
++    currentEntry.stateBits = (currentEntry.stateBits & ~grfMask) | (grfStateBits & grfMask);
++    hr = StorageBaseImpl_WriteDirEntry(This, This->storageDirEntry, &currentEntry);
++  }
++
++  if (SUCCEEDED(hr))
++    hr = StorageBaseImpl_Flush(This);
++
++  return hr;
+ }
+ 
+ /******************************************************************************
+@@ -2871,6 +2886,7 @@ static HRESULT StorageBaseImpl_CopyStorageTree(
+   {
+     hr = StorageBaseImpl_ReadDirEntry(dst, dst_entry, &dst_data);
+     dst_data.clsid = src_data.clsid;
++    dst_data.stateBits = src_data.stateBits;
+     dst_data.ctime = src_data.ctime;
+     dst_data.mtime = src_data.mtime;
+     dst_data.dirRootEntry = new_root_entry;
+@@ -3298,6 +3314,11 @@ static void UpdateRawDirEntry(BYTE *buffer, const DirEntry *newData)
+       OFFSET_PS_GUID,
+       &newData->clsid);
+ 
++  StorageUtl_WriteDWord(
++    buffer,
++      OFFSET_PS_STATEBITS,
++      newData->stateBits);
++
+   StorageUtl_WriteDWord(
+     buffer,
+       OFFSET_PS_CTIMELOW,
+@@ -3497,6 +3518,11 @@ static HRESULT StorageImpl_ReadDirEntry(
+       OFFSET_PS_GUID,
+       &buffer->clsid);
+ 
++    StorageUtl_ReadDWord(
++      currentEntry,
++      OFFSET_PS_STATEBITS,
++      &buffer->stateBits);
++
+     StorageUtl_ReadDWord(
+       currentEntry,
+       OFFSET_PS_CTIMELOW,
+@@ -6054,6 +6080,7 @@ static HRESULT WINAPI TransactedSnapshotImpl_Commit(
+     {
+       data.dirRootEntry = dir_root_ref;
+       data.clsid = root_entry->data.clsid;
++      data.stateBits = root_entry->data.stateBits;
+       data.ctime = root_entry->data.ctime;
+       data.mtime = root_entry->data.mtime;
+ 
+@@ -6748,6 +6775,7 @@ static HRESULT WINAPI TransactedSharedImpl_Commit(
+       prev_storage_ref = dst_data.dirRootEntry;
+       dst_data.dirRootEntry = new_storage_ref;
+       dst_data.clsid = src_data.clsid;
++      dst_data.stateBits = src_data.stateBits;
+       dst_data.ctime = src_data.ctime;
+       dst_data.mtime = src_data.mtime;
+       hr = StorageBaseImpl_WriteDirEntry(This->transactedParent, This->transactedParent->storageDirEntry, &dst_data);
+@@ -7082,15 +7110,13 @@ void StorageUtl_CopyDirEntryToSTATSTG(
+   }
+ 
+   destination->cbSize            = source->size;
+-/*
+-  currentReturnStruct->mtime     = {0}; TODO
+-  currentReturnStruct->ctime     = {0};
+-  currentReturnStruct->atime     = {0};
+-*/
++  destination->mtime             = source->mtime;
++  destination->ctime             = source->ctime;
++  memset(&destination->atime, 0, sizeof(destination->atime));
+   destination->grfMode           = 0;
+   destination->grfLocksSupported = 0;
+   destination->clsid             = source->clsid;
+-  destination->grfStateBits      = 0;
++  destination->grfStateBits      = source->stateBits;
+   destination->reserved          = 0;
+ }
+ 
+diff --git a/dlls/ole32/storage32.h b/dlls/ole32/storage32.h
+index dd4b89ac..934aa04c 100644
+--- a/dlls/ole32/storage32.h
++++ b/dlls/ole32/storage32.h
+@@ -65,6 +65,7 @@ static const ULONG OFFSET_PS_LEFTCHILD       = 0x00000044;
+ static const ULONG OFFSET_PS_RIGHTCHILD      = 0x00000048;
+ static const ULONG OFFSET_PS_DIRROOT	     = 0x0000004C;
+ static const ULONG OFFSET_PS_GUID            = 0x00000050;
++static const ULONG OFFSET_PS_STATEBITS       = 0x00000060;
+ static const ULONG OFFSET_PS_CTIMELOW        = 0x00000064;
+ static const ULONG OFFSET_PS_CTIMEHIGH       = 0x00000068;
+ static const ULONG OFFSET_PS_MTIMELOW        = 0x0000006C;
+@@ -151,6 +152,7 @@ struct DirEntry
+   DirRef         rightChild;
+   DirRef         dirRootEntry;
+   GUID           clsid;
++  DWORD          stateBits;
+   FILETIME       ctime;
+   FILETIME       mtime;
+   ULONG          startingBlock;
+@@ -220,11 +222,6 @@ struct StorageBaseImpl
+    */
+   DWORD openFlags;
+ 
+-  /*
+-   * State bits appear to only be preserved while running. No in the stream
+-   */
+-  DWORD stateBits;
+-
+   BOOL  create;     /* Was the storage created or opened.
+                        The behaviour of STGM_SIMPLE depends on this */
+   /*
+diff --git a/dlls/ole32/tests/storage32.c b/dlls/ole32/tests/storage32.c
+index 8467e7aa..69aa326c 100644
+--- a/dlls/ole32/tests/storage32.c
++++ b/dlls/ole32/tests/storage32.c
+@@ -3322,6 +3322,84 @@ static void test_convert(void)
+     DeleteFileW(filename);
+ }
+ 
++static void check_state_bits(const WCHAR *file, DWORD root_bits, DWORD child_bits)
++{
++    IEnumSTATSTG *enumerator;
++    IStorage *stg, *child;
++    STATSTG stat;
++    HRESULT hr;
++
++    hr = StgOpenStorage(file, NULL, STGM_READ | STGM_SHARE_DENY_WRITE, NULL, 0, &stg);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IStorage_Stat(stg, &stat, STATFLAG_NONAME);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(stat.grfStateBits == root_bits, "got %#lx, expected %#lx\n", stat.grfStateBits, root_bits);
++
++    hr = IStorage_EnumElements(stg, 0, NULL, 0, &enumerator);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IEnumSTATSTG_Next(enumerator, 1, &stat, NULL);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(stat.type == STGTY_STORAGE, "got %lu\n", stat.type);
++    ok(stat.grfStateBits == child_bits, "got %#lx, expected %#lx\n", stat.grfStateBits, child_bits);
++    CoTaskMemFree(stat.pwcsName);
++    IEnumSTATSTG_Release(enumerator);
++
++    hr = IStorage_OpenStorage(stg, L"child", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &child);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IStorage_Stat(child, &stat, STATFLAG_NONAME);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(stat.grfStateBits == child_bits, "got %#lx, expected %#lx\n", stat.grfStateBits, child_bits);
++    IStorage_Release(child);
++    IStorage_Release(stg);
++}
++
++/* [MS-CFB] 2.6.1: they are part of the directory entry of a storage */
++static void test_state_bits(void)
++{
++    IStorage *stg, *child;
++    WCHAR file[MAX_PATH];
++    STATSTG stat;
++    HRESULT hr;
++
++    GetTempPathW(ARRAY_SIZE(file), file);
++    lstrcatW(file, L"statebits.stg");
++    hr = StgCreateDocfile(file, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &stg);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IStorage_CreateStorage(stg, L"child", STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &child);
++    ok(hr == S_OK, "got %#lx\n", hr);
++
++    hr = IStorage_SetStateBits(stg, 0x12345678, 0xffff);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IStorage_Stat(stg, &stat, STATFLAG_NONAME);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    ok(stat.grfStateBits == 0x5678, "got %#lx\n", stat.grfStateBits);
++    hr = IStorage_SetStateBits(stg, 0x90000000, 0xf0000008);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IStorage_SetStateBits(child, 3, ~0u);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    IStorage_Release(child);
++    IStorage_Release(stg);
++    check_state_bits(file, 0x90005670, 3);
++
++    hr = StgOpenStorage(file, NULL, STGM_TRANSACTED | STGM_READWRITE | STGM_SHARE_DENY_WRITE, NULL, 0, &stg);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IStorage_SetStateBits(stg, 0, ~0u);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    IStorage_Release(stg);
++    check_state_bits(file, 0x90005670, 3);
++
++    hr = StgOpenStorage(file, NULL, STGM_TRANSACTED | STGM_READWRITE | STGM_SHARE_DENY_WRITE, NULL, 0, &stg);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IStorage_SetStateBits(stg, 7, ~0u);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    hr = IStorage_Commit(stg, 0);
++    ok(hr == S_OK, "got %#lx\n", hr);
++    IStorage_Release(stg);
++    check_state_bits(file, 7, 3);
++
++    DeleteFileW(file);
++}
++
+ static void test_direct_swmr(void)
+ {
+     static const WCHAR fileW[] = {'w','i','n','e','t','e','s','t',0};
+@@ -4213,6 +4291,7 @@ START_TEST(storage32)
+     test_copyto_recursive();
+     test_hglobal_storage_creation();
+     test_convert();
++    test_state_bits();
+     test_direct_swmr();
+     test_locking();
+     test_transacted_shared();
+-- 
+2.43.0
+

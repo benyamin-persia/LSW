@@ -1108,15 +1108,42 @@ They only report a signature as valid if it is:
   certificates is in it.
 
 The best of several signatures counts. There are no lists of revoked certificates and no catalogs, so files of Windows that are
-only in a catalog count as not signed. Linux distributions come with the roots for web sites. Some for signing code are missing
-there (e.g. *Sectigo Public Code Signing Root R46*, *GlobalSign Code Signing Root R45*): files with such a signature aren't valid
-until somebody adds the root to `LocalMachine\Root`.
+only in a catalog count as not signed. The roots for signed code come with
+LSW, see the next section.
 
 The functions say nothing about the system: there is no Secure Boot here, no code integrity policy, and nothing pretends that
 there was.
 
 `ksecdd.sys` gives drivers the security packages (SSPI) of `secur32.dll`. The contexts belong to the driver host. For accounts and
 SIDs, it asks as the user of the program for which the thread works.
+
+### Signatures of programs and installers (`wintrust.dll`, `crypt32.dll`)
+
+`WinVerifyTrust()` tells a program who has signed a file, e.g. an updater before it starts what it has downloaded. A file is only trusted if
+
+* its content has the signed digest: programs, and installers (MSI) with all of their streams, in newer signatures also their names, sizes and times,
+* the chain of certificates is complete, ends in a trusted root, and each issuer was allowed to issue the next one,
+* the certificate is for signing code and isn't in one of the stores "Disallowed",
+* all certificates are valid now, or were at the time of a time stamp. Both kinds count, the older countersignatures and those of RFC 3161. They need a certificate for time stamps and a chain of their own.
+  The time of the file doesn't matter, since everybody can change it.
+
+Linux distributions only ship the roots for web sites. The ones that Windows trusts for signed code are published in the CCADB, a database that Mozilla runs for all browsers and systems.
+`scripts/signing-roots.txt` names them, each with the SHA-256 of the certificate, and `scripts/fetch-sources.sh` downloads the certificates at build time.
+Only what has one of these hashes gets into `share/wine/signing-roots.sst`. So a change on the server can't add a root, at most one is missing, which gives a warning.
+
+These roots are for signed code and time stamps *only*. They aren't in the store "Root", where a program would find them, and `CertGetCertificateChain()` only trusts them if the caller asks for one of these two purposes and for nothing else.
+A web site with a certificate from one of them is refused. Microsoft restricts some roots, and the list has these conditions, too:
+`until=` a date means that only what has a time stamp from before is valid, `code<` a date that only certificates issued before count. The conditions also apply if the distribution has the root as well.
+
+Without the file (it wasn't built in, or the server couldn't be reached) only the roots of the distribution count, and crypt32 says so once with a `fixme`. Many signed programs are not trusted then, but nothing is trusted that shouldn't be.
+An own root goes into the store "Root" of the machine or the user, as on Windows.
+
+A few files don't bring the certificate between their own and the root. As on Windows, it is downloaded from the address in the certificate, so these need the network the first time.
+
+`scripts/signing-roots.py list` makes a new version of the list from Microsoft's report. It explains what else it needs.
+
+Not there: lists of revoked certificates are only asked if the program wants it, as before, and an unknown answer isn't an error. Microsoft's own list of disallowed certificates isn't included.
+Other signatures than the first one of a file aren't looked at (`ci.dll` does that). The digests of cabinet files aren't checked, which gives a `fixme`.
 
 ### Loading drivers without a service
 

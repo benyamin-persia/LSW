@@ -50,6 +50,11 @@ ICONS=webfonts/Uno%20Fluent%20Icons/uno-fluentui-assets.ttf
 ICONS_SHA=4b81f01d293bf23093c79f9c4588444dd97cde006220f8fc01488dd530c11006
 ICONS_LICENSE_SHA=7afed34064d93afd447bb2ef72398f68789792e302b0792d1bcc3217b204f88e
 
+# The certificates of all public certificate authorities, one file for each decade.
+# It grows, so signing-roots.txt has a hash for every certificate that we take.
+CCADB=https://ccadb.my.salesforce-sites.com/ccadb/AllCertificatePEMsCSVFormat
+CCADB_DECADES="1990 2000 2010 2020"
+
 # replaces Wine's copy of vkd3d, whose HLSL compiler is behind D3DCompile()
 VKD3D_LIB=2.2
 VKD3D_LIB_SHA=6f8cdbfc52e36eb74ab6aff42b1e958c3d9af912ab8f23d16d63711f2bab051b

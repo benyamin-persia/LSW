@@ -1,0 +1,449 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 22:05:17 +0000
+Subject: [PATCH] crypt32: Trust the roots that only vouch for signed code.
+
+Linux distributions only have the roots for web sites, so programs with a valid
+signature seemed to come from an unknown authority. The others are read from
+signing-roots.sst in Wine's data directory, a serialized store whose properties
+say what a root may be used for, and from or until when.
+
+They only count if the caller asks for signed code or time stamps and nothing
+else, with one of the default engines, and they aren't shown in the Root store:
+many programs trust everything in there for web sites.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/crypt32/cert.c      |   4 +
+ dlls/crypt32/chain.c     | 235 +++++++++++++++++++++++++++++++++++++--
+ dlls/crypt32/serialize.c |   4 +
+ include/wincrypt.h       |   5 +
+ 4 files changed, 238 insertions(+), 10 deletions(-)
+
+diff --git a/dlls/crypt32/cert.c b/dlls/crypt32/cert.c
+index b0e751c3..20df67e4 100644
+--- a/dlls/crypt32/cert.c
++++ b/dlls/crypt32/cert.c
+@@ -818,6 +818,10 @@ static BOOL CertContext_SetProperty(cert_t *cert, DWORD dwPropId,
+         case CERT_CROSS_CERT_DIST_POINTS_PROP_ID:
+         case CERT_OCSP_RESPONSE_PROP_ID:
+         case CERT_RENEWAL_PROP_ID:
++        case CERT_DISALLOWED_FILETIME_PROP_ID:
++        case CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID:
++        case CERT_NOT_BEFORE_FILETIME_PROP_ID:
++        case CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID:
+         {
+             if (pvData)
+             {
+diff --git a/dlls/crypt32/chain.c b/dlls/crypt32/chain.c
+index ea58467e..b58add0d 100644
+--- a/dlls/crypt32/chain.c
++++ b/dlls/crypt32/chain.c
+@@ -54,6 +54,7 @@ typedef struct _CertificateChainEngine
+     DWORD      dwUrlRetrievalTimeout;
+     DWORD      MaximumCachedCertificates;
+     DWORD      CycleDetectionModulus;
++    BOOL       system_roots;
+ } CertificateChainEngine;
+ 
+ static inline void CRYPT_AddStoresToCollection(HCERTSTORE collection,
+@@ -121,6 +122,7 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
+ {
+     CertificateChainEngine *engine;
+     HCERTSTORE worldStores[4];
++    BOOL system_roots = FALSE;
+ 
+     if (root) {
+         root = CertDuplicateStore(root);
+@@ -129,8 +131,10 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
+             root = CertDuplicateStore(config->hExclusiveRoot);
+         else if (config->hRestrictedRoot)
+             root = CertDuplicateStore(config->hRestrictedRoot);
+-        else
++        else {
+             root = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, system_store, L"Root");
++            system_roots = TRUE;
++        }
+     }
+ 
+     if(!root)
+@@ -144,6 +148,7 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
+ 
+     engine->ref = 1;
+     engine->hRoot = root;
++    engine->system_roots = system_roots;
+     engine->hWorld = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
+     worldStores[0] = CertDuplicateStore(engine->hRoot);
+     worldStores[1] = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, system_store, L"CA");
+@@ -167,6 +172,71 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
+ 
+ static CertificateChainEngine *default_cu_engine, *default_lm_engine;
+ 
++/* The roots that only vouch for signed code and time stamps.  The host doesn't
++ * know them, as it has no use for them, so they come in a file with Wine: a
++ * serialized store, in which the usages of a root and the dates that limit its
++ * trust are properties of the certificate.
++ * They aren't shown in the Root store, because many programs take every
++ * certificate in there as one that may vouch for a web site.
++ */
++static HCERTSTORE signing_roots;
++
++static HANDLE open_signing_roots(void)
++{
++    static const WCHAR name[] = L"\\signing-roots.sst";
++    HANDLE file = INVALID_HANDLE_VALUE;
++    DWORD size;
++    WCHAR *path;
++
++    if (!(size = GetEnvironmentVariableW(L"WINEDATADIR", NULL, 0)))
++        return file;
++    if (!(path = CryptMemAlloc(size * sizeof(WCHAR) + sizeof(name))))
++        return file;
++    if (GetEnvironmentVariableW(L"WINEDATADIR", path, size) == size - 1)
++    {
++        lstrcatW(path, name);
++        if (!wcsncmp(path, L"\\??\\", 4))
++            path[1] = '\\';
++        file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
++         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++        if (file == INVALID_HANDLE_VALUE)
++            FIXME("%s is missing, only the roots of the host vouch for "
++             "signed code\n", debugstr_w(path));
++    }
++    CryptMemFree(path);
++    return file;
++}
++
++static HCERTSTORE get_signing_roots(void)
++{
++    CRYPT_DATA_BLOB blob = { 0 };
++    HCERTSTORE store = NULL;
++    HANDLE file;
++
++    if (signing_roots)
++        return signing_roots;
++
++    if ((file = open_signing_roots()) != INVALID_HANDLE_VALUE)
++    {
++        blob.cbData = GetFileSize(file, NULL);
++        if (blob.cbData != INVALID_FILE_SIZE &&
++         (blob.pbData = CryptMemAlloc(blob.cbData)) &&
++         ReadFile(file, blob.pbData, blob.cbData, &blob.cbData, NULL))
++            store = CertOpenStore(CERT_STORE_PROV_SERIALIZED, 0, 0, 0, &blob);
++        if (!store)
++            ERR("can't read the roots for signed code, error %#lx\n",
++             GetLastError());
++        CryptMemFree(blob.pbData);
++        CloseHandle(file);
++    }
++    if (!store && !(store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0,
++     CERT_STORE_CREATE_NEW_FLAG, NULL)))
++        return NULL;
++    if (InterlockedCompareExchangePointer(&signing_roots, store, NULL))
++        CertCloseStore(store, 0);
++    return signing_roots;
++}
++
+ static CertificateChainEngine *get_chain_engine(HCERTCHAINENGINE handle, BOOL allow_default)
+ {
+     const CERT_CHAIN_ENGINE_CONFIG config = { sizeof(config) };
+@@ -295,6 +365,7 @@ void default_chain_engine_free(void)
+ {
+     free_chain_engine(default_cu_engine);
+     free_chain_engine(default_lm_engine);
++    CertCloseStore(signing_roots, 0);
+ }
+ 
+ typedef struct _CertificateChain
+@@ -514,6 +585,122 @@ static void CRYPT_FreeSimpleChain(PCERT_SIMPLE_CHAIN chain)
+     CryptMemFree(chain);
+ }
+ 
++static BOOL usages_contain(const BYTE *encoded, DWORD size, LPCSTR oid)
++{
++    CERT_ENHKEY_USAGE *usage;
++    BOOL ret = FALSE;
++    DWORD i;
++
++    if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE,
++     encoded, size, CRYPT_DECODE_ALLOC_FLAG, NULL, &usage, &size))
++        return FALSE;
++    for (i = 0; !ret && i < usage->cUsageIdentifier; i++)
++        ret = !strcmp(usage->rgpszUsageIdentifier[i], oid) ||
++         !strcmp(usage->rgpszUsageIdentifier[i], szOID_ANY_ENHANCED_KEY_USAGE);
++    LocalFree(usage);
++    return ret;
++}
++
++/* Returns whether the usages in a property contain oid, or def if there is no
++ * such property.
++ */
++static BOOL property_contains_usage(PCCERT_CONTEXT cert, DWORD prop,
++ LPCSTR oid, BOOL def)
++{
++    DWORD size;
++    BYTE *buf;
++    BOOL ret;
++
++    if (!CertGetCertificateContextProperty(cert, prop, NULL, &size))
++        return def;
++    if (!(buf = CryptMemAlloc(size)))
++        return FALSE;
++    ret = CertGetCertificateContextProperty(cert, prop, buf, &size) &&
++     usages_contain(buf, size, oid);
++    CryptMemFree(buf);
++    return ret;
++}
++
++static BOOL get_date_property(PCCERT_CONTEXT cert, DWORD prop, FILETIME *date)
++{
++    DWORD size = sizeof(*date);
++
++    return CertGetCertificateContextProperty(cert, prop, date, &size) &&
++     size == sizeof(*date);
++}
++
++/* Returns whether a root that only vouches for some usages does so for this
++ * chain and usage.
++ */
++static BOOL root_allows_usage(PCCERT_CONTEXT root,
++ const CERT_SIMPLE_CHAIN *chain, LPCSTR oid, const FILETIME *time)
++{
++    const CERT_INFO *end = chain->rgpElement[0]->pCertContext->pCertInfo;
++    FILETIME date;
++    DWORD i;
++
++    if (!property_contains_usage(root, CERT_ENHKEY_USAGE_PROP_ID, oid, FALSE))
++        return FALSE;
++    /* Some roots don't vouch for certificates that are newer than a date.. */
++    if (get_date_property(root, CERT_NOT_BEFORE_FILETIME_PROP_ID, &date) &&
++     CompareFileTime(&end->NotBefore, &date) > 0 &&
++     property_contains_usage(root, CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID, oid,
++     TRUE))
++        return FALSE;
++    /* and some only for what has been signed before a date. */
++    if (get_date_property(root, CERT_DISALLOWED_FILETIME_PROP_ID, &date) &&
++     CompareFileTime(time, &date) >= 0 &&
++     property_contains_usage(root, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID, oid,
++     TRUE))
++        return FALSE;
++    /* An authority below the root can be limited to other usages */
++    for (i = 1; i < chain->cElement - 1; i++)
++    {
++        const CERT_INFO *info = chain->rgpElement[i]->pCertContext->pCertInfo;
++        const CERT_EXTENSION *ext = CertFindExtension(szOID_ENHANCED_KEY_USAGE,
++         info->cExtension, info->rgExtension);
++
++        if (ext && !usages_contain(ext->Value.pbData, ext->Value.cbData, oid))
++            return FALSE;
++    }
++    return TRUE;
++}
++
++/* What is known about a signing root also counts if the host has it, which only
++ * says that it may vouch for web sites.
++ */
++static void CRYPT_CheckSigningRoot(const CERT_SIMPLE_CHAIN *chain,
++ const CERT_ENHKEY_USAGE *usage, const FILETIME *time)
++{
++    PCERT_CHAIN_ELEMENT element = chain->rgpElement[chain->cElement - 1];
++    PCCERT_CONTEXT cert = element->pCertContext;
++    PCCERT_CONTEXT root = CRYPT_FindCertInStore(signing_roots, cert);
++    BOOL trusted = TRUE;
++    FILETIME now;
++    DWORD i;
++
++    if (!root)
++        return;
++    if (!time)
++    {
++        GetSystemTimeAsFileTime(&now);
++        time = &now;
++    }
++    if (root->cbCertEncoded == cert->cbCertEncoded &&
++     !memcmp(root->pbCertEncoded, cert->pbCertEncoded, cert->cbCertEncoded))
++    {
++        for (i = 0; trusted && i < usage->cUsageIdentifier; i++)
++            trusted = root_allows_usage(root, chain,
++             usage->rgpszUsageIdentifier[i], time);
++        TRACE_(chain)("trusted %d\n", trusted);
++        if (trusted)
++            element->TrustStatus.dwErrorStatus &= ~CERT_TRUST_IS_UNTRUSTED_ROOT;
++        else
++            element->TrustStatus.dwErrorStatus |= CERT_TRUST_IS_UNTRUSTED_ROOT;
++    }
++    CertFreeCertificateContext(root);
++}
++
+ static void CRYPT_CheckTrustedStatus(HCERTSTORE hRoot,
+  PCERT_CHAIN_ELEMENT rootElement)
+ {
+@@ -1912,8 +2099,9 @@ static BOOL CRYPT_IsCertVersionValid(PCCERT_CONTEXT cert)
+     return ret;
+ }
+ 
++/* signing is the requested usage if the signing roots count, otherwise NULL */
+ static void CRYPT_CheckSimpleChain(CertificateChainEngine *engine,
+- PCERT_SIMPLE_CHAIN chain, LPFILETIME time)
++ PCERT_SIMPLE_CHAIN chain, LPFILETIME time, const CERT_ENHKEY_USAGE *signing)
+ {
+     PCERT_CHAIN_ELEMENT rootElement = chain->rgpElement[chain->cElement - 1];
+     int i;
+@@ -2011,6 +2199,8 @@ static void CRYPT_CheckSimpleChain(CertificateChainEngine *engine,
+     {
+         rootElement->TrustStatus.dwInfoStatus |= status;
+         CRYPT_CheckRootCert(engine->hRoot, rootElement);
++        if (signing)
++            CRYPT_CheckSigningRoot(chain, signing, time);
+     }
+     CRYPT_CombineTrustStatus(&chain->TrustStatus, &rootElement->TrustStatus);
+ }
+@@ -2255,7 +2445,7 @@ static LPCSTR debugstr_filetime(LPFILETIME pTime)
+ 
+ static BOOL CRYPT_GetSimpleChainForCert(CertificateChainEngine *engine,
+  HCERTSTORE world, PCCERT_CONTEXT cert, LPFILETIME pTime, DWORD flags,
+- PCERT_SIMPLE_CHAIN *ppChain)
++ const CERT_ENHKEY_USAGE *signing, PCERT_SIMPLE_CHAIN *ppChain)
+ {
+     BOOL ret = FALSE;
+     PCERT_SIMPLE_CHAIN chain;
+@@ -2272,7 +2462,7 @@ static BOOL CRYPT_GetSimpleChainForCert(CertificateChainEngine *engine,
+         {
+             ret = CRYPT_BuildSimpleChain(engine, world, flags, chain);
+             if (ret)
+-                CRYPT_CheckSimpleChain(engine, chain, pTime);
++                CRYPT_CheckSimpleChain(engine, chain, pTime, signing);
+         }
+         if (!ret)
+         {
+@@ -2286,7 +2476,7 @@ static BOOL CRYPT_GetSimpleChainForCert(CertificateChainEngine *engine,
+ 
+ static BOOL CRYPT_BuildCandidateChainFromCert(CertificateChainEngine *engine,
+  PCCERT_CONTEXT cert, LPFILETIME pTime, HCERTSTORE hAdditionalStore, DWORD flags,
+- CertificateChain **ppChain)
++ const CERT_ENHKEY_USAGE *signing, CertificateChain **ppChain)
+ {
+     PCERT_SIMPLE_CHAIN simpleChain = NULL;
+     HCERTSTORE world;
+@@ -2297,10 +2487,12 @@ static BOOL CRYPT_BuildCandidateChainFromCert(CertificateChainEngine *engine,
+     CertAddStoreToCollection(world, engine->hWorld, 0, 0);
+     if (hAdditionalStore)
+         CertAddStoreToCollection(world, hAdditionalStore, 0, 0);
++    if (signing)
++        CertAddStoreToCollection(world, signing_roots, 0, 0);
+     /* FIXME: only simple chains are supported for now, as CTLs aren't
+      * supported yet.
+      */
+-    if ((ret = CRYPT_GetSimpleChainForCert(engine, world, cert, pTime, flags, &simpleChain)))
++    if ((ret = CRYPT_GetSimpleChainForCert(engine, world, cert, pTime, flags, signing, &simpleChain)))
+     {
+         CertificateChain *chain = CryptMemAlloc(sizeof(CertificateChain));
+ 
+@@ -2477,7 +2669,7 @@ static CertificateChain *CRYPT_CopyChainToElement(CertificateChain *chain,
+ 
+ static CertificateChain *CRYPT_BuildAlternateContextFromChain(
+  CertificateChainEngine *engine, LPFILETIME pTime, HCERTSTORE hAdditionalStore,
+- DWORD flags, CertificateChain *chain)
++ DWORD flags, const CERT_ENHKEY_USAGE *signing, CertificateChain *chain)
+ {
+     CertificateChain *alternate;
+ 
+@@ -2531,7 +2723,7 @@ static CertificateChain *CRYPT_BuildAlternateContextFromChain(
+                      flags, alternate->context.rgpChain[i]);
+                     if (ret)
+                         CRYPT_CheckSimpleChain(engine,
+-                         alternate->context.rgpChain[i], pTime);
++                         alternate->context.rgpChain[i], pTime, signing);
+                     CRYPT_CombineTrustStatus(&alternate->context.TrustStatus,
+                      &alternate->context.rgpChain[i]->TrustStatus);
+                 }
+@@ -2910,11 +3102,33 @@ static void dump_chain_para(const CERT_CHAIN_PARA *pChainPara)
+     }
+ }
+ 
++/* Returns the requested usage if the signing roots are ones for it.  Who doesn't
++ * say what the certificate is for, doesn't get to trust them.
++ */
++static const CERT_ENHKEY_USAGE *get_signing_usage(
++ const CertificateChainEngine *engine, const CERT_CHAIN_PARA *para)
++{
++    const CERT_ENHKEY_USAGE *usage = &para->RequestedUsage.Usage;
++    DWORD i;
++
++    if (!engine->system_roots ||
++     para->cbSize < sizeof(CERT_CHAIN_PARA_NO_EXTRA_FIELDS) ||
++     !usage->cUsageIdentifier)
++        return NULL;
++    for (i = 0; i < usage->cUsageIdentifier; i++)
++        if (strcmp(usage->rgpszUsageIdentifier[i],
++         szOID_PKIX_KP_CODE_SIGNING) &&
++         strcmp(usage->rgpszUsageIdentifier[i], szOID_PKIX_KP_TIMESTAMP_SIGNING))
++            return NULL;
++    return get_signing_roots() ? usage : NULL;
++}
++
+ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
+  PCCERT_CONTEXT pCertContext, LPFILETIME pTime, HCERTSTORE hAdditionalStore,
+  PCERT_CHAIN_PARA pChainPara, DWORD dwFlags, LPVOID pvReserved,
+  PCCERT_CHAIN_CONTEXT* ppChainContext)
+ {
++    const CERT_ENHKEY_USAGE *signing;
+     CertificateChainEngine *engine;
+     BOOL ret;
+     CertificateChain *chain = NULL;
+@@ -2942,9 +3156,10 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
+ 
+     if (TRACE_ON(chain))
+         dump_chain_para(pChainPara);
++    signing = get_signing_usage(engine, pChainPara);
+     /* FIXME: what about HCCE_LOCAL_MACHINE? */
+     ret = CRYPT_BuildCandidateChainFromCert(engine, pCertContext, pTime,
+-     hAdditionalStore, dwFlags, &chain);
++     hAdditionalStore, dwFlags, signing, &chain);
+     if (ret)
+     {
+         CertificateChain *alternate = NULL;
+@@ -2952,7 +3167,7 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
+ 
+         do {
+             alternate = CRYPT_BuildAlternateContextFromChain(engine,
+-             pTime, hAdditionalStore, dwFlags, chain);
++             pTime, hAdditionalStore, dwFlags, signing, chain);
+ 
+             /* Alternate contexts are added as "lower quality" contexts of
+              * chain, to avoid loops in alternate chain creation.
+diff --git a/dlls/crypt32/serialize.c b/dlls/crypt32/serialize.c
+index 11d39188..4e2f043c 100644
+--- a/dlls/crypt32/serialize.c
++++ b/dlls/crypt32/serialize.c
+@@ -435,6 +435,10 @@ static BOOL CRYPT_ReadContextProp(
+         case CERT_ENROLLMENT_PROP_ID:
+         case CERT_CROSS_CERT_DIST_POINTS_PROP_ID:
+         case CERT_RENEWAL_PROP_ID:
++        case CERT_DISALLOWED_FILETIME_PROP_ID:
++        case CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID:
++        case CERT_NOT_BEFORE_FILETIME_PROP_ID:
++        case CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID:
+         {
+             CRYPT_DATA_BLOB blob = { hdr->cb,
+              (LPBYTE)pbElement };
+diff --git a/include/wincrypt.h b/include/wincrypt.h
+index 433ddee7..3ba9044a 100644
+--- a/include/wincrypt.h
++++ b/include/wincrypt.h
+@@ -2635,6 +2635,11 @@ static const WCHAR CERT_PHYSICAL_STORE_AUTH_ROOT_NAME[] =
+ 
+ #define CERT_SIGN_HASH_CNG_ALG_PROP_ID             89
+ 
++#define CERT_DISALLOWED_FILETIME_PROP_ID           104
++#define CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID       122
++#define CERT_NOT_BEFORE_FILETIME_PROP_ID           126
++#define CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID       127
++
+ #define CERT_FIRST_RESERVED_PROP_ID                130
+ #define CERT_LAST_RESERVED_PROP_ID                 0x00007fff
+ #define CERT_FIRST_USER_PROP_ID                    0x00008000
+-- 
+2.43.0
+
