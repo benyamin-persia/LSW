@@ -618,6 +618,12 @@ itself.
 Nobody can check passwords of Windows in LSW, so the driver never reports
 a client as authenticated.
 
+## Certificates from scripts (`certenroll.dll`, `certcli.dll`, `certreq.exe`)
+
+`key.c` has one class for keys of both kinds of providers (`csp.c` lists them), `request.c` the requests and certificates, which are encoded and signed with crypt32, `extension.c` and `attribute.c`
+one table of kinds each instead of a class for every extension. `enrollment.c` keeps the request as a certificate in the store `REQUEST` until the answer comes, like Windows, so another process can install it (`certreq -accept`). `certcli` only has the
+classes and the errors of a computer that doesn't reach an authority.
+
 ## Kernel drivers (`dlls/ntoskrnl.exe`)
 
 Wine runs drivers in `winedevice.exe`, where its `ntoskrnl.exe` stands in for the kernel

@@ -1,0 +1,1042 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 20:53:37 +0000
+Subject: [PATCH] certcli: Add the classes for requests to certificate
+ authorities.
+
+There is no authority to talk to: the lists are empty, and requests say that
+the server isn't available, which is what scripts and installers handle.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac                   |   2 +
+ dlls/certcli/Makefile.in       |   6 +
+ dlls/certcli/certcli.spec      |   4 +
+ dlls/certcli/certcli_tlb.idl   |  23 ++
+ dlls/certcli/main.c            | 541 +++++++++++++++++++++++++++++++++
+ dlls/certcli/tests/Makefile.in |   5 +
+ dlls/certcli/tests/certcli.c   | 155 ++++++++++
+ include/Makefile.in            |   1 +
+ include/certcli.idl            | 208 +++++++++++++
+ 9 files changed, 945 insertions(+)
+ create mode 100644 dlls/certcli/Makefile.in
+ create mode 100644 dlls/certcli/certcli.spec
+ create mode 100644 dlls/certcli/certcli_tlb.idl
+ create mode 100644 dlls/certcli/main.c
+ create mode 100644 dlls/certcli/tests/Makefile.in
+ create mode 100644 dlls/certcli/tests/certcli.c
+ create mode 100644 include/certcli.idl
+
+diff --git a/configure.ac b/configure.ac
+index f06bd3a6..d40181e2 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2595,6 +2595,8 @@ WINE_CONFIG_MAKEFILE(dlls/cards)
+ WINE_CONFIG_MAKEFILE(dlls/cdosys)
+ WINE_CONFIG_MAKEFILE(dlls/cdosys/tests)
+ WINE_CONFIG_MAKEFILE(dlls/cdrom.sys)
++WINE_CONFIG_MAKEFILE(dlls/certcli)
++WINE_CONFIG_MAKEFILE(dlls/certcli/tests)
+ WINE_CONFIG_MAKEFILE(dlls/certenroll)
+ WINE_CONFIG_MAKEFILE(dlls/certenroll/tests)
+ WINE_CONFIG_MAKEFILE(dlls/cfgmgr32)
+diff --git a/dlls/certcli/Makefile.in b/dlls/certcli/Makefile.in
+new file mode 100644
+index 00000000..6a161716
+--- /dev/null
++++ b/dlls/certcli/Makefile.in
+@@ -0,0 +1,6 @@
++MODULE    = certcli.dll
++IMPORTS   = uuid ole32 oleaut32
++
++SOURCES = \
++	certcli_tlb.idl \
++	main.c
+diff --git a/dlls/certcli/certcli.spec b/dlls/certcli/certcli.spec
+new file mode 100644
+index 00000000..b16365d0
+--- /dev/null
++++ b/dlls/certcli/certcli.spec
+@@ -0,0 +1,4 @@
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall -private DllRegisterServer()
++@ stdcall -private DllUnregisterServer()
+diff --git a/dlls/certcli/certcli_tlb.idl b/dlls/certcli/certcli_tlb.idl
+new file mode 100644
+index 00000000..f0260930
+--- /dev/null
++++ b/dlls/certcli/certcli_tlb.idl
+@@ -0,0 +1,23 @@
++/*
++ * Requests to certificate authorities: type library
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep regtypelib
++
++#include "certcli.idl"
+diff --git a/dlls/certcli/main.c b/dlls/certcli/main.c
+new file mode 100644
+index 00000000..fd924da8
+--- /dev/null
++++ b/dlls/certcli/main.c
+@@ -0,0 +1,541 @@
++/*
++ * Requests to certificate authorities
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdio.h>
++
++#define COBJMACROS
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "olectl.h"
++#include "rpcproxy.h"
++#include "initguid.h"
++#include "certcli.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(certcli);
++
++/* There is no authority on this machine, and those in the network are only reached with DCOM and the account of
++ * a domain. So nothing is found, and requests end like those to a computer that doesn't answer. */
++#define E_NO_SERVER __HRESULT_FROM_WIN32( RPC_S_SERVER_UNAVAILABLE )
++#define E_NO_CONFIG __HRESULT_FROM_WIN32( ERROR_NO_MORE_ITEMS )
++
++static HINSTANCE instance;
++static ITypeLib *typelib;
++
++struct object
++{
++    IDispatch            IDispatch_iface;
++    LONG                 refs;
++    const struct class  *class;
++    HRESULT              status;        /* of the last request */
++};
++
++struct class
++{
++    IClassFactory        IClassFactory_iface;
++    const CLSID         *clsid;
++    const void          *vtbl;
++    const IID           *iids[4];       /* the first one is that of the default interface */
++    ITypeInfo           *typeinfo;
++};
++
++static inline struct object *impl_from_iface( void *iface )
++{
++    return CONTAINING_RECORD( (IDispatch *)iface, struct object, IDispatch_iface );
++}
++
++static HRESULT get_typeinfo( struct class *class, ITypeInfo **ret )
++{
++    HRESULT hr;
++
++    if (!typelib)
++    {
++        ITypeLib *lib;
++
++        if (FAILED(hr = LoadRegTypeLib( &LIBID_CERTCLIENTLib, 1, 0, LOCALE_SYSTEM_DEFAULT, &lib )))
++        {
++            WCHAR path[MAX_PATH];
++
++            GetModuleFileNameW( instance, path, ARRAY_SIZE(path) );
++            if (FAILED(hr = LoadTypeLibEx( path, REGKIND_NONE, &lib )))
++            {
++                ERR( "failed to load the type library, hr %#lx\n", hr );
++                return hr;
++            }
++        }
++        if (InterlockedCompareExchangePointer( (void **)&typelib, lib, NULL )) ITypeLib_Release( lib );
++    }
++    if (!class->typeinfo)
++    {
++        ITypeInfo *info;
++
++        if (FAILED(hr = ITypeLib_GetTypeInfoOfGuid( typelib, class->iids[0], &info ))) return hr;
++        if (InterlockedCompareExchangePointer( (void **)&class->typeinfo, info, NULL )) ITypeInfo_Release( info );
++    }
++    *ret = class->typeinfo;
++    ITypeInfo_AddRef( *ret );
++    return S_OK;
++}
++
++static HRESULT WINAPI object_QueryInterface( void *iface, REFIID riid, void **obj )
++{
++    struct object *object = impl_from_iface( iface );
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(object->class->iids) && object->class->iids[i]; i++)
++    {
++        if (!IsEqualGUID( riid, object->class->iids[i] ) && !IsEqualGUID( riid, &IID_IUnknown ) &&
++            !IsEqualGUID( riid, &IID_IDispatch )) continue;
++        *obj = iface;
++        IDispatch_AddRef( &object->IDispatch_iface );
++        return S_OK;
++    }
++    TRACE( "interface %s not implemented\n", debugstr_guid(riid) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI object_AddRef( void *iface )
++{
++    return InterlockedIncrement( &impl_from_iface( iface )->refs );
++}
++
++static ULONG WINAPI object_Release( void *iface )
++{
++    struct object *object = impl_from_iface( iface );
++    LONG refs = InterlockedDecrement( &object->refs );
++
++    if (!refs) free( object );
++    return refs;
++}
++
++static HRESULT WINAPI object_GetTypeInfoCount( void *iface, UINT *count )
++{
++    *count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI object_GetTypeInfo( void *iface, UINT index, LCID lcid, ITypeInfo **info )
++{
++    if (index) return DISP_E_BADINDEX;
++    return get_typeinfo( (struct class *)impl_from_iface( iface )->class, info );
++}
++
++static HRESULT WINAPI object_GetIDsOfNames( void *iface, REFIID riid, LPOLESTR *names, UINT count, LCID lcid, DISPID *ids )
++{
++    ITypeInfo *info;
++    HRESULT hr;
++
++    if (FAILED(hr = get_typeinfo( (struct class *)impl_from_iface( iface )->class, &info ))) return hr;
++    hr = ITypeInfo_GetIDsOfNames( info, names, count, ids );
++    ITypeInfo_Release( info );
++    return hr;
++}
++
++static HRESULT WINAPI object_Invoke( void *iface, DISPID member, REFIID riid, LCID lcid, WORD flags, DISPPARAMS *params,
++                                     VARIANT *result, EXCEPINFO *excepinfo, UINT *arg_err )
++{
++    ITypeInfo *info;
++    HRESULT hr;
++
++    if (FAILED(hr = get_typeinfo( (struct class *)impl_from_iface( iface )->class, &info ))) return hr;
++    hr = ITypeInfo_Invoke( info, iface, member, flags, params, result, excepinfo, arg_err );
++    ITypeInfo_Release( info );
++    return hr;
++}
++
++#define OBJECT_METHODS \
++    (void *)object_QueryInterface, (void *)object_AddRef, (void *)object_Release, (void *)object_GetTypeInfoCount, \
++    (void *)object_GetTypeInfo, (void *)object_GetIDsOfNames, (void *)object_Invoke
++
++/* the names of authorities look like computer\name */
++static HRESULT check_config( const WCHAR *config )
++{
++    const WCHAR *name;
++
++    if (!config || !(name = wcschr( config, '\\' )) || name == config || !name[1]) return E_INVALIDARG;
++    return S_OK;
++}
++
++static HRESULT find_config( LONG flags, BSTR *ret )
++{
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    switch (flags)
++    {
++    case CC_DEFAULTCONFIG:
++    case CC_UIPICKCONFIG:
++    case CC_FIRSTCONFIG:
++    case CC_UIPICKCONFIGSKIPLOCALCA:
++        return E_NO_CONFIG;
++    case CC_LOCALCONFIG:
++    case CC_LOCALACTIVECONFIG:
++        return __HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
++    default:
++        return E_INVALIDARG;
++    }
++}
++
++static HRESULT WINAPI getconfig_GetConfig( ICertGetConfig *iface, LONG flags, BSTR *ret )
++{
++    TRACE( "%p, %#lx, %p\n", iface, flags, ret );
++    return find_config( flags, ret );
++}
++
++static const ICertGetConfigVtbl getconfig_vtbl =
++{
++    OBJECT_METHODS,
++    getconfig_GetConfig
++};
++
++static HRESULT WINAPI config_Reset( ICertConfig2 *iface, LONG index, LONG *count )
++{
++    TRACE( "%p, %ld, %p\n", iface, index, count );
++    if (!count) return E_POINTER;
++    *count = 0;
++    return index < 0 ? E_INVALIDARG : S_OK;
++}
++
++static HRESULT WINAPI config_Next( ICertConfig2 *iface, LONG *index )
++{
++    TRACE( "%p, %p\n", iface, index );
++    if (!index) return E_POINTER;
++    *index = -1;
++    return S_OK;
++}
++
++static HRESULT WINAPI config_GetField( ICertConfig2 *iface, BSTR name, BSTR *ret )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_w(name), ret );
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    return E_NO_CONFIG;
++}
++
++static HRESULT WINAPI config_GetConfig( ICertConfig2 *iface, LONG flags, BSTR *ret )
++{
++    TRACE( "%p, %#lx, %p\n", iface, flags, ret );
++    return find_config( flags, ret );
++}
++
++static HRESULT WINAPI config_SetSharedFolder( ICertConfig2 *iface, const BSTR folder )
++{
++    FIXME( "%p, %s: stub\n", iface, debugstr_w(folder) );
++    return E_NOTIMPL;
++}
++
++static const ICertConfig2Vtbl config_vtbl =
++{
++    OBJECT_METHODS,
++    config_Reset,
++    config_Next,
++    config_GetField,
++    config_GetConfig,
++    config_SetSharedFolder
++};
++
++static HRESULT ask_server( ICertRequest3 *iface, const WCHAR *config )
++{
++    struct object *object = impl_from_iface( iface );
++
++    object->status = check_config( config );
++    if (SUCCEEDED(object->status))
++    {
++        FIXME( "can't connect to authority %s\n", debugstr_w(config) );
++        object->status = E_NO_SERVER;
++    }
++    return object->status;
++}
++
++static HRESULT WINAPI request_Submit( ICertRequest3 *iface, LONG flags, const BSTR request, const BSTR attributes,
++                                      const BSTR config, LONG *disposition )
++{
++    TRACE( "%p, %#lx, %p, %s, %s, %p\n", iface, flags, request, debugstr_w(attributes), debugstr_w(config), disposition );
++    if (!request || !disposition) return E_POINTER;
++    *disposition = CR_DISP_ERROR;
++    return ask_server( iface, config );
++}
++
++static HRESULT WINAPI request_RetrievePending( ICertRequest3 *iface, LONG id, const BSTR config, LONG *disposition )
++{
++    TRACE( "%p, %ld, %s, %p\n", iface, id, debugstr_w(config), disposition );
++    if (!disposition) return E_POINTER;
++    *disposition = CR_DISP_ERROR;
++    return ask_server( iface, config );
++}
++
++static HRESULT WINAPI request_GetLastStatus( ICertRequest3 *iface, LONG *status )
++{
++    TRACE( "%p, %p\n", iface, status );
++    if (!status) return E_POINTER;
++    *status = impl_from_iface( iface )->status;
++    return S_OK;
++}
++
++static HRESULT WINAPI request_GetRequestId( ICertRequest3 *iface, LONG *id )
++{
++    TRACE( "%p, %p\n", iface, id );
++    if (!id) return E_POINTER;
++    *id = 0;
++    return S_OK;
++}
++
++static HRESULT error_text( HRESULT hr, BOOL number, BSTR *ret )
++{
++    WCHAR text[1024];
++    DWORD len;
++
++    if (!ret) return E_POINTER;
++    len = FormatMessageW( FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, hr, 0, text, ARRAY_SIZE(text) - 48, NULL );
++    while (len && iswspace( text[len - 1] )) len--;
++    if (!len) len = swprintf( text, ARRAY_SIZE(text), L"Error" );
++    if (number && HRESULT_FACILITY( hr ) == FACILITY_WIN32)
++        len += swprintf( text + len, ARRAY_SIZE(text) - len, L" 0x%lx (WIN32: %lu)", hr, HRESULT_CODE( hr ) );
++    else if (number)
++        len += swprintf( text + len, ARRAY_SIZE(text) - len, L" 0x%lx (%ld)", hr, hr );
++    return (*ret = SysAllocStringLen( text, len )) ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT WINAPI request_GetDispositionMessage( ICertRequest3 *iface, BSTR *ret )
++{
++    struct object *object = impl_from_iface( iface );
++
++    TRACE( "%p, %p\n", iface, ret );
++    if (FAILED(object->status)) return error_text( object->status, TRUE, ret );
++    if (!ret) return E_POINTER;
++    return (*ret = SysAllocString( L"" )) ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT WINAPI request_GetCACertificate( ICertRequest3 *iface, LONG exchange, const BSTR config, LONG flags, BSTR *ret )
++{
++    TRACE( "%p, %ld, %s, %#lx, %p\n", iface, exchange, debugstr_w(config), flags, ret );
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    return ask_server( iface, config );
++}
++
++static HRESULT WINAPI request_GetCertificate( ICertRequest3 *iface, LONG flags, BSTR *ret )
++{
++    TRACE( "%p, %#lx, %p\n", iface, flags, ret );
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    return CERTSRV_E_PROPERTY_EMPTY;
++}
++
++static HRESULT WINAPI request_GetIssuedCertificate( ICertRequest3 *iface, const BSTR config, LONG id, const BSTR serial,
++                                                    LONG *disposition )
++{
++    TRACE( "%p, %s, %ld, %s, %p\n", iface, debugstr_w(config), id, debugstr_w(serial), disposition );
++    if (!disposition) return E_POINTER;
++    *disposition = CR_DISP_ERROR;
++    return ask_server( iface, config );
++}
++
++static HRESULT WINAPI request_GetErrorMessageText( ICertRequest3 *iface, LONG hr, LONG flags, BSTR *ret )
++{
++    TRACE( "%p, %#lx, %#lx, %p\n", iface, hr, flags, ret );
++    if (flags & ~CR_GEMT_HRESULT_STRING) return E_INVALIDARG;
++    return error_text( hr, flags & CR_GEMT_HRESULT_STRING, ret );
++}
++
++static HRESULT WINAPI request_GetCAProperty( ICertRequest3 *iface, const BSTR config, LONG id, LONG index, LONG type, LONG flags,
++                                             VARIANT *ret )
++{
++    TRACE( "%p, %s, %ld, %ld, %ld, %#lx, %p\n", iface, debugstr_w(config), id, index, type, flags, ret );
++    if (!ret) return E_POINTER;
++    VariantInit( ret );
++    return ask_server( iface, config );
++}
++
++static HRESULT WINAPI request_GetCAPropertyFlags( ICertRequest3 *iface, const BSTR config, LONG id, LONG *flags )
++{
++    TRACE( "%p, %s, %ld, %p\n", iface, debugstr_w(config), id, flags );
++    if (!flags) return E_POINTER;
++    *flags = 0;
++    return ask_server( iface, config );
++}
++
++static HRESULT WINAPI request_GetCAPropertyDisplayName( ICertRequest3 *iface, const BSTR config, LONG id, BSTR *ret )
++{
++    TRACE( "%p, %s, %ld, %p\n", iface, debugstr_w(config), id, ret );
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    return ask_server( iface, config );
++}
++
++static HRESULT WINAPI request_GetFullResponseProperty( ICertRequest3 *iface, LONG id, LONG index, LONG type, LONG flags, VARIANT *ret )
++{
++    TRACE( "%p, %ld, %ld, %ld, %#lx, %p\n", iface, id, index, type, flags, ret );
++    if (!ret) return E_POINTER;
++    VariantInit( ret );
++    return CERTSRV_E_PROPERTY_EMPTY;
++}
++
++static HRESULT WINAPI request_SetCredential( ICertRequest3 *iface, LONG hwnd, X509EnrollmentAuthFlags type, BSTR credential, BSTR password )
++{
++    TRACE( "%p, %#lx, %d, %p, %p\n", iface, hwnd, type, credential, password );
++    return S_OK;
++}
++
++static HRESULT WINAPI request_GetRequestIdString( ICertRequest3 *iface, BSTR *ret )
++{
++    TRACE( "%p, %p\n", iface, ret );
++    if (!ret) return E_POINTER;
++    return (*ret = SysAllocString( L"0" )) ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT WINAPI request_GetIssuedCertificate2( ICertRequest3 *iface, BSTR config, BSTR id, BSTR serial, LONG *disposition )
++{
++    TRACE( "%p, %s, %s, %s, %p\n", iface, debugstr_w(config), debugstr_w(id), debugstr_w(serial), disposition );
++    if (!disposition) return E_POINTER;
++    *disposition = CR_DISP_ERROR;
++    return ask_server( iface, config );
++}
++
++static HRESULT WINAPI request_GetRefreshPolicy( ICertRequest3 *iface, VARIANT_BOOL *value )
++{
++    TRACE( "%p, %p\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = VARIANT_FALSE;
++    return S_OK;
++}
++
++static const ICertRequest3Vtbl request_vtbl =
++{
++    OBJECT_METHODS,
++    request_Submit,
++    request_RetrievePending,
++    request_GetLastStatus,
++    request_GetRequestId,
++    request_GetDispositionMessage,
++    request_GetCACertificate,
++    request_GetCertificate,
++    request_GetIssuedCertificate,
++    request_GetErrorMessageText,
++    request_GetCAProperty,
++    request_GetCAPropertyFlags,
++    request_GetCAPropertyDisplayName,
++    request_GetFullResponseProperty,
++    request_SetCredential,
++    request_GetRequestIdString,
++    request_GetIssuedCertificate2,
++    request_GetRefreshPolicy
++};
++
++static inline struct class *impl_from_IClassFactory( IClassFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct class, IClassFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IClassFactory *iface, REFIID riid, void **obj )
++{
++    if (IsEqualGUID( riid, &IID_IUnknown ) || IsEqualGUID( riid, &IID_IClassFactory ))
++    {
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "interface %s not implemented\n", debugstr_guid(riid) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IClassFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IClassFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_CreateInstance( IClassFactory *iface, IUnknown *outer, REFIID riid, void **obj )
++{
++    struct class *class = impl_from_IClassFactory( iface );
++    struct object *object;
++    HRESULT hr;
++
++    TRACE( "%p, %p, %s, %p\n", iface, outer, debugstr_guid(riid), obj );
++    *obj = NULL;
++    if (outer) return CLASS_E_NOAGGREGATION;
++    if (!(object = calloc( 1, sizeof(*object) ))) return E_OUTOFMEMORY;
++    object->IDispatch_iface.lpVtbl = class->vtbl;
++    object->refs = 1;
++    object->class = class;
++    hr = IDispatch_QueryInterface( &object->IDispatch_iface, riid, obj );
++    IDispatch_Release( &object->IDispatch_iface );
++    return hr;
++}
++
++static HRESULT WINAPI factory_LockServer( IClassFactory *iface, BOOL lock )
++{
++    return S_OK;
++}
++
++static const IClassFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_CreateInstance,
++    factory_LockServer
++};
++
++static struct class classes[] =
++{
++    { { &factory_vtbl }, &CLSID_CCertGetConfig, &getconfig_vtbl, { &IID_ICertGetConfig } },
++    { { &factory_vtbl }, &CLSID_CCertConfig, &config_vtbl, { &IID_ICertConfig2, &IID_ICertConfig } },
++    { { &factory_vtbl }, &CLSID_CCertRequest, &request_vtbl, { &IID_ICertRequest3, &IID_ICertRequest2, &IID_ICertRequest } },
++};
++
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **obj )
++{
++    unsigned int i;
++
++    TRACE( "%s, %s, %p\n", debugstr_guid(clsid), debugstr_guid(riid), obj );
++
++    for (i = 0; i < ARRAY_SIZE(classes); i++)
++        if (IsEqualGUID( clsid, classes[i].clsid )) return IClassFactory_QueryInterface( &classes[i].IClassFactory_iface, riid, obj );
++    FIXME( "class %s not available\n", debugstr_guid(clsid) );
++    *obj = NULL;
++    return CLASS_E_CLASSNOTAVAILABLE;
++}
++
++BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
++{
++    unsigned int i;
++
++    switch (reason)
++    {
++    case DLL_PROCESS_ATTACH:
++        instance = inst;
++        DisableThreadLibraryCalls( inst );
++        break;
++    case DLL_PROCESS_DETACH:
++        if (reserved) break;
++        for (i = 0; i < ARRAY_SIZE(classes); i++) if (classes[i].typeinfo) ITypeInfo_Release( classes[i].typeinfo );
++        if (typelib) ITypeLib_Release( typelib );
++        break;
++    }
++    return TRUE;
++}
+diff --git a/dlls/certcli/tests/Makefile.in b/dlls/certcli/tests/Makefile.in
+new file mode 100644
+index 00000000..eeeced88
+--- /dev/null
++++ b/dlls/certcli/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = certcli.dll
++IMPORTS   = ole32 oleaut32
++
++SOURCES = \
++	certcli.c
+diff --git a/dlls/certcli/tests/certcli.c b/dlls/certcli/tests/certcli.c
+new file mode 100644
+index 00000000..06198b74
+--- /dev/null
++++ b/dlls/certcli/tests/certcli.c
+@@ -0,0 +1,155 @@
++/*
++ * Tests for requests to certificate authorities
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++
++#include "windef.h"
++#include "winbase.h"
++#include "initguid.h"
++#include "ole2.h"
++#include "olectl.h"
++#include "certcli.h"
++
++#include "wine/test.h"
++
++#define check_hr(hr, want) ok( (hr) == (want), "got %#lx instead of %#lx\n", (HRESULT)(hr), (HRESULT)(want) )
++
++static void *create( const WCHAR *progid, const CLSID *want, const IID *iid )
++{
++    void *obj = NULL;
++    CLSID clsid;
++    HRESULT hr;
++
++    hr = CLSIDFromProgID( progid, &clsid );
++    check_hr( hr, S_OK );
++    ok( IsEqualGUID( &clsid, want ), "got %s\n", debugstr_guid(&clsid) );
++    hr = CoCreateInstance( &clsid, NULL, CLSCTX_INPROC_SERVER, iid, &obj );
++    check_hr( hr, S_OK );
++    return obj;
++}
++
++static void test_dispatch( void *obj, const WCHAR *method, const IID *iid )
++{
++    static const GUID none;
++    ITypeInfo *info;
++    TYPEATTR *attr;
++    HRESULT hr;
++    DISPID id;
++
++    id = 0;
++    hr = IDispatch_GetIDsOfNames( (IDispatch *)obj, &none, (WCHAR **)&method, 1, LOCALE_NEUTRAL, &id );
++    check_hr( hr, S_OK );
++    ok( id == 0x60020000, "got %#lx\n", id );
++    hr = IDispatch_GetTypeInfo( (IDispatch *)obj, 0, LOCALE_NEUTRAL, &info );
++    check_hr( hr, S_OK );
++    hr = ITypeInfo_GetTypeAttr( info, &attr );
++    check_hr( hr, S_OK );
++    ok( IsEqualGUID( &attr->guid, iid ), "got %s\n", debugstr_guid(&attr->guid) );
++    ITypeInfo_ReleaseTypeAttr( info, attr );
++    ITypeInfo_Release( info );
++}
++
++static void test_config(void)
++{
++    ICertGetConfig *get;
++    ICertConfig2 *config;
++    LONG value;
++    HRESULT hr;
++    BSTR str;
++
++    get = create( L"CertificateAuthority.GetConfig", &CLSID_CCertGetConfig, &IID_ICertGetConfig );
++    test_dispatch( get, L"GetConfig", &IID_ICertGetConfig );
++    str = (BSTR)0xdeadbeef;
++    hr = ICertGetConfig_GetConfig( get, CC_DEFAULTCONFIG, &str );
++    check_hr( hr, HRESULT_FROM_WIN32( ERROR_NO_MORE_ITEMS ) );
++    ok( !str, "got %p\n", str );
++    ICertGetConfig_Release( get );
++
++    config = create( L"CertificateAuthority.Config", &CLSID_CCertConfig, &IID_ICertConfig2 );
++    test_dispatch( config, L"Reset", &IID_ICertConfig2 );
++    value = -1;
++    hr = ICertConfig2_Reset( config, 0, &value );
++    check_hr( hr, S_OK );
++    ok( !value, "got %ld\n", value );
++    hr = ICertConfig2_Next( config, &value );
++    check_hr( hr, S_OK );
++    ok( value == -1, "got %ld\n", value );
++    hr = ICertConfig2_GetConfig( config, CC_DEFAULTCONFIG, &str );
++    check_hr( hr, HRESULT_FROM_WIN32( ERROR_NO_MORE_ITEMS ) );
++    ICertConfig2_Release( config );
++}
++
++static void test_request(void)
++{
++    ICertRequest3 *request = create( L"CertificateAuthority.Request", &CLSID_CCertRequest, &IID_ICertRequest3 );
++    BSTR data = SysAllocString( L"AAAA" ), config = SysAllocString( L"nowhere.invalid\\Authority" ), str;
++    ICertRequest *old;
++    LONG value;
++    HRESULT hr;
++    ULONG ref;
++
++    test_dispatch( request, L"Submit", &IID_ICertRequest3 );
++    hr = ICertRequest3_QueryInterface( request, &IID_ICertRequest, (void **)&old );
++    check_hr( hr, S_OK );
++    ICertRequest_Release( old );
++    hr = ICertRequest3_GetLastStatus( request, &value );
++    check_hr( hr, S_OK );
++    check_hr( value, S_OK );
++    hr = ICertRequest3_GetRequestId( request, &value );
++    check_hr( hr, S_OK );
++    ok( !value, "got %ld\n", value );
++    hr = ICertRequest3_GetCertificate( request, CR_OUT_BASE64, &str );
++    ok( FAILED(hr), "got %#lx\n", hr );
++    hr = ICertRequest3_Submit( request, CR_IN_BASE64, data, NULL, data, &value );
++    ok( FAILED(hr), "got %#lx\n", hr );
++    hr = ICertRequest3_Submit( request, CR_IN_BASE64, data, NULL, config, &value );
++    check_hr( hr, HRESULT_FROM_WIN32( RPC_S_SERVER_UNAVAILABLE ) );
++    hr = ICertRequest3_GetLastStatus( request, &value );
++    check_hr( hr, S_OK );
++    check_hr( value, HRESULT_FROM_WIN32( RPC_S_SERVER_UNAVAILABLE ) );
++    hr = ICertRequest3_GetDispositionMessage( request, &str );
++    check_hr( hr, S_OK );
++    ok( SysStringLen( str ) > 10, "got %s\n", debugstr_w(str) );
++    SysFreeString( str );
++    hr = ICertRequest3_GetCACertificate( request, FALSE, config, CR_OUT_BASE64, &str );
++    check_hr( hr, HRESULT_FROM_WIN32( RPC_S_SERVER_UNAVAILABLE ) );
++    hr = ICertRequest3_GetErrorMessageText( request, E_ACCESSDENIED, 0, &str );
++    check_hr( hr, S_OK );
++    ok( str && !wcsstr( str, L"0x80070005" ), "got %s\n", debugstr_w(str) );
++    SysFreeString( str );
++    hr = ICertRequest3_GetErrorMessageText( request, E_ACCESSDENIED, CR_GEMT_HRESULT_STRING, &str );
++    check_hr( hr, S_OK );
++    ok( str && wcsstr( str, L"0x80070005 (WIN32: 5" ), "got %s\n", debugstr_w(str) );
++    SysFreeString( str );
++    ref = ICertRequest3_Release( request );
++    ok( !ref, "got %lu\n", ref );
++    SysFreeString( data );
++    SysFreeString( config );
++}
++
++START_TEST(certcli)
++{
++    CoInitialize( NULL );
++    test_config();
++    test_request();
++    CoUninitialize();
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 614c0fa4..e898e54f 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -69,6 +69,7 @@ SOURCES = \
+ 	bthsdpdef.h \
+ 	cderr.h \
+ 	cdosys.idl \
++	certcli.idl \
+ 	certenroll.idl \
+ 	cfapi.h \
+ 	cfg.h \
+diff --git a/include/certcli.idl b/include/certcli.idl
+new file mode 100644
+index 00000000..b1fc27ea
+--- /dev/null
++++ b/include/certcli.idl
+@@ -0,0 +1,208 @@
++/*
++ * Requests to certificate authorities
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++import "oaidl.idl";
++import "ocidl.idl";
++
++cpp_quote("#define CR_IN_BASE64HEADER               0")
++cpp_quote("#define CR_IN_BASE64                     0x1")
++cpp_quote("#define CR_IN_BINARY                     0x2")
++cpp_quote("#define CR_IN_ENCODEANY                  0xff")
++cpp_quote("#define CR_IN_ENCODEMASK                 0xff")
++cpp_quote("#define CR_IN_FORMATANY                  0")
++cpp_quote("#define CR_IN_PKCS10                     0x100")
++cpp_quote("#define CR_IN_KEYGEN                     0x200")
++cpp_quote("#define CR_IN_PKCS7                      0x300")
++cpp_quote("#define CR_IN_CMC                        0x400")
++cpp_quote("#define CR_IN_FORMATMASK                 0xff00")
++cpp_quote("#define CR_IN_RPC                        0x20000")
++cpp_quote("#define CR_IN_FULLRESPONSE               0x40000")
++cpp_quote("#define CR_IN_CRLS                       0x80000")
++
++cpp_quote("#define CC_DEFAULTCONFIG                 0")
++cpp_quote("#define CC_UIPICKCONFIG                  0x1")
++cpp_quote("#define CC_FIRSTCONFIG                   0x2")
++cpp_quote("#define CC_LOCALCONFIG                   0x3")
++cpp_quote("#define CC_LOCALACTIVECONFIG             0x4")
++cpp_quote("#define CC_UIPICKCONFIGSKIPLOCALCA       0x5")
++
++cpp_quote("#define CR_DISP_INCOMPLETE               0")
++cpp_quote("#define CR_DISP_ERROR                    0x1")
++cpp_quote("#define CR_DISP_DENIED                   0x2")
++cpp_quote("#define CR_DISP_ISSUED                   0x3")
++cpp_quote("#define CR_DISP_ISSUED_OUT_OF_BAND       0x4")
++cpp_quote("#define CR_DISP_UNDER_SUBMISSION         0x5")
++cpp_quote("#define CR_DISP_REVOKED                  0x6")
++
++cpp_quote("#define CR_OUT_BASE64HEADER              0")
++cpp_quote("#define CR_OUT_BASE64                    0x1")
++cpp_quote("#define CR_OUT_BINARY                    0x2")
++cpp_quote("#define CR_OUT_ENCODEMASK                0xff")
++cpp_quote("#define CR_OUT_CHAIN                     0x100")
++cpp_quote("#define CR_OUT_CRLS                      0x200")
++
++cpp_quote("#define CR_GEMT_HRESULT_STRING           0x1")
++
++[
++    uuid(372fce32-4324-11d0-8810-00a0c903b83c),
++    version(1.0),
++    helpstring("CertCli 1.0 Type Library")
++]
++library CERTCLIENTLib
++{
++    importlib("stdole2.tlb");
++
++    [
++        object,
++        uuid(c7ea09c0-ce17-11d0-8833-00a0c903b83c),
++        dual,
++        oleautomation,
++        pointer_default(unique)
++    ]
++    interface ICertGetConfig : IDispatch
++    {
++        HRESULT GetConfig([in] LONG Flags, [out, retval] BSTR *pstrOut);
++    }
++
++    [
++        object,
++        uuid(372fce34-4324-11d0-8810-00a0c903b83c),
++        dual,
++        oleautomation,
++        pointer_default(unique)
++    ]
++    interface ICertConfig : IDispatch
++    {
++        HRESULT Reset([in] LONG Index, [out, retval] LONG *pCount);
++        HRESULT Next([out, retval] LONG *pIndex);
++        HRESULT GetField([in] BSTR strFieldName, [out, retval] BSTR *pstrOut);
++        HRESULT GetConfig([in] LONG Flags, [out, retval] BSTR *pstrOut);
++    }
++
++    [
++        object,
++        uuid(7a18edde-7e78-4163-8ded-78e2c9cee924),
++        dual,
++        oleautomation,
++        pointer_default(unique)
++    ]
++    interface ICertConfig2 : ICertConfig
++    {
++        HRESULT SetSharedFolder([in] const BSTR strSharedFolder);
++    }
++
++    [
++        object,
++        uuid(014e4840-5523-11d0-8812-00a0c903b83c),
++        dual,
++        oleautomation,
++        pointer_default(unique)
++    ]
++    interface ICertRequest : IDispatch
++    {
++        HRESULT Submit([in] LONG Flags, [in] const BSTR strRequest, [in] const BSTR strAttributes, [in] const BSTR strConfig, [out, retval] LONG *pDisposition);
++        HRESULT RetrievePending([in] LONG RequestId, [in] const BSTR strConfig, [out, retval] LONG *pDisposition);
++        HRESULT GetLastStatus([out, retval] LONG *pStatus);
++        HRESULT GetRequestId([out, retval] LONG *pRequestId);
++        HRESULT GetDispositionMessage([out, retval] BSTR *pstrDispositionMessage);
++        HRESULT GetCACertificate([in] LONG fExchangeCertificate, [in] const BSTR strConfig, [in] LONG Flags, [out, retval] BSTR *pstrCertificate);
++        HRESULT GetCertificate([in] LONG Flags, [out, retval] BSTR *pstrCertificate);
++    }
++
++    [
++        object,
++        uuid(a4772988-4a85-4fa9-824e-b5cf5c16405a),
++        dual,
++        oleautomation,
++        pointer_default(unique)
++    ]
++    interface ICertRequest2 : ICertRequest
++    {
++        HRESULT GetIssuedCertificate([in] const BSTR strConfig, [in] LONG RequestId, [in] const BSTR strSerialNumber, [out, retval] LONG *pDisposition);
++        HRESULT GetErrorMessageText([in] LONG hrMessage, [in] LONG Flags, [out, retval] BSTR *pstrErrorMessageText);
++        HRESULT GetCAProperty([in] const BSTR strConfig, [in] LONG PropId, [in] LONG PropIndex, [in] LONG PropType, [in] LONG Flags, [out, retval] VARIANT *pvarPropertyValue);
++        HRESULT GetCAPropertyFlags([in] const BSTR strConfig, [in] LONG PropId, [out, retval] LONG *pPropFlags);
++        HRESULT GetCAPropertyDisplayName([in] const BSTR strConfig, [in] LONG PropId, [out, retval] BSTR *pstrDisplayName);
++        HRESULT GetFullResponseProperty([in] LONG PropId, [in] LONG PropIndex, [in] LONG PropType, [in] LONG Flags, [out, retval] VARIANT *pvarPropertyValue);
++    }
++
++    cpp_quote("#ifndef __X509EnrollmentAuthFlags_DEFINED__")
++    cpp_quote("#define __X509EnrollmentAuthFlags_DEFINED__")
++    typedef enum X509EnrollmentAuthFlags
++    {
++        X509AuthNone        = 0,
++        X509AuthAnonymous   = 1,
++        X509AuthKerberos    = 2,
++        X509AuthUsername    = 4,
++        X509AuthCertificate = 8
++    } X509EnrollmentAuthFlags;
++    cpp_quote("#endif")
++
++    [
++        object,
++        uuid(afc8f92b-33a2-4861-bf36-2933b7cd67b3),
++        dual,
++        oleautomation,
++        pointer_default(unique)
++    ]
++    interface ICertRequest3 : ICertRequest2
++    {
++        HRESULT SetCredential([in] LONG hWnd, [in] X509EnrollmentAuthFlags AuthType, [in] BSTR strCredential, [in] BSTR strPassword);
++        HRESULT GetRequestIdString([out, retval] BSTR *pstrRequestId);
++        HRESULT GetIssuedCertificate2([in] BSTR strConfig, [in] BSTR strRequestId, [in] BSTR strSerialNumber, [out, retval] LONG *pDisposition);
++        HRESULT GetRefreshPolicy([out, retval] VARIANT_BOOL *pValue);
++    }
++
++    [
++        uuid(c6cc49b0-ce17-11d0-8833-00a0c903b83c),
++        threading(both),
++        progid("CertificateAuthority.GetConfig.1"),
++        vi_progid("CertificateAuthority.GetConfig")
++    ]
++    coclass CCertGetConfig
++    {
++        [default] interface ICertGetConfig;
++    }
++
++    [
++        uuid(372fce38-4324-11d0-8810-00a0c903b83c),
++        threading(both),
++        progid("CertificateAuthority.Config.1"),
++        vi_progid("CertificateAuthority.Config")
++    ]
++    coclass CCertConfig
++    {
++        [default] interface ICertConfig2;
++        interface ICertConfig;
++    }
++
++    [
++        uuid(98aff3f0-5524-11d0-8812-00a0c903b83c),
++        threading(both),
++        progid("CertificateAuthority.Request.1"),
++        vi_progid("CertificateAuthority.Request")
++    ]
++    coclass CCertRequest
++    {
++        [default] interface ICertRequest3;
++        interface ICertRequest2;
++        interface ICertRequest;
++    }
++}
+-- 
+2.43.0
+

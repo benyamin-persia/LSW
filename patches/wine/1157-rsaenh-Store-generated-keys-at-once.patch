@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 20:17:44 +0000
+Subject: [PATCH] rsaenh: Store generated keys at once.
+
+They were only written when the last handle to the container was closed, so
+others (or the same program with the key information of a certificate) did
+not find them before, and keys of programs that ended without closing it were
+lost.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/rsaenh/rsaenh.c       |  4 ++--
+ dlls/rsaenh/tests/rsaenh.c | 43 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/rsaenh/rsaenh.c b/dlls/rsaenh/rsaenh.c
+index ea128ba2..a20d4a7c 100644
+--- a/dlls/rsaenh/rsaenh.c
++++ b/dlls/rsaenh/rsaenh.c
+@@ -3604,7 +3604,7 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
+                 setup_key(pCryptKey);
+                 release_and_install_key(hProv, *phKey,
+                                         &pKeyContainer->hSignatureKeyPair,
+-                                        FALSE);
++                                        !(pKeyContainer->dwFlags & CRYPT_VERIFYCONTEXT));
+             }
+             break;
+ 
+@@ -3616,7 +3616,7 @@ BOOL WINAPI RSAENH_CPGenKey(HCRYPTPROV hProv, ALG_ID Algid, DWORD dwFlags, HCRYP
+                 setup_key(pCryptKey);
+                 release_and_install_key(hProv, *phKey,
+                                         &pKeyContainer->hKeyExchangeKeyPair,
+-                                        FALSE);
++                                        !(pKeyContainer->dwFlags & CRYPT_VERIFYCONTEXT));
+             }
+             break;
+             
+diff --git a/dlls/rsaenh/tests/rsaenh.c b/dlls/rsaenh/tests/rsaenh.c
+index 5b427421..26dd3991 100644
+--- a/dlls/rsaenh/tests/rsaenh.c
++++ b/dlls/rsaenh/tests/rsaenh.c
+@@ -4195,6 +4195,48 @@ static void test_RC4_session_key(void)
+     CryptReleaseContext(hprov, 0);
+ }
+ 
++static void test_stored_keys(void)
++{
++    static const char container[] = "winetest_stored";
++    static const DWORD specs[] = { AT_KEYEXCHANGE, AT_SIGNATURE };
++    HCRYPTPROV prov, prov2;
++    HCRYPTKEY key, key2;
++    BYTE blob[200], blob2[200];
++    DWORD i, size, size2;
++    BOOL ret;
++
++    CryptAcquireContextA(&prov, container, NULL, PROV_RSA_FULL, CRYPT_DELETEKEYSET);
++    ret = CryptAcquireContextA(&prov, container, NULL, PROV_RSA_FULL, CRYPT_NEWKEYSET);
++    ok(ret, "got %08lx\n", GetLastError());
++
++    for (i = 0; i < ARRAY_SIZE(specs); i++)
++    {
++        /* others find the key while the handle that made it is open */
++        ret = CryptGenKey(prov, specs[i], MAKELONG(CRYPT_EXPORTABLE, 1024), &key);
++        ok(ret, "got %08lx\n", GetLastError());
++        ret = CryptAcquireContextA(&prov2, container, NULL, PROV_RSA_FULL, 0);
++        ok(ret, "got %08lx\n", GetLastError());
++        ret = CryptGetUserKey(prov2, specs[i], &key2);
++        ok(ret, "%lu: got %08lx\n", i, GetLastError());
++        if (ret)
++        {
++            size = sizeof(blob);
++            ret = CryptExportKey(key, 0, PUBLICKEYBLOB, 0, blob, &size);
++            ok(ret, "got %08lx\n", GetLastError());
++            size2 = sizeof(blob2);
++            ret = CryptExportKey(key2, 0, PUBLICKEYBLOB, 0, blob2, &size2);
++            ok(ret, "got %08lx\n", GetLastError());
++            ok(size == size2 && !memcmp(blob, blob2, size), "keys differ\n");
++            CryptDestroyKey(key2);
++        }
++        CryptReleaseContext(prov2, 0);
++        CryptDestroyKey(key);
++    }
++    CryptReleaseContext(prov, 0);
++    ret = CryptAcquireContextA(&prov, container, NULL, PROV_RSA_FULL, CRYPT_DELETEKEYSET);
++    ok(ret, "got %08lx\n", GetLastError());
++}
++
+ START_TEST(rsaenh)
+ {
+     test_RC4_salt();
+@@ -4235,6 +4277,7 @@ START_TEST(rsaenh)
+ 
+     test_key_permissions();
+     test_key_initialization();
++    test_stored_keys();
+     test_schannel_provider();
+     test_null_provider();
+     test_rsa_round_trip();
+-- 
+2.43.0
+

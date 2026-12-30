@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 20:36:33 +0000
+Subject: [PATCH] crypt32: Accept object identifiers as keys in
+ CertStrToName().
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/crypt32/str.c       | 42 +++++++++++++++++++++++++++++++++++++---
+ dlls/crypt32/tests/str.c | 14 ++++++++++++++
+ 2 files changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/crypt32/str.c b/dlls/crypt32/str.c
+index f0668220..966adbab 100644
+--- a/dlls/crypt32/str.c
++++ b/dlls/crypt32/str.c
+@@ -568,6 +568,30 @@ static void CRYPT_KeynameKeeperFromTokenW(struct KeynameKeeper *keeper,
+     TRACE("Keyname is %s\n", debugstr_w(keeper->keyName));
+ }
+ 
++/* Looks for the key by name, numbers with dots (and "OID." in front of them) stand for themselves. */
++static const CRYPT_OID_INFO *CRYPT_GetKeyInfo(const WCHAR *name, CRYPT_OID_INFO *buffer, char *oid, DWORD size)
++{
++    const CRYPT_OID_INFO *info;
++    BOOL dot = FALSE;
++    DWORD i;
++
++    if ((info = CryptFindOIDInfo(CRYPT_OID_INFO_NAME_KEY, (void *)name, CRYPT_RDN_ATTR_OID_GROUP_ID))) return info;
++    if (!wcsnicmp(name, L"OID.", 4)) name += 4;
++    for (i = 0; i < size - 1 && name[i]; i++)
++    {
++        if (name[i] == '.' ? !i || !name[i + 1] || name[i - 1] == '.' : name[i] < '0' || name[i] > '9') return NULL;
++        if (name[i] == '.') dot = TRUE;
++        oid[i] = name[i];
++    }
++    if (!dot || name[i]) return NULL;
++    oid[i] = 0;
++    if ((info = CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, oid, CRYPT_RDN_ATTR_OID_GROUP_ID))) return info;
++    memset(buffer, 0, sizeof(*buffer));
++    buffer->cbSize = sizeof(*buffer);
++    buffer->pszOID = oid;
++    return buffer;
++}
++
+ static BOOL CRYPT_GetNextKeyW(LPCWSTR str, struct X500TokenW *token,
+  LPCWSTR *ppszError)
+ {
+@@ -758,9 +782,17 @@ static BOOL CRYPT_ValueToRDN(DWORD dwCertEncodingType, PCERT_NAME_INFO info,
+              CERT_RDN_BMP_STRING, 0 };
+             const DWORD *types;
+ 
++            memset(info->rgRDN[info->cRDN].rgRDNAttr, 0, sizeof(CERT_RDN_ATTR));
+             info->rgRDN[info->cRDN].cRDNAttr = 1;
+             info->rgRDN[info->cRDN].rgRDNAttr[0].pszObjId =
+-             (LPSTR)keyOID->pszOID;
++             CryptMemAlloc(strlen(keyOID->pszOID) + 1);
++            if (!info->rgRDN[info->cRDN].rgRDNAttr[0].pszObjId)
++            {
++                info->cRDN++;
++                SetLastError(ERROR_OUTOFMEMORY);
++                return FALSE;
++            }
++            strcpy(info->rgRDN[info->cRDN].rgRDNAttr[0].pszObjId, keyOID->pszOID);
+             info->rgRDN[info->cRDN].rgRDNAttr[0].dwValueType =
+              CERT_RDN_ENCODED_BLOB;
+             if (keyOID->ExtraInfo.cbData)
+@@ -812,10 +844,11 @@ BOOL WINAPI CertStrToNameW(DWORD dwCertEncodingType, LPCWSTR pszX500,
+         if (ret)
+         {
+             PCCRYPT_OID_INFO keyOID;
++            CRYPT_OID_INFO buffer;
++            char oid[256];
+ 
+             CRYPT_KeynameKeeperFromTokenW(&keeper, &token);
+-            keyOID = CryptFindOIDInfo(CRYPT_OID_INFO_NAME_KEY, keeper.keyName,
+-             CRYPT_RDN_ATTR_OID_GROUP_ID);
++            keyOID = CRYPT_GetKeyInfo(keeper.keyName, &buffer, oid, sizeof(oid));
+             if (!keyOID)
+             {
+                 if (ppszError)
+@@ -883,7 +916,10 @@ BOOL WINAPI CertStrToNameW(DWORD dwCertEncodingType, LPCWSTR pszX500,
+         DWORD j;
+ 
+         for (j = 0; j < info.rgRDN[i].cRDNAttr; j++)
++        {
++            CryptMemFree(info.rgRDN[i].rgRDNAttr[j].pszObjId);
+             LocalFree(info.rgRDN[i].rgRDNAttr[j].Value.pbData);
++        }
+         CryptMemFree(info.rgRDN[i].rgRDNAttr);
+     }
+     CryptMemFree(info.rgRDN);
+diff --git a/dlls/crypt32/tests/str.c b/dlls/crypt32/tests/str.c
+index 5f45584a..6071c103 100644
+--- a/dlls/crypt32/tests/str.c
++++ b/dlls/crypt32/tests/str.c
+@@ -759,6 +759,9 @@ struct StrToNameA
+     const BYTE *encoded;
+ };
+ 
++static const BYTE encodedUnknownOID[] = {
++0x30,0x0c,0x31,0x0a,0x30,0x08,0x06,0x03,0x2a,0x03,0x04,0x13,0x01,0x31 };
++
+ static const struct StrToNameA namesA[] = {
+  { "CN=1", sizeof(encodedSimpleCN), encodedSimpleCN },
+  { "cn=1", sizeof(encodedSimpleCN), encodedSimpleCN },
+@@ -777,6 +780,8 @@ static const struct StrToNameA namesA[] = {
+  { "CN=dummy,T=test", sizeof(encodedDummyCN), encodedDummyCN },
+  { "CN=\"dummy\",T=\"test\"", sizeof(encodedDummyCN), encodedDummyCN },
+  { "CN=\"dummy\" ; T=\"test\" ", sizeof(encodedDummyCN), encodedDummyCN },
++ { "2.5.4.3=dummy,OID.2.5.4.12=test", sizeof(encodedDummyCN), encodedDummyCN },
++ { "1.2.3.4=1", sizeof(encodedUnknownOID), encodedUnknownOID },
+  { " CN =   Wine Test,T = 123, C = BR", sizeof(encodedFields), encodedFields },
+ };
+ 
+@@ -883,11 +888,14 @@ static const struct StrToNameW namesW[] = {
+  { L"CN=dummy,T=test", sizeof(encodedDummyCN), encodedDummyCN },
+  { L"CN=\"dummy\",T=\"test\"", sizeof(encodedDummyCN), encodedDummyCN },
+  { L"CN=\"dummy\" ; T=\"test\" ", sizeof(encodedDummyCN), encodedDummyCN },
++ { L"2.5.4.3=dummy,OID.2.5.4.12=test", sizeof(encodedDummyCN), encodedDummyCN },
++ { L"1.2.3.4=1", sizeof(encodedUnknownOID), encodedUnknownOID },
+  { L" CN =   Wine Test,T = 123, C = BR", sizeof(encodedFields), encodedFields },
+ };
+ 
+ static void test_CertStrToNameW(void)
+ {
++    static const WCHAR * const bad_oids[] = { L"2.5.4.=1", L".2.5=1", L"OID.=1", L"2=1", L"2..5=1", L"2.5.a=1" };
+     BOOL ret;
+     DWORD size, i;
+     LPCWSTR errorPtr;
+@@ -904,6 +912,12 @@ static void test_CertStrToNameW(void)
+     ret = CertStrToNameW(0, L"foo=1", 0, NULL, NULL, &size, NULL);
+     ok(!ret && GetLastError() == CRYPT_E_INVALID_X500_STRING,
+      "Expected CRYPT_E_INVALID_X500_STRING, got %08lx\n", GetLastError());
++    for (i = 0; i < ARRAY_SIZE(bad_oids); i++)
++    {
++        ret = CertStrToNameW(X509_ASN_ENCODING, bad_oids[i], 0, NULL, NULL, &size, NULL);
++        ok(!ret && GetLastError() == CRYPT_E_INVALID_X500_STRING,
++         "%s: Expected CRYPT_E_INVALID_X500_STRING, got %08lx\n", debugstr_w(bad_oids[i]), GetLastError());
++    }
+     ret = CertStrToNameW(0, L"CN=1", 0, NULL, NULL, &size, NULL);
+     ok(!ret && GetLastError() == ERROR_FILE_NOT_FOUND,
+      "Expected ERROR_FILE_NOT_FOUND, got %08lx\n", GetLastError());
+-- 
+2.43.0
+

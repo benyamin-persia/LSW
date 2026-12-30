@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 20:53:36 +0000
+Subject: [PATCH] crypt32: List every system store once, and keep the personal
+ ones apart.
+
+Once a root certificate was in the registry, "Root" came twice, and
+PowerShell found nothing in Cert:\LocalMachine any more. Stores that nothing
+has been written to yet were missing. The personal store of the user doesn't
+show the certificates of the machine, unlike the other ones.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/crypt32/store.c       | 33 ++++++++++++++++------
+ dlls/crypt32/tests/store.c | 57 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 81 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/crypt32/store.c b/dlls/crypt32/store.c
+index 7c3ada75..7a29c64b 100644
+--- a/dlls/crypt32/store.c
++++ b/dlls/crypt32/store.c
+@@ -628,10 +628,10 @@ static WINECRYPT_CERTSTORE *CRYPT_SysOpenStoreW(HCRYPTPROV hCryptProv,
+              CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG, 0);
+             CertCloseStore(regStore, 0);
+             /* CERT_SYSTEM_STORE_CURRENT_USER returns both the HKCU and HKLM
+-             * stores.
++             * stores, only the user's own certificates stay apart.
+              */
+             if ((dwFlags & CERT_SYSTEM_STORE_LOCATION_MASK) ==
+-             CERT_SYSTEM_STORE_CURRENT_USER)
++             CERT_SYSTEM_STORE_CURRENT_USER && wcsicmp(pvPara, L"My"))
+             {
+                 dwFlags &= ~CERT_SYSTEM_STORE_CURRENT_USER;
+                 dwFlags |= CERT_SYSTEM_STORE_LOCAL_MACHINE;
+@@ -1382,7 +1382,13 @@ static LONG CRYPT_OpenParentStore(DWORD dwFlags,
+ BOOL WINAPI CertEnumSystemStore(DWORD dwFlags, void *pvSystemStoreLocationPara,
+     void *pvArg, PFN_CERT_ENUM_SYSTEM_STORE pfnEnum)
+ {
+-    BOOL ret = FALSE;
++    /* These exist everywhere, even if nothing has been written to the registry
++     * for them yet.
++     */
++    static const WCHAR * const known[] = { L"My", L"Root", L"CA", L"Trust",
++     L"TrustedPublisher", L"Disallowed", L"AuthRoot", L"TrustedPeople" };
++    BOOL ret = FALSE, found[ARRAY_SIZE(known)] = { FALSE };
++    DWORD i;
+     LONG rc;
+     HKEY key;
+     CERT_SYSTEM_STORE_INFO info = { sizeof(info) };
+@@ -1403,19 +1409,28 @@ BOOL WINAPI CertEnumSystemStore(DWORD dwFlags, void *pvSystemStoreLocationPara,
+             rc = RegEnumKeyExW(key, index++, name, &size, NULL, NULL, NULL,
+                 NULL);
+             if (!rc)
++            {
++                for (i = 0; i < ARRAY_SIZE(known); i++)
++                    if (!wcsicmp(name, known[i])) found[i] = TRUE;
+                 ret = pfnEnum(name, dwFlags, &info, NULL, pvArg);
++            }
+         } while (ret && !rc);
+         if (ret && rc != ERROR_NO_MORE_ITEMS)
+             SetLastError(rc);
++        RegCloseKey(key);
+     }
+     else
+         SetLastError(rc);
+-    /* Include root store for the local machine location (it isn't in the
+-     * registry)
+-     */
+-    if (ret && (dwFlags & CERT_SYSTEM_STORE_LOCATION_MASK) ==
+-     CERT_SYSTEM_STORE_LOCAL_MACHINE)
+-        ret = pfnEnum(L"Root", dwFlags, &info, NULL, pvArg);
++
++    switch (dwFlags & CERT_SYSTEM_STORE_LOCATION_MASK)
++    {
++    case CERT_SYSTEM_STORE_LOCAL_MACHINE:
++    case CERT_SYSTEM_STORE_CURRENT_USER:
++        for (i = 0; i < ARRAY_SIZE(known) && ret; i++)
++            if (!found[i])
++                ret = pfnEnum(known[i], dwFlags, &info, NULL, pvArg);
++        break;
++    }
+     return ret;
+ }
+ 
+diff --git a/dlls/crypt32/tests/store.c b/dlls/crypt32/tests/store.c
+index 5d9343ef..68dfcc72 100644
+--- a/dlls/crypt32/tests/store.c
++++ b/dlls/crypt32/tests/store.c
+@@ -2189,10 +2189,54 @@ static void testCertRegisterSystemStore(void)
+ 
+ }
+ 
++static void test_inherited_certs(void)
++{
++    static const struct { const WCHAR *name; BOOL inherited; } tests[] =
++    {
++        { L"My", FALSE },
++        { L"Trust", TRUE },
++    };
++    const CERT_CONTEXT *cert, *found;
++    HCERTSTORE machine, user;
++    unsigned int i;
++
++    cert = CertCreateCertificateContext(X509_ASN_ENCODING, bigCert2, sizeof(bigCert2));
++    ok(!!cert, "got %08lx\n", GetLastError());
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context("%s", debugstr_w(tests[i].name));
++        machine = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, tests[i].name);
++        if (!machine || !CertAddCertificateContextToStore(machine, cert, CERT_STORE_ADD_NEW, NULL))
++        {
++            skip("can't write to the stores of the machine, %08lx\n", GetLastError());
++            CertCloseStore(machine, 0);
++            winetest_pop_context();
++            continue;
++        }
++        CertCloseStore(machine, 0);
++
++        user = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, tests[i].name);
++        ok(!!user, "got %08lx\n", GetLastError());
++        found = CertFindCertificateInStore(user, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, cert, NULL);
++        ok(!!found == tests[i].inherited, "got %p\n", found);
++        if (found) CertFreeCertificateContext(found);
++        CertCloseStore(user, 0);
++
++        machine = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, tests[i].name);
++        found = CertFindCertificateInStore(machine, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, cert, NULL);
++        ok(!!found, "got %08lx\n", GetLastError());
++        if (found) CertDeleteCertificateFromStore(found);
++        CertCloseStore(machine, 0);
++        winetest_pop_context();
++    }
++    CertFreeCertificateContext(cert);
++}
++
+ struct EnumSystemStoreInfo
+ {
+     BOOL  goOn;
+     DWORD storeCount;
++    DWORD my, root, ca;
+ };
+ 
+ static BOOL CALLBACK enumSystemStoreCB(const void *systemStore, DWORD dwFlags,
+@@ -2201,6 +2245,9 @@ static BOOL CALLBACK enumSystemStoreCB(const void *systemStore, DWORD dwFlags,
+     struct EnumSystemStoreInfo *info = pvArg;
+ 
+     info->storeCount++;
++    if (!wcsicmp(systemStore, L"My")) info->my++;
++    if (!wcsicmp(systemStore, L"Root")) info->root++;
++    if (!wcsicmp(systemStore, L"CA")) info->ca++;
+     return info->goOn;
+ }
+ 
+@@ -2234,6 +2281,15 @@ static void testCertEnumSystemStore(void)
+     /* There should always be at least My, Root, and CA stores */
+     ok(info.storeCount == 0 || info.storeCount >= 3,
+      "Expected at least 3 stores\n");
++    ok(info.my == 1 && info.root == 1 && info.ca == 1,
++     "got %lu, %lu, %lu\n", info.my, info.root, info.ca);
++    memset(&info, 0, sizeof(info));
++    info.goOn = TRUE;
++    ret = CertEnumSystemStore(CERT_SYSTEM_STORE_CURRENT_USER, NULL, &info,
++     enumSystemStoreCB);
++    ok(ret, "CertEnumSystemStore failed: %08lx\n", GetLastError());
++    ok(info.my == 1 && info.root == 1 && info.ca == 1,
++     "got %lu, %lu, %lu\n", info.my, info.root, info.ca);
+ }
+ 
+ static void testStoreProperty(void)
+@@ -4129,6 +4185,7 @@ START_TEST(store)
+     testCertOpenSystemStore();
+     test_ca_store();
+     testCertEnumSystemStore();
++    test_inherited_certs();
+     testStoreProperty();
+ 
+     testAddSerialized();
+-- 
+2.43.0
+

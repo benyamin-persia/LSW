@@ -4797,6 +4797,222 @@ def test_wininet(d):
                 check(x[3].get('cookie') == 'own=1', 'the cookie is %r' % x[3].get('cookie'))
 
 
+def openssl(*args, stdin=b''):
+    child = subprocess.run(['openssl', *args], input=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+    text = child.stdout.decode('utf-8', 'replace')
+    check(child.returncode == 0, 'openssl %s returned %d and wrote %r' % (' '.join(args), child.returncode, text))
+    return text
+
+
+def test_certificates(d):
+    """Certificates and requests that scripts make with X509Enrollment, and certreq"""
+    if not shutil.which('openssl'):
+        return
+    write(d + '/self.vbs', """
+        Function Create(name): Set Create = CreateObject("X509Enrollment." & name): End Function
+        Sub Save(name, text)
+            With CreateObject("Scripting.FileSystemObject").CreateTextFile("%s\\" & name, True): .Write text: .Close: End With
+        End Sub
+        context = CLng(WScript.Arguments(0))
+        Set name = Create("CX500DistinguishedName")
+        name.Encode "CN=scripts.example.test, O=""Example, Inc."", C=DE", 0
+        WScript.Echo name.Name
+
+        ' the key
+        Set key = Create("CX509PrivateKey")
+        key.ProviderName = WScript.Arguments(1)
+        If WScript.Arguments(2) <> "" Then
+            Set algorithm = Create("CObjectId")
+            algorithm.InitializeFromAlgorithmName 3, 0, 0, WScript.Arguments(2)
+            key.Algorithm = algorithm
+        Else
+            key.KeySpec = 1
+            key.Length = 2048
+        End If
+        key.MachineContext = context = 2
+        key.ExportPolicy = 3
+        key.Create
+        WScript.Echo key.LegacyCsp, key.Opened, Len(key.ContainerName) > 10
+
+        ' the certificate
+        Set usages = Create("CObjectIds")
+        Set oid = Create("CObjectId")
+        oid.InitializeFromValue "1.3.6.1.5.5.7.3.1"
+        WScript.Echo oid.FriendlyName
+        usages.Add oid
+        Set usage = Create("CX509ExtensionEnhancedKeyUsage")
+        usage.InitializeEncode usages
+        Set names = Create("CAlternativeNames")
+        For Each host In Array("scripts.example.test", "*.example.test")
+            Set alt = Create("CAlternativeName")
+            alt.InitializeFromString 3, host
+            names.Add alt
+        Next
+        Set alternative = Create("CX509ExtensionAlternativeNames")
+        alternative.InitializeEncode names
+        Set hash = Create("CObjectId")
+        hash.InitializeFromAlgorithmName 1, 0, 0, "SHA384"
+        Set cert = Create("CX509CertificateRequestCertificate")
+        cert.InitializeFromPrivateKey context, key, ""
+        cert.Subject = name
+        cert.Issuer = name
+        cert.NotBefore = #1/2/2024 3:04:05 AM#
+        cert.NotAfter = #1/2/2055 3:04:05 AM#
+        cert.HashAlgorithm = hash
+        cert.X509Extensions.Add usage
+        cert.X509Extensions.Add alternative
+        cert.Encode
+
+        ' into the store and out of it with its key
+        Set enroll = Create("CX509Enrollment")
+        enroll.CertificateFriendlyName = "made by a script"
+        enroll.InitializeFromRequest cert
+        data = enroll.CreateRequest(0)
+        On Error Resume Next
+        enroll.InstallResponse 0, data, 0, ""
+        WScript.Echo Hex(Err.Number), Err.Description
+        On Error Goto 0
+        enroll.InstallResponse 4, data, 0, ""
+        WScript.Echo enroll.Status.Status, enroll.Certificate(0) = data
+        Save "self.pem", data
+        Save "self.pfx", enroll.CreatePFX("pass word", 0, 1)
+
+        ' the same key again
+        On Error Resume Next
+        Set other = Create("CX509PrivateKey")
+        other.ProviderName = key.ProviderName
+        other.MachineContext = key.MachineContext
+        other.ContainerName = key.ContainerName
+        If WScript.Arguments(2) = "" Then other.KeySpec = 1
+        other.Create
+        WScript.Echo Err.Description
+        Err.Clear
+        other.Open
+        WScript.Echo Err.Number, other.ExportPublicKey().EncodedKey(1) = key.ExportPublicKey().EncodedKey(1)
+        key.Delete
+        WScript.Echo Err.Number
+        other.Close
+        other.Open
+        WScript.Echo Hex(Err.Number)
+    """ % windows(d))
+    cases = [('1', 'Microsoft Enhanced RSA and AES Cryptographic Provider', '', '-1', '2048 bit', 'sha384WithRSAEncryption'),
+             ('2', 'Microsoft RSA SChannel Cryptographic Provider', '', '-1', '2048 bit', 'sha384WithRSAEncryption'),
+             ('1', 'Microsoft Software Key Storage Provider', 'ECDSA_P256', '0', '256 bit', 'ecdsa-with-SHA384')]
+    for context, provider, algorithm, legacy, size, signature in cases:
+        store = ['-user'] if context == '1' else []
+        expect(0, rx(r'^CN=scripts.example.test, O="Example, Inc.", C=DE\n%s -1 -1\nServer Authentication\n'
+                     r'800B0109 CertEnroll::CX509Enrollment::InstallResponse: .+ 0x800b0109 \(-2146762487 CERT_E_UNTRUSTEDROOT\)\n1 -1\n'
+                     r'CertEnroll::CX509PrivateKey::Create: .*0x8009000f \(-2146893809 NTE_EXISTS\)\n0 -1\n0\n80090016\n$' % legacy),
+               'cscript', '//nologo', 'self.vbs', context, provider, algorithm, cwd=d)
+        text = openssl('x509', '-in', d + '/self.pem', '-noout', '-text')
+        for part in (size, 'Signature Algorithm: ' + signature, 'Subject: C = DE, O = "Example, Inc.", CN = scripts.example.test',
+                     'Not Before: Jan  2 03:04:05 2024 GMT', 'Not After : Jan  2 03:04:05 2055 GMT', 'TLS Web Server Authentication',
+                     'DNS:scripts.example.test, DNS:*.example.test', 'X509v3 Subject Key Identifier', 'X509v3 Key Usage: critical'):
+            check(part in text, 'the certificate has no %r: %s' % (part, text))
+        check(openssl('verify', '-CAfile', d + '/self.pem', d + '/self.pem').endswith(': OK\n'), 'the certificate is not valid')
+        pfx = base64.b64decode(open(d + '/self.pfx').read())
+        text = openssl('pkcs12', '-passin', 'pass:pass word', '-nodes', stdin=pfx)
+        check('BEGIN PRIVATE KEY' in text and text.count('BEGIN CERTIFICATE') == 1, 'the PFX has %r' % text)
+        write(d + '/key.pem', text)
+        check(openssl('pkey', '-in', d + '/key.pem', '-pubout') == openssl('x509', '-in', d + '/self.pem', '-noout', '-pubkey'), 'the key is another one')
+        expect(0, rx('Subject: CN=scripts.example.test'), 'certutil', *store, '-store', 'My', 'scripts.example.test')
+        expect(0, None, 'certutil', *store, '-delstore', 'My', 'scripts.example.test')
+        expect(4, None, 'certutil', *store, '-store', 'REQUEST', 'scripts.example.test')
+
+    # a request, and the answer of an authority to it
+    write(d + '/request.inf', '''
+; for a server
+[Version]
+Signature = "$Windows NT$"
+
+[Strings]
+names = "2.5.29.17"
+usages = "2.5.29.37"
+
+[NewRequest]
+Subject = "CN=request.example.test, O=""Example, Inc."""    ; a comment
+Exportable = TRUE
+KeyLength = 2048
+KeySpec = AT_KEYEXCHANGE
+KeyUsage = "CERT_DIGITAL_SIGNATURE_KEY_USAGE | CERT_KEY_ENCIPHERMENT_KEY_USAGE"
+MachineKeySet = {machine}
+ProviderName = "Microsoft RSA SChannel Cryptographic Provider"
+ProviderType = 12
+RequestType = PKCS10
+HashAlgorithm = sha256
+FriendlyName = "Web server"
+SMIME = FALSE
+
+[Extensions]
+%names% = "{{text}}"
+_continue_ = "dns=request.example.test&"
+_continue_ = "ipaddress=10.0.0.1&"
+_continue_ = "email=a@example.test&"
+_continue_ = "dn=CN=x,O=y&"
+_continue_ = "upn=u@example.test&"
+%usages% = "{{text}}1.3.6.1.5.5.7.3.1,"
+_continue_ = "1.3.6.1.5.5.7.3.2"
+2.5.29.19 = "{{text}}ca=0"
+Critical = 2.5.29.19
+
+[RequestAttributes]
+CertificateTemplate = WebServer
+''')
+    template = open(d + '/request.inf').read()
+    openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', d + '/ca.key', '-out', d + '/ca.pem', '-subj', '/CN=LSW test authority',
+            '-days', '1000', '-addext', 'keyUsage=critical,keyCertSign')
+    for machine in False, True:
+        store = [] if machine else ['-user']
+        write(d + '/request.inf', template.format(machine=str(machine)))
+        expect(0, '\nCertReq: Request Created\n', 'certreq', '-new', '-f', 'request.inf', 'request.csr', cwd=d)
+        text = openssl('req', '-in', d + '/request.csr', '-noout', '-verify', '-text')
+        for part in ('self-signature verify OK', 'Subject: O = "Example, Inc.", CN = request.example.test', 'Digital Signature, Key Encipherment',
+                     'DNS:request.example.test, IP Address:10.0.0.1, email:a@example.test, DirName:/O=y/CN=x, othername: UPN::u@example.test',
+                     'TLS Web Server Authentication, TLS Web Client Authentication', 'X509v3 Basic Constraints: critical', 'W.e.b.S.e.r.v.e.r'):
+            check(part in text, 'the request has no %r: %s' % (part, text))
+        openssl('x509', '-req', '-in', d + '/request.csr', '-CA', d + '/ca.pem', '-CAkey', d + '/ca.key', '-CAcreateserial', '-days', '900',
+                '-out', d + '/answer.pem')
+        openssl('crl2pkcs7', '-nocrl', '-certfile', d + '/answer.pem', '-certfile', d + '/ca.pem', '-out', d + '/answer.p7b')
+        expect(10, rx(r'0x800b010a \(-2146762486\)'), 'certreq', '-accept', 'answer.pem', cwd=d)
+        expect(9, rx(r'0x800b0109 \(-2146762487\)'), 'certreq', '-accept', 'answer.p7b', cwd=d)
+        expect(0, None, 'certutil', *store, '-addstore', '-f', 'Root', 'ca.pem', cwd=d)
+        expect(0, rx(r'^Installed Certificate:\n  Serial Number: [0-9a-f]+\n  Subject: CN=request.example.test, O="Example, Inc."\n'), 'certreq', '-accept',
+               'answer.p7b', cwd=d)
+        expect(4, rx(r'0x80092004 \(-2146885628\)'), 'certreq', '-accept', 'answer.pem', cwd=d)
+        expect(0, rx('Subject: CN=request.example.test'), 'certutil', *store, '-store', 'My', 'request.example.test')
+        expect(0, None, 'certutil', *store, '-delstore', 'My', 'request.example.test')
+        for name in 'Root', 'CA':
+            run('certutil', *store, '-delstore', name, 'LSW test authority')
+    expect(80, rx('ERROR_FILE_EXISTS'), 'certreq', '-new', 'request.inf', 'request.csr', cwd=d)
+
+    write(d + '/self.inf', "[NewRequest]\nSubject = CN=inf.example.test,O=LSW\nRequestType = Cert\nKeyAlgorithm = ECDSA_P384\nHashAlgorithm = SHA384\n"
+          "ValidityPeriod = Years\nValidityPeriodUnits = 3\nNotBefore = 1/31/2024 10:00\nKeyUsage = 0x80\n[EnhancedKeyUsageExtension]\nOID = 1.3.6.1.5.5.7.3.3\n")
+    expect(0, rx('^Installed Certificate:\n[^\0]*\n\nCertReq: Certificate Created and Installed\n$'), 'certreq', '-new', 'self.inf', 'self.cer', cwd=d)
+    text = openssl('x509', '-in', d + '/self.cer', '-noout', '-text')
+    for part in 'ecdsa-with-SHA384', '384 bit', 'Not After : Jan 31 10:00:00 2027 GMT', 'Code Signing', 'Subject: O = LSW, CN = inf.example.test':
+        check(part in text, 'the certificate has no %r: %s' % (part, text))
+    expect(0, None, 'certutil', '-user', '-delstore', 'My', 'inf.example.test')
+    write(d + '/bad.inf', '[NewRequest]\nSubject = nothing\n')
+    expect(0x23, rx(r'^\[NewRequest\] Subject = nothing\nCertificate Request Processor: .* 0x80092023'), 'certreq', '-new', 'bad.inf', 'bad.csr', cwd=d)
+    write(d + '/bad.inf', '[NewRequest]\nSubject = CN=a\nRequestType = CMC\n')
+    expect(50, rx(r'ERROR_NOT_SUPPORTED'), 'certreq', '-new', 'bad.inf', 'bad.csr', cwd=d)
+
+    # no authority
+    expect(0xba, rx('RPC_S_SERVER_UNAVAILABLE'), 'certreq', '-submit', '-config', 'nowhere.invalid\\CA', 'request.csr', cwd=d)
+    expect(3, rx('ERROR_NO_MORE_ITEMS'), 'certreq', '-submit', 'request.csr', cwd=d)
+    write(d + '/ask.vbs', """
+        On Error Resume Next
+        Set config = CreateObject("CertificateAuthority.Config")
+        WScript.Echo config.Reset(0), config.Next
+        config.GetConfig 0: WScript.Echo Hex(Err.Number): Err.Clear
+        Set request = CreateObject("CertificateAuthority.Request")
+        WScript.Echo request.GetLastStatus, request.GetRequestId, Err.Number
+        request.Submit 1, "AAAA", "", "nowhere.invalid\\CA": WScript.Echo Hex(Err.Number): Err.Clear    ' the number that VBScript has for it
+        WScript.Echo Hex(request.GetLastStatus), Right(request.GetDispositionMessage, 24)
+    """)
+    expect(0, '0 -1\n80070103\n0 0 0\n1CE\n800706BA 0x800706ba (WIN32: 1722)\n', 'cscript', '//nologo', 'ask.vbs', cwd=d)
+
+
 def main():
     names = sys.argv[2:] or ['choice', 'more', 'tree', 'clip', 'forfiles', 'tzutil', 'lists', 'takeown', 'waitfor', 'sc', 'xcopy', 'powercfg',
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
@@ -4804,7 +5020,7 @@ def main():
                              'bcdedit', 'wmic', 'wmiscripts', 'wmiobjects', 'wmiperf', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
                              'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
-                             'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet', 'mail', 'discs']
+                             'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet', 'mail', 'discs', 'certificates']
     for name in names:
         test = globals()['test_' + name]
         before = failures

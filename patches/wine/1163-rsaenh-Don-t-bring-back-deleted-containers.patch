@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 20:53:37 +0000
+Subject: [PATCH] rsaenh: Don't bring back deleted containers.
+
+A handle that was still open when another one deleted the container wrote
+the keys again when it was closed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/rsaenh/rsaenh.c       | 11 +++++++----
+ dlls/rsaenh/tests/rsaenh.c | 10 ++++++++--
+ 2 files changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/rsaenh/rsaenh.c b/dlls/rsaenh/rsaenh.c
+index a20d4a7c..c1c0fba0 100644
+--- a/dlls/rsaenh/rsaenh.c
++++ b/dlls/rsaenh/rsaenh.c
+@@ -1373,15 +1373,18 @@ static void release_key_container_keys(KEYCONTAINER *pKeyContainer)
+ static void destroy_key_container(OBJECTHDR *pObjectHdr)
+ {
+     KEYCONTAINER *pKeyContainer = (KEYCONTAINER*)pObjectHdr;
++    HKEY hKey;
+ 
+-    if (!(pKeyContainer->dwFlags & CRYPT_VERIFYCONTEXT))
++    /* It exists since the container has been created, except if another handle
++     * has been used to delete it. That must not bring the keys back. */
++    if (!(pKeyContainer->dwFlags & CRYPT_VERIFYCONTEXT) &&
++        open_container_key(pKeyContainer->szName, pKeyContainer->dwFlags, KEY_READ, &hKey))
+     {
++        RegCloseKey(hKey);
+         store_key_container_keys(pKeyContainer);
+         store_key_container_permissions(pKeyContainer);
+-        release_key_container_keys(pKeyContainer);
+     }
+-    else
+-        release_key_container_keys(pKeyContainer);
++    release_key_container_keys(pKeyContainer);
+     free( pKeyContainer );
+ }
+ 
+diff --git a/dlls/rsaenh/tests/rsaenh.c b/dlls/rsaenh/tests/rsaenh.c
+index 26dd3991..c4526162 100644
+--- a/dlls/rsaenh/tests/rsaenh.c
++++ b/dlls/rsaenh/tests/rsaenh.c
+@@ -4232,9 +4232,15 @@ static void test_stored_keys(void)
+         CryptReleaseContext(prov2, 0);
+         CryptDestroyKey(key);
+     }
+-    CryptReleaseContext(prov, 0);
+-    ret = CryptAcquireContextA(&prov, container, NULL, PROV_RSA_FULL, CRYPT_DELETEKEYSET);
++    ret = CryptAcquireContextA(&prov2, container, NULL, PROV_RSA_FULL, CRYPT_DELETEKEYSET);
+     ok(ret, "got %08lx\n", GetLastError());
++
++    /* closing the handle doesn't bring them back */
++    CryptReleaseContext(prov, 0);
++    SetLastError(0xdeadbeef);
++    ret = CryptAcquireContextA(&prov, container, NULL, PROV_RSA_FULL, 0);
++    ok(!ret && GetLastError() == NTE_BAD_KEYSET, "got %d, %08lx\n", ret, GetLastError());
++    if (ret) CryptReleaseContext(prov, 0);
+ }
+ 
+ START_TEST(rsaenh)
+-- 
+2.43.0
+

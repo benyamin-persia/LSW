@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 20:26:59 +0000
+Subject: [PATCH] crypt32: Accept text after quoted values in CertStrToName().
+
+The separator after a quoted value was taken as part of the next key, so that
+"O=\"Test, Inc.\",C=DE" failed. Spaces at the end led to an endless loop.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/crypt32/str.c       | 18 ++++++++++++++----
+ dlls/crypt32/tests/str.c |  4 ++++
+ 2 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/crypt32/str.c b/dlls/crypt32/str.c
+index 2a2f87fc..f0668220 100644
+--- a/dlls/crypt32/str.c
++++ b/dlls/crypt32/str.c
+@@ -622,7 +622,7 @@ static BOOL CRYPT_GetNextValueW(LPCWSTR str, DWORD dwFlags, LPCWSTR separators,
+                 if (*str == '"')
+                 {
+                     if (*(str + 1) != '"')
+-                        token->end = str + 1;
++                        token->end = ++str;
+                     else
+                         str += 2;
+                 }
+@@ -635,6 +635,10 @@ static BOOL CRYPT_GetNextValueW(LPCWSTR str, DWORD dwFlags, LPCWSTR separators,
+                     ret = FALSE;
+                 }
+             }
++            while (iswspace(*str))
++                str++;
++            if (ret && *str && wcschr(separators, *str))
++                *separator_used = *str;
+         }
+         else
+         {
+@@ -803,7 +807,9 @@ BOOL WINAPI CertStrToNameW(DWORD dwCertEncodingType, LPCWSTR pszX500,
+         struct X500TokenW token;
+ 
+         ret = CRYPT_GetNextKeyW(str, &token, ppszError);
+-        if (ret && token.start)
++        if (ret && !token.start)
++            break;
++        if (ret)
+         {
+             PCCRYPT_OID_INFO keyOID;
+ 
+@@ -850,8 +856,12 @@ BOOL WINAPI CertStrToNameW(DWORD dwCertEncodingType, LPCWSTR pszX500,
+                     if (ret)
+                     {
+                         str = token.end;
+-                        /* if token.end points to the separator, skip it */
+-                        if (str && sep_used && *str == sep_used) str++;
++                        /* skip the separator, there may be spaces in front of it after quotes */
++                        if (sep_used)
++                        {
++                            while (*str != sep_used) str++;
++                            str++;
++                        }
+ 
+                         ret = CRYPT_ValueToRDN(dwCertEncodingType, &info,
+                          keyOID, &token, dwStrType, ppszError);
+diff --git a/dlls/crypt32/tests/str.c b/dlls/crypt32/tests/str.c
+index 28a0c1bf..5f45584a 100644
+--- a/dlls/crypt32/tests/str.c
++++ b/dlls/crypt32/tests/str.c
+@@ -775,6 +775,8 @@ static const struct StrToNameA namesA[] = {
+  { "CN=\"#\"", sizeof(encodedHashCN), encodedHashCN },
+  { "CN=\";\"", sizeof(encodedSemiCN), encodedSemiCN },
+  { "CN=dummy,T=test", sizeof(encodedDummyCN), encodedDummyCN },
++ { "CN=\"dummy\",T=\"test\"", sizeof(encodedDummyCN), encodedDummyCN },
++ { "CN=\"dummy\" ; T=\"test\" ", sizeof(encodedDummyCN), encodedDummyCN },
+  { " CN =   Wine Test,T = 123, C = BR", sizeof(encodedFields), encodedFields },
+ };
+ 
+@@ -879,6 +881,8 @@ static const struct StrToNameW namesW[] = {
+  { L"CN=\"#\"", sizeof(encodedHashCN), encodedHashCN },
+  { L"CN=\";\"", sizeof(encodedSemiCN), encodedSemiCN },
+  { L"CN=dummy,T=test", sizeof(encodedDummyCN), encodedDummyCN },
++ { L"CN=\"dummy\",T=\"test\"", sizeof(encodedDummyCN), encodedDummyCN },
++ { L"CN=\"dummy\" ; T=\"test\" ", sizeof(encodedDummyCN), encodedDummyCN },
+  { L" CN =   Wine Test,T = 123, C = BR", sizeof(encodedFields), encodedFields },
+ };
+ 
+-- 
+2.43.0
+

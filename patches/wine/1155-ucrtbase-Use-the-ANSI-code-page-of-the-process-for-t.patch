@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 21:16:50 +0000
+Subject: [PATCH] ucrtbase: Use the ANSI code page of the process for the
+ locale "", and the name "utf8".
+
+setlocale( LC_ALL, "" ) took the code page of the user's locale, so programs
+that ask for UTF-8 in their manifest, such as R, had a different one. The name
+of a locale with UTF-8 ends in "utf8" and not in "65001".
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/msvcrt/locale.c         | 13 ++++++++++++-
+ dlls/ucrtbase/tests/string.c | 30 ++++++++++++++++++++++++++++++
+ 2 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/msvcrt/locale.c b/dlls/msvcrt/locale.c
+index 380571b7..d714942f 100644
+--- a/dlls/msvcrt/locale.c
++++ b/dlls/msvcrt/locale.c
+@@ -413,6 +413,12 @@ BOOL locale_to_sname(const char *locale, unsigned short *codepage, BOOL *sname_m
+     }
+ 
+     /* Obtain code page */
++#if _MSVCR_VER >= 140
++    if (!locale[0]) {
++        /* the manifest of the program can ask for UTF-8 */
++        locale_cp = GetACP();
++    } else
++#endif
+     if (!cp || !cp[1] || !_strnicmp(cp, ".ACP", 4)) {
+         GetLocaleInfoEx(sname, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+                 (WCHAR *)&locale_cp, sizeof(DWORD)/sizeof(WCHAR));
+@@ -557,7 +563,12 @@ static BOOL update_threadlocinfo_category(WCHAR *sname, unsigned short cp,
+         len += GetLocaleInfoEx(sname, LOCALE_SENGCOUNTRY
+                 |LOCALE_NOUSEROVERRIDE, &wbuf[len], ARRAY_SIZE(wbuf) - len);
+         wbuf[len-1] = '.';
+-        swprintf(wbuf+len, ARRAY_SIZE(wbuf) - len,L"%d", cp);
++#if _MSVCR_VER >= 140
++        if (cp == CP_UTF8)
++            wcscpy(wbuf+len, L"utf8");
++        else
++#endif
++            swprintf(wbuf+len, ARRAY_SIZE(wbuf) - len,L"%d", cp);
+         len += wcslen(wbuf+len);
+ 
+         WideCharToMultiByte(cp, 0, wbuf, -1, buf, ARRAY_SIZE(buf), NULL, NULL);
+diff --git a/dlls/ucrtbase/tests/string.c b/dlls/ucrtbase/tests/string.c
+index aded941d..dcfc22b5 100644
+--- a/dlls/ucrtbase/tests/string.c
++++ b/dlls/ucrtbase/tests/string.c
+@@ -27,6 +27,7 @@
+ 
+ #include <windef.h>
+ #include <winbase.h>
++#include <winnls.h>
+ #include "wine/test.h"
+ 
+ #include <math.h>
+@@ -837,6 +838,34 @@ static void test_mbstowcs(void)
+     setlocale(LC_ALL, "C");
+ }
+ 
++static void test_setlocale_codepage(void)
++{
++    static const char *const names[] = { ".UTF8", ".utf-8", "en_US.UTF-8", "ja_JP.Utf-8", ".65001" };
++    char buf[32], *ret, *p;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++    {
++        if (!(ret = setlocale(LC_ALL, names[i])))
++        {
++            win_skip("no UTF-8 locales\n");
++            break;
++        }
++        p = strrchr(ret, '.');
++        ok(p && !strcmp(p, ".utf8"), "%s: got %s\n", names[i], ret);
++        ok(___lc_codepage_func() == CP_UTF8, "%s: got %u\n", names[i], ___lc_codepage_func());
++    }
++
++    ret = setlocale(LC_ALL, "");
++    ok(ret != NULL, "got NULL\n");
++    if (GetACP() == CP_UTF8) strcpy(buf, ".utf8");
++    else sprintf(buf, ".%u", GetACP());
++    p = strrchr(ret, '.');
++    ok(p && !strcmp(p, buf), "got %s, expected %s\n", ret, buf);
++    ok(___lc_codepage_func() == GetACP(), "got %u\n", ___lc_codepage_func());
++    setlocale(LC_ALL, "C");
++}
++
+ START_TEST(string)
+ {
+     ok(_set_invalid_parameter_handler(test_invalid_parameter_handler) == NULL,
+@@ -857,4 +886,5 @@ START_TEST(string)
+     test_strcmp();
+     test__mbsncpy_s();
+     test_mbstowcs();
++    test_setlocale_codepage();
+ }
+-- 
+2.43.0
+

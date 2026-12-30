@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 21:06:42 +0000
+Subject: [PATCH] vbscript: Give TypeName() names for more types.
+
+Arrays of other types than variants are "Byte()" and the like, which scripts
+check for before they use the content of a file or an answer from a server.
+Unknown objects and errors have names, too.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/vbscript/global.c      | 97 +++++++++++++++++++------------------
+ dlls/vbscript/tests/api.vbs | 11 +++++
+ 2 files changed, 61 insertions(+), 47 deletions(-)
+
+diff --git a/dlls/vbscript/global.c b/dlls/vbscript/global.c
+index 28b17c07..b88309a4 100644
+--- a/dlls/vbscript/global.c
++++ b/dlls/vbscript/global.c
+@@ -3420,8 +3420,32 @@ static HRESULT get_object_typeinfo(IDispatch *disp, ITypeInfo **typeinfo)
+     return IDispatch_GetTypeInfo(disp, 0, GetUserDefaultLCID(), typeinfo);
+ }
+ 
++static const WCHAR *get_type_name(VARTYPE vt)
++{
++    switch(vt) {
++    case VT_EMPTY:    return L"Empty";
++    case VT_NULL:     return L"Null";
++    case VT_I2:       return L"Integer";
++    case VT_I4:       return L"Long";
++    case VT_R4:       return L"Single";
++    case VT_R8:       return L"Double";
++    case VT_CY:       return L"Currency";
++    case VT_DATE:     return L"Date";
++    case VT_BSTR:     return L"String";
++    case VT_DISPATCH: return L"Object";
++    case VT_ERROR:    return L"Error";
++    case VT_BOOL:     return L"Boolean";
++    case VT_VARIANT:  return L"Variant";
++    case VT_UNKNOWN:  return L"Unknown";
++    case VT_DECIMAL:  return L"Decimal";
++    case VT_UI1:      return L"Byte";
++    default:          return NULL;
++    }
++}
++
+ static HRESULT Global_TypeName(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, VARIANT *res)
+ {
++    const WCHAR *type_name, *class_name;
+     ITypeInfo *typeinfo;
+     BSTR name = NULL;
+     HRESULT hres;
+@@ -3430,57 +3454,36 @@ static HRESULT Global_TypeName(BuiltinDisp *This, VARIANT *arg, unsigned args_cn
+ 
+     assert(args_cnt == 1);
+ 
+-    if (V_ISARRAY(arg))
+-        return return_string(res, L"Variant()");
++    if (!(type_name = get_type_name(V_VT(arg) & VT_TYPEMASK))) {
++        WARN("arg %s not supported\n", debugstr_variant(arg));
++        return MAKE_VBSERROR(VBSE_INVALID_TYPELIB_VARIABLE);
++    }
++
++    if (V_ISARRAY(arg)) {
++        WCHAR buf[16];
+ 
+-    switch(V_VT(arg)) {
+-        case VT_UI1:
+-            return return_string(res, L"Byte");
+-        case VT_I2:
+-            return return_string(res, L"Integer");
+-        case VT_I4:
+-            return return_string(res, L"Long");
+-        case VT_R4:
+-            return return_string(res, L"Single");
+-        case VT_R8:
+-            return return_string(res, L"Double");
+-        case VT_CY:
+-            return return_string(res, L"Currency");
+-        case VT_DECIMAL:
+-            return return_string(res, L"Decimal");
+-        case VT_DATE:
+-            return return_string(res, L"Date");
+-        case VT_BSTR:
+-            return return_string(res, L"String");
+-        case VT_BOOL:
+-            return return_string(res, L"Boolean");
+-        case VT_EMPTY:
+-            return return_string(res, L"Empty");
+-        case VT_NULL:
+-            return return_string(res, L"Null");
+-        case VT_DISPATCH: {
+-            const WCHAR *class_name;
+-
+-            if (!V_DISPATCH(arg))
+-                return return_string(res, L"Nothing");
+-            if ((class_name = vbdisp_class_name(V_DISPATCH(arg))))
+-                return return_string(res, class_name);
+-            if (SUCCEEDED(get_object_typeinfo(V_DISPATCH(arg), &typeinfo)))
+-            {
+-                hres = ITypeInfo_GetDocumentation(typeinfo, MEMBERID_NIL, &name, NULL, NULL, NULL);
+-                ITypeInfo_Release(typeinfo);
++        swprintf(buf, ARRAY_SIZE(buf), L"%s()", type_name);
++        return return_string(res, buf);
++    }
+ 
+-                if (SUCCEEDED(hres) && name && *name)
+-                    return return_bstr(res, name);
++    if (V_VT(arg) == VT_DISPATCH) {
++        if (!V_DISPATCH(arg))
++            return return_string(res, L"Nothing");
++        if ((class_name = vbdisp_class_name(V_DISPATCH(arg))))
++            return return_string(res, class_name);
++        if (SUCCEEDED(get_object_typeinfo(V_DISPATCH(arg), &typeinfo)))
++        {
++            hres = ITypeInfo_GetDocumentation(typeinfo, MEMBERID_NIL, &name, NULL, NULL, NULL);
++            ITypeInfo_Release(typeinfo);
+ 
+-                SysFreeString(name);
+-            }
+-            return return_string(res, L"Object");
+-        }
+-        default:
+-            FIXME("arg %s not supported\n", debugstr_variant(arg));
+-            return E_NOTIMPL;
++            if (SUCCEEDED(hres) && name && *name)
++                return return_bstr(res, name);
++
++            SysFreeString(name);
+         }
++    }
++
++    return return_string(res, type_name);
+ }
+ 
+ static HRESULT Global_Array(BuiltinDisp *This, VARIANT *arg, unsigned args_cnt, VARIANT *res)
+diff --git a/dlls/vbscript/tests/api.vbs b/dlls/vbscript/tests/api.vbs
+index da648e7d..0d3d5e0c 100644
+--- a/dlls/vbscript/tests/api.vbs
++++ b/dlls/vbscript/tests/api.vbs
+@@ -1813,6 +1813,17 @@ Dim shell
+ Set shell = CreateObject("WScript.Shell")
+ Call ok(TypeName(shell) = "IWshShell3", "TypeName(shell) = " & TypeName(shell))
+ 
++' types that only other objects make
++Call ok(TypeName(dict.[_NewEnum]) = "Unknown", "TypeName(dict.[_NewEnum]) = " & TypeName(dict.[_NewEnum]))
++Dim typeStream
++Set typeStream = CreateObject("ADODB.Stream")
++typeStream.Open
++typeStream.WriteText "text"
++typeStream.Position = 0
++typeStream.Type = 1
++Call ok(TypeName(typeStream.Read) = "Byte()", "TypeName(typeStream.Read) = " & TypeName(typeStream.Read))
++typeStream.Close
++
+ ' TypeName for VBScript class instances
+ Dim emptyClsObj
+ Set emptyClsObj = New EmptyClass
+-- 
+2.43.0
+

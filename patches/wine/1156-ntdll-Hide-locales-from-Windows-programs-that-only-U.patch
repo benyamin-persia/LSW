@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 21:16:50 +0000
+Subject: [PATCH] ntdll: Hide locales from Windows programs that only Unix has.
+
+A variable like LC_CTYPE=C.UTF-8 makes setlocale() fail in programs that look
+at the environment. Child processes still get it for their Unix part.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/unix/env.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index 78e1a72a..05de9cbf 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -341,6 +341,13 @@ static BOOL is_special_env_var( const char *var )
+         STARTS_WITH( var, "SHELL=/" ))
+         return TRUE;
+ 
++    /* Windows has no such locale, and setlocale() fails there */
++    if (STARTS_WITH( var, "LC_" ) || STARTS_WITH( var, "LANG=" ))
++    {
++        const char *value = strchr( var, '=' );
++        if (value && (!strcasecmp( value, "=C.UTF-8" ) || !strcasecmp( value, "=C.utf8" ))) return TRUE;
++    }
++
+     return (STARTS_WITH( var, "PATH=" ) ||
+             STARTS_WITH( var, "PWD=" ) ||
+             STARTS_WITH( var, "HOME=" ) ||
+-- 
+2.43.0
+

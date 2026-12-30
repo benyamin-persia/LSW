@@ -1,0 +1,1258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 20:53:37 +0000
+Subject: [PATCH] certreq: Create and accept certificate requests.
+
+It makes requests and self-signed certificates from .inf files with
+certenroll and installs the answers.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac                 |    1 +
+ programs/certreq/Makefile.in |    7 +
+ programs/certreq/main.c      | 1206 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 1214 insertions(+)
+ create mode 100644 programs/certreq/Makefile.in
+ create mode 100644 programs/certreq/main.c
+
+diff --git a/configure.ac b/configure.ac
+index d40181e2..e434b170 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3751,6 +3751,7 @@ WINE_CONFIG_MAKEFILE(programs/bitsadmin)
+ WINE_CONFIG_MAKEFILE(programs/bootcfg)
+ WINE_CONFIG_MAKEFILE(programs/cabarc)
+ WINE_CONFIG_MAKEFILE(programs/cacls)
++WINE_CONFIG_MAKEFILE(programs/certreq)
+ WINE_CONFIG_MAKEFILE(programs/certutil)
+ WINE_CONFIG_MAKEFILE(programs/change)
+ WINE_CONFIG_MAKEFILE(programs/chcp.com)
+diff --git a/programs/certreq/Makefile.in b/programs/certreq/Makefile.in
+new file mode 100644
+index 00000000..25860da4
+--- /dev/null
++++ b/programs/certreq/Makefile.in
+@@ -0,0 +1,7 @@
++MODULE    = certreq.exe
++IMPORTS   = crypt32 oleaut32 ole32 ntdll
++
++EXTRADLLFLAGS = -mconsole -municode
++
++SOURCES = \
++	main.c
+diff --git a/programs/certreq/main.c b/programs/certreq/main.c
+new file mode 100644
+index 00000000..a73e54a4
+--- /dev/null
++++ b/programs/certreq/main.c
+@@ -0,0 +1,1206 @@
++/*
++ * Create and accept certificate requests
++ *
++ * Copyright 2026 The LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#define COBJMACROS
++
++#include "winsock2.h"
++#include "ws2ipdef.h"
++#include "windef.h"
++#include "winbase.h"
++#include "wincon.h"
++#include "winnls.h"
++#include "initguid.h"
++#include "ole2.h"
++#include "wincrypt.h"
++#include "ip2string.h"
++#include "certcli.h"
++#include "certenroll.h"
++#include "wine/cmdtool.h"
++
++static BOOL force, quiet, binary, user, machine;
++static const WCHAR *ca_config, *ca_attributes;
++
++static const struct { DWORD code; const WCHAR *name; } errors[] =
++{
++    { ERROR_FILE_NOT_FOUND, L"ERROR_FILE_NOT_FOUND" },
++    { ERROR_PATH_NOT_FOUND, L"ERROR_PATH_NOT_FOUND" },
++    { ERROR_ACCESS_DENIED, L"ERROR_ACCESS_DENIED" },
++    { ERROR_INVALID_DATA, L"ERROR_INVALID_DATA" },
++    { ERROR_NOT_SUPPORTED, L"ERROR_NOT_SUPPORTED" },
++    { ERROR_FILE_EXISTS, L"ERROR_FILE_EXISTS" },
++    { ERROR_INVALID_PARAMETER, L"ERROR_INVALID_PARAMETER" },
++    { ERROR_NO_MORE_ITEMS, L"ERROR_NO_MORE_ITEMS" },
++    { RPC_S_SERVER_UNAVAILABLE, L"RPC_S_SERVER_UNAVAILABLE" },
++};
++
++static HRESULT get_last_error(void)
++{
++    DWORD err = GetLastError();
++    return err ? HRESULT_FROM_WIN32( err ) : E_FAIL;
++}
++
++static void print_error( HRESULT hr )
++{
++    const WCHAR *text = get_error_text( hr );
++    unsigned int i;
++
++    /* there's no message for these */
++    if (hr == CRYPT_E_NOT_FOUND) text = L"Cannot find object or property.";
++    else if (hr == CRYPT_E_INVALID_X500_STRING) text = L"The string contains an invalid X500 name attribute key, oid, value or delimiter.";
++    else if (hr == CRYPT_E_UNKNOWN_ALGO) text = L"Unknown cryptographic algorithm.";
++    else if (hr == CERT_E_CHAINING) text = L"A certificate chain could not be built to a trusted root authority.";
++    output( L"Certificate Request Processor: %s 0x%lx", text, hr );
++    if (HRESULT_FACILITY( hr ) == FACILITY_WIN32)
++    {
++        output( L" (WIN32: %u", HRESULT_CODE( hr ) );
++        for (i = 0; i < ARRAY_SIZE(errors); i++) if (errors[i].code == HRESULT_CODE( hr )) output( L" %s", errors[i].name );
++        output( L")\r\n" );
++    }
++    else output( L" (%ld)\r\n", hr );
++}
++
++/* Files */
++
++static HRESULT read_file( const WCHAR *path, BYTE **data, DWORD *size )
++{
++    LARGE_INTEGER length;
++    HRESULT hr = S_OK;
++    HANDLE file;
++
++    *data = NULL;
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
++    if (file == INVALID_HANDLE_VALUE) return get_last_error();
++    if (!GetFileSizeEx( file, &length )) hr = get_last_error();
++    else if (length.QuadPart > 0xffffff) hr = HRESULT_FROM_WIN32( ERROR_FILE_TOO_LARGE );
++    else if (!(*data = malloc( length.QuadPart + 1 ))) hr = E_OUTOFMEMORY;
++    else if (!ReadFile( file, *data, length.QuadPart, size, NULL )) hr = get_last_error();
++    CloseHandle( file );
++    return hr;
++}
++
++static HRESULT read_text( const WCHAR *path, WCHAR **text )
++{
++    UINT cp = CP_ACP, skip = 0;
++    BYTE *data;
++    HRESULT hr;
++    DWORD size;
++    int len;
++
++    *text = NULL;
++    if (SUCCEEDED(hr = read_file( path, &data, &size )))
++    {
++        if (size >= 2 && data[0] == 0xff && data[1] == 0xfe)
++        {
++            size = (size - 2) / sizeof(WCHAR);
++            if ((*text = malloc( (size + 1) * sizeof(WCHAR) )))
++            {
++                memcpy( *text, data + 2, size * sizeof(WCHAR) );
++                (*text)[size] = 0;
++            }
++        }
++        else
++        {
++            if (size >= 3 && !memcmp( data, "\xef\xbb\xbf", 3 ))
++            {
++                cp = CP_UTF8;
++                skip = 3;
++            }
++            len = MultiByteToWideChar( cp, 0, (char *)data + skip, size - skip, NULL, 0 );
++            if ((*text = malloc( (len + 1) * sizeof(WCHAR) )))
++            {
++                MultiByteToWideChar( cp, 0, (char *)data + skip, size - skip, *text, len );
++                (*text)[len] = 0;
++            }
++        }
++        if (!*text) hr = E_OUTOFMEMORY;
++    }
++    free( data );
++    return hr;
++}
++
++/* for the objects: text as it is and everything else as bytes */
++static HRESULT read_encoded( const WCHAR *path, BSTR *ret, EncodingType *encoding )
++{
++    BYTE *data;
++    DWORD size;
++    WCHAR *text;
++    HRESULT hr;
++
++    *ret = NULL;
++    if (SUCCEEDED(hr = read_file( path, &data, &size )))
++    {
++        if (size && data[0] == 0x30)
++        {
++            *encoding = XCN_CRYPT_STRING_BINARY;
++            if (!(*ret = SysAllocStringByteLen( (char *)data, size ))) hr = E_OUTOFMEMORY;
++        }
++        else if (SUCCEEDED(hr = read_text( path, &text )))
++        {
++            *encoding = XCN_CRYPT_STRING_BASE64_ANY;
++            if (!(*ret = SysAllocString( text ))) hr = E_OUTOFMEMORY;
++            free( text );
++        }
++    }
++    free( data );
++    return hr;
++}
++
++static HRESULT write_encoded( const WCHAR *path, BSTR data )
++{
++    DWORD size = SysStringByteLen( data ), count;
++    const void *bytes = data;
++    char *text = NULL;
++    HRESULT hr = S_OK;
++    HANDLE file;
++
++    if (!binary)
++    {
++        size = SysStringLen( data );
++        if (!(text = malloc( size + 1 ))) return E_OUTOFMEMORY;
++        WideCharToMultiByte( CP_ACP, 0, data, -1, text, size + 1, NULL, NULL );
++        bytes = text;
++    }
++    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, force ? CREATE_ALWAYS : CREATE_NEW, 0, NULL );
++    if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS && !quiet)
++    {
++        output( L"%s: ", path );
++        output( L"file exists, use -f to overwrite it.\r\n" );
++        SetLastError( ERROR_FILE_EXISTS );
++    }
++    if (file == INVALID_HANDLE_VALUE) hr = get_last_error();
++    else
++    {
++        if (!WriteFile( file, bytes, size, &count, NULL )) hr = get_last_error();
++        CloseHandle( file );
++    }
++    free( text );
++    return hr;
++}
++
++/* Policy files. They look like those of setup, but lines can be continued with the key _continue_, and nothing
++ * has to be quoted: commas are part of the values. */
++
++struct line
++{
++    WCHAR *section, *key, *value;
++};
++
++static struct line *lines;
++static unsigned int line_count;
++
++static WCHAR *trim( WCHAR *text )
++{
++    WCHAR *end;
++
++    while (iswspace( *text )) text++;
++    for (end = text + wcslen( text ); end > text && iswspace( end[-1] ); end--) ;
++    *end = 0;
++    return text;
++}
++
++static const WCHAR *find_value( const WCHAR *section, const WCHAR *key )
++{
++    unsigned int i;
++
++    for (i = 0; i < line_count; i++)
++        if (!wcsicmp( lines[i].section, section ) && !wcsicmp( lines[i].key, key )) return lines[i].value;
++    return NULL;
++}
++
++/* puts what [Strings] has in place of %names% */
++static WCHAR *substitute( const WCHAR *text )
++{
++    WCHAR *ret = NULL, *tmp, name[256];
++    const WCHAR *end, *value;
++    size_t len = 0, add;
++
++    while (*text)
++    {
++        value = text;
++        add = 1;
++        if (*text == '%' && (end = wcschr( text + 1, '%' )) && end - text <= ARRAY_SIZE(name))
++        {
++            lstrcpynW( name, text + 1, end - text );
++            if (!name[0]) text = end;
++            else if ((value = find_value( L"Strings", name )))
++            {
++                add = wcslen( value );
++                text = end;
++            }
++            else value = text;
++        }
++        text++;
++        if (!(tmp = realloc( ret, (len + add + 1) * sizeof(WCHAR) ))) break;
++        ret = tmp;
++        memcpy( ret + len, value, add * sizeof(WCHAR) );
++        len += add;
++        ret[len] = 0;
++    }
++    return ret ? ret : calloc( 1, sizeof(WCHAR) );
++}
++
++/* takes comments and quotes away, and returns where the value begins */
++static WCHAR *parse_line( WCHAR *line )
++{
++    WCHAR *src, *dst, *end = line, *value = NULL;
++    BOOL quoted = FALSE;
++
++    for (src = dst = line; *src; src++)
++    {
++        if (*src == '"')
++        {
++            if (quoted && src[1] == '"') *dst++ = *src++;
++            else quoted = !quoted;
++        }
++        else if (*src == ';' && !quoted) break;
++        else if (*src == '=' && !quoted && !value)
++        {
++            *dst++ = 0;
++            value = dst;
++        }
++        /* spaces around fields don't count, those in quotes do */
++        else if (iswspace( *src ) && !quoted && value && (dst == value || dst[-1] == ',')) continue;
++        else *dst++ = *src;
++        if (quoted || !iswspace( *src )) end = dst;
++    }
++    *end = 0;
++    return value;
++}
++
++static HRESULT load_policy( const WCHAR *path )
++{
++    WCHAR *text, *line, *next, *value, *section = NULL, *tmp;
++    unsigned int i;
++    HRESULT hr;
++
++    if (FAILED(hr = read_text( path, &text ))) return hr;
++    for (line = text; line; line = next)
++    {
++        if ((next = wcschr( line, '\n' ))) *next++ = 0;
++        line = trim( line );
++        if (*line == '[')
++        {
++            if ((value = wcschr( line, ']' ))) *value = 0;
++            section = trim( line + 1 );
++            continue;
++        }
++        if (!section || !(value = parse_line( line ))) continue;
++        line = trim( line );
++        if (!wcsicmp( line, L"_continue_" ) && line_count && lines[line_count - 1].section == section)
++        {
++            struct line *last = lines + line_count - 1;
++
++            if (!(tmp = realloc( last->value, (wcslen( last->value ) + wcslen( value ) + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++            last->value = wcscat( tmp, value );
++            continue;
++        }
++        if (!(tmp = (WCHAR *)realloc( lines, (line_count + 1) * sizeof(*lines) ))) return E_OUTOFMEMORY;
++        lines = (struct line *)tmp;
++        lines[line_count].section = section;
++        lines[line_count].key = line;
++        if (!(lines[line_count].value = wcsdup( value ))) return E_OUTOFMEMORY;
++        line_count++;
++    }
++    /* the strings can come last */
++    for (i = 0; i < line_count; i++)
++    {
++        if (!wcsicmp( lines[i].section, L"Strings" )) continue;
++        lines[i].key = trim( substitute( lines[i].key ) );
++        value = lines[i].value;
++        if (!(lines[i].value = substitute( value ))) return E_OUTOFMEMORY;
++        free( value );
++    }
++    return S_OK;
++}
++
++static HRESULT bad_value( const WCHAR *section, const WCHAR *key, HRESULT hr )
++{
++    const WCHAR *value = find_value( section, key );
++
++    output( L"[%s] %s = ", section, key );
++    output( L"%s\r\n", value ? value : L"" );
++    return hr;
++}
++
++#define SETTINGS L"NewRequest"
++
++static const WCHAR *get_setting( const WCHAR *key )
++{
++    return find_value( SETTINGS, key );
++}
++
++static BOOL get_flag( const WCHAR *key )
++{
++    const WCHAR *value = get_setting( key );
++
++    return value && (!wcsicmp( value, L"true" ) || !wcsicmp( value, L"yes" ) || !wcsicmp( value, L"on" ) || wcstoul( value, NULL, 0 ));
++}
++
++static const struct { const WCHAR *name; DWORD value; } constants[] =
++{
++    { L"CERT_DIGITAL_SIGNATURE_KEY_USAGE", 0x80 },
++    { L"CERT_NON_REPUDIATION_KEY_USAGE", 0x40 },
++    { L"CERT_KEY_ENCIPHERMENT_KEY_USAGE", 0x20 },
++    { L"CERT_DATA_ENCIPHERMENT_KEY_USAGE", 0x10 },
++    { L"CERT_KEY_AGREEMENT_KEY_USAGE", 0x08 },
++    { L"CERT_KEY_CERT_SIGN_KEY_USAGE", 0x04 },
++    { L"CERT_OFFLINE_CRL_SIGN_KEY_USAGE", 0x02 },
++    { L"CERT_CRL_SIGN_KEY_USAGE", 0x02 },
++    { L"CERT_ENCIPHER_ONLY_KEY_USAGE", 0x01 },
++    { L"CERT_DECIPHER_ONLY_KEY_USAGE", 0x8000 },
++    { L"NCRYPT_ALLOW_DECRYPT_FLAG", 1 },
++    { L"NCRYPT_ALLOW_SIGNING_FLAG", 2 },
++    { L"NCRYPT_ALLOW_KEY_AGREEMENT_FLAG", 4 },
++    { L"NCRYPT_ALLOW_ALL_USAGES", 0xffffff },
++    { L"NCRYPT_UI_NO_PROTECTION_FLAG", 0 },
++    { L"NCRYPT_UI_PROTECT_KEY_FLAG", 1 },
++    { L"NCRYPT_UI_FORCE_HIGH_PROTECTION_FLAG", 2 },
++    { L"AT_NONE", 0 },
++    { L"AT_KEYEXCHANGE", 1 },
++    { L"AT_SIGNATURE", 2 },
++    { L"PKCS10", 1 },
++    { L"PKCS7", 2 },
++    { L"CMC", 3 },
++    { L"Cert", 4 },
++    { L"CERT_NAME_STR_NONE", 0 },
++    { L"CERT_OID_NAME_STR", 2 },
++    { L"CERT_X500_NAME_STR", 3 },
++    { L"CERT_NAME_STR_SEMICOLON_FLAG", XCN_CERT_NAME_STR_SEMICOLON_FLAG },
++    { L"CERT_NAME_STR_NO_PLUS_FLAG", XCN_CERT_NAME_STR_NO_PLUS_FLAG },
++    { L"CERT_NAME_STR_NO_QUOTING_FLAG", XCN_CERT_NAME_STR_NO_QUOTING_FLAG },
++    { L"CERT_NAME_STR_CRLF_FLAG", XCN_CERT_NAME_STR_CRLF_FLAG },
++    { L"CERT_NAME_STR_COMMA_FLAG", XCN_CERT_NAME_STR_COMMA_FLAG },
++    { L"CERT_NAME_STR_REVERSE_FLAG", XCN_CERT_NAME_STR_REVERSE_FLAG },
++    { L"CERT_NAME_STR_FORWARD_FLAG", XCN_CERT_NAME_STR_FORWARD_FLAG },
++    { L"CERT_NAME_STR_DISABLE_IE4_UTF8_FLAG", XCN_CERT_NAME_STR_DISABLE_IE4_UTF8_FLAG },
++    { L"CERT_NAME_STR_ENABLE_T61_UNICODE_FLAG", XCN_CERT_NAME_STR_ENABLE_T61_UNICODE_FLAG },
++    { L"CERT_NAME_STR_ENABLE_UTF8_UNICODE_FLAG", XCN_CERT_NAME_STR_ENABLE_UTF8_UNICODE_FLAG },
++    { L"CERT_NAME_STR_FORCE_UTF8_DIR_STR_FLAG", XCN_CERT_NAME_STR_FORCE_UTF8_DIR_STR_FLAG },
++};
++
++/* numbers and names, with | between them; nothing is changed if the setting isn't there */
++static HRESULT get_number( const WCHAR *key, DWORD *ret )
++{
++    const WCHAR *value = get_setting( key );
++    WCHAR *copy, *item, *context, *end;
++    HRESULT hr = S_OK;
++    DWORD number = 0;
++    unsigned int i;
++
++    if (!value) return S_OK;
++    if (!(copy = wcsdup( value ))) return E_OUTOFMEMORY;
++    for (item = wcstok_s( copy, L"|", &context ); item && SUCCEEDED(hr); item = wcstok_s( NULL, L"|", &context ))
++    {
++        item = trim( item );
++        for (i = 0; i < ARRAY_SIZE(constants); i++) if (!wcsicmp( item, constants[i].name )) break;
++        if (i < ARRAY_SIZE(constants)) number |= constants[i].value;
++        else
++        {
++            number |= wcstoul( item, &end, 0 );
++            if (end == item || *end) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
++        }
++    }
++    free( copy );
++    if (FAILED(hr)) return bad_value( SETTINGS, key, hr );
++    *ret = number;
++    return S_OK;
++}
++
++/* Objects */
++
++static void *create( const CLSID *clsid, const IID *iid )
++{
++    void *obj = NULL;
++    HRESULT hr = CoCreateInstance( clsid, NULL, CLSCTX_INPROC_SERVER, iid, &obj );
++
++    if (FAILED(hr))
++    {
++        print_error( hr );
++        exit( hr );
++    }
++    return obj;
++}
++
++#define CREATE( class, iface ) create( &CLSID_##class, &IID_##iface )
++
++static HRESULT create_oid( const WCHAR *value, IObjectId **ret )
++{
++    BSTR str = SysAllocString( value );
++    HRESULT hr;
++
++    *ret = CREATE( CObjectId, IObjectId );
++    hr = IObjectId_InitializeFromValue( *ret, str );
++    SysFreeString( str );
++    return hr;
++}
++
++static HRESULT create_algorithm( const WCHAR *name, ObjectIdGroupId group, IObjectId **ret )
++{
++    BSTR str;
++    HRESULT hr;
++
++    if (iswdigit( name[0] )) return create_oid( name, ret );
++    str = SysAllocString( name );
++    *ret = CREATE( CObjectId, IObjectId );
++    hr = IObjectId_InitializeFromAlgorithmName( *ret, group, XCN_CRYPT_OID_INFO_PUBKEY_ANY, AlgorithmFlagsNone, str );
++    SysFreeString( str );
++    return hr;
++}
++
++static HRESULT create_name( const WCHAR *text, DWORD flags, IX500DistinguishedName **ret )
++{
++    BSTR str = SysAllocString( text );
++    HRESULT hr;
++
++    *ret = CREATE( CX500DistinguishedName, IX500DistinguishedName );
++    hr = IX500DistinguishedName_Encode( *ret, str, flags );
++    SysFreeString( str );
++    return hr;
++}
++
++static HRESULT create_key( IX509PrivateKey **ret )
++{
++    DWORD type = 0, spec = 0, length = 0, usage = 0, protection = 0;
++    const WCHAR *value;
++    IX509PrivateKey *key;
++    IObjectId *oid;
++    HRESULT hr;
++    BSTR str;
++
++    if (FAILED(hr = get_number( L"ProviderType", &type )) || FAILED(hr = get_number( L"KeySpec", &spec )) ||
++        FAILED(hr = get_number( L"KeyLength", &length )) || FAILED(hr = get_number( L"KeyUsageProperty", &usage )) ||
++        FAILED(hr = get_number( L"KeyProtection", &protection ))) return hr;
++
++    *ret = key = CREATE( CX509PrivateKey, IX509PrivateKey );
++    IX509PrivateKey_put_MachineContext( key, machine ? VARIANT_TRUE : VARIANT_FALSE );
++    if (quiet || get_flag( L"Silent" )) IX509PrivateKey_put_Silent( key, VARIANT_TRUE );
++
++    if ((value = get_setting( L"KeyAlgorithm" )))
++    {
++        if (FAILED(hr = create_algorithm( value, XCN_CRYPT_PUBKEY_ALG_OID_GROUP_ID, &oid )))
++            return bad_value( SETTINGS, L"KeyAlgorithm", hr );
++        hr = IX509PrivateKey_put_Algorithm( key, oid );
++        IObjectId_Release( oid );
++        if (FAILED(hr)) return hr;
++    }
++    /* the older providers only know RSA */
++    if (value && wcsicmp( value, L"RSA" ) && !get_setting( L"ProviderName" )) value = L"Microsoft Software Key Storage Provider";
++    else value = get_setting( L"ProviderName" );
++    if (value)
++    {
++        str = SysAllocString( value );
++        hr = IX509PrivateKey_put_ProviderName( key, str );
++        SysFreeString( str );
++        if (FAILED(hr)) return bad_value( SETTINGS, L"ProviderName", hr );
++    }
++    if (type && FAILED(hr = IX509PrivateKey_put_ProviderType( key, type ))) return hr;
++    if (get_setting( L"KeySpec" ) && FAILED(hr = IX509PrivateKey_put_KeySpec( key, spec ))) return hr;
++    if (length && FAILED(hr = IX509PrivateKey_put_Length( key, length ))) return hr;
++    if (usage && FAILED(hr = IX509PrivateKey_put_KeyUsage( key, usage ))) return hr;
++    if (protection && FAILED(hr = IX509PrivateKey_put_KeyProtection( key, protection ))) return hr;
++    if (get_flag( L"Exportable" ))
++        hr = IX509PrivateKey_put_ExportPolicy( key, XCN_NCRYPT_ALLOW_EXPORT_FLAG | XCN_NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG );
++    else if (get_flag( L"ExportableEncrypted" ))
++        hr = IX509PrivateKey_put_ExportPolicy( key, XCN_NCRYPT_ALLOW_EXPORT_FLAG );
++    if (FAILED(hr)) return hr;
++    if ((value = get_setting( L"SecurityDescriptor" )))
++    {
++        str = SysAllocString( value );
++        hr = IX509PrivateKey_put_SecurityDescriptor( key, str );
++        SysFreeString( str );
++        if (FAILED(hr)) return bad_value( SETTINGS, L"SecurityDescriptor", hr );
++    }
++    if ((value = get_setting( L"KeyContainer" )))
++    {
++        str = SysAllocString( value );
++        hr = IX509PrivateKey_put_ContainerName( key, str );
++        SysFreeString( str );
++        if (FAILED(hr)) return hr;
++    }
++    return get_flag( L"UseExistingKeySet" ) ? IX509PrivateKey_Open( key ) : IX509PrivateKey_Create( key );
++}
++
++/* Extensions */
++
++static HRESULT convert( const WCHAR *text, DWORD format, BSTR *ret )
++{
++    DWORD size;
++
++    *ret = NULL;
++    if (!CryptStringToBinaryW( text, 0, format, NULL, &size, NULL, NULL )) return get_last_error();
++    if (!(*ret = SysAllocStringByteLen( NULL, size ))) return E_OUTOFMEMORY;
++    if (CryptStringToBinaryW( text, 0, format, (BYTE *)*ret, &size, NULL, NULL )) return S_OK;
++    SysFreeString( *ret );
++    *ret = NULL;
++    return get_last_error();
++}
++
++/* {octet}{hex}00 01, {asn}BASE64= and so on; what is only text if there is no other sign of it */
++static HRESULT parse_data( const WCHAR *text, BOOL is_text, BSTR *ret )
++{
++    static const struct { const WCHAR *name; BYTE tag; DWORD format; } types[] =
++    {
++        { L"{utf8}", 0x0c, 0 }, { L"{octet}", 0x04, CRYPT_STRING_BASE64_ANY }, { L"{asn}", 0, CRYPT_STRING_BASE64_ANY },
++        { L"{hex}", 0, CRYPT_STRING_HEX_ANY }, { L"{base64}", 0, CRYPT_STRING_BASE64_ANY }, { L"{text}", 0, 0 },
++    };
++    DWORD format = is_text ? 0 : CRYPT_STRING_BASE64_ANY, size, len, i;
++    BYTE tag = is_text ? 0x0c : 0;
++    HRESULT hr = S_OK;
++    BSTR data;
++
++    while (*text == '{')
++    {
++        for (i = 0; i < ARRAY_SIZE(types); i++)
++        {
++            len = wcslen( types[i].name );
++            if (!wcsnicmp( text, types[i].name, len )) break;
++        }
++        if (i == ARRAY_SIZE(types)) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
++        if (types[i].tag) tag = types[i].tag;
++        else if (is_text && tag != 0x04) tag = 0;
++        format = types[i].format;
++        text += len;
++        is_text = FALSE;
++    }
++    if (!format)
++    {
++        size = WideCharToMultiByte( CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL ) - 1;
++        if (!(data = SysAllocStringByteLen( NULL, size ))) return E_OUTOFMEMORY;
++        WideCharToMultiByte( CP_UTF8, 0, text, -1, (char *)data, size, NULL, NULL );
++    }
++    else if (FAILED(hr = convert( text, format, &data ))) return hr;
++
++    if (tag)
++    {
++        BYTE header[6] = { tag };
++        BSTR raw = data;
++
++        /* the length has one byte, or their number comes first */
++        size = SysStringByteLen( raw );
++        for (len = size, i = 0; len; len >>= 8) i++;
++        if (size < 0x80) len = 1, header[1] = size;
++        else for (header[1] = 0x80 | i, len = 1; i; i--) header[++len] = size >> (8 * (i - 1));
++        if ((data = SysAllocStringByteLen( NULL, 1 + len + size )))
++        {
++            memcpy( data, header, 1 + len );
++            memcpy( (BYTE *)data + 1 + len, raw, size );
++        }
++        SysFreeString( raw );
++    }
++    if (!data) return E_OUTOFMEMORY;
++    *ret = data;
++    return S_OK;
++}
++
++static HRESULT add_alternative_name( IAlternativeNames *names, WCHAR *text )
++{
++    static const struct { const WCHAR *name; AlternativeNameType type; } types[] =
++    {
++        { L"dns", XCN_CERT_ALT_NAME_DNS_NAME },
++        { L"email", XCN_CERT_ALT_NAME_RFC822_NAME },
++        { L"upn", XCN_CERT_ALT_NAME_USER_PRINCIPLE_NAME },
++        { L"url", XCN_CERT_ALT_NAME_URL },
++        { L"ipaddress", XCN_CERT_ALT_NAME_IP_ADDRESS },
++        { L"ip address", XCN_CERT_ALT_NAME_IP_ADDRESS },
++        { L"registeredid", XCN_CERT_ALT_NAME_REGISTERED_ID },
++        { L"oid", XCN_CERT_ALT_NAME_REGISTERED_ID },
++        { L"directoryname", XCN_CERT_ALT_NAME_DIRECTORY_NAME },
++        { L"dn", XCN_CERT_ALT_NAME_DIRECTORY_NAME },
++        { L"guid", XCN_CERT_ALT_NAME_GUID },
++    };
++    IAlternativeName *name;
++    IX500DistinguishedName *dn;
++    IObjectId *oid;
++    IN6_ADDR addr6;
++    const WCHAR *end;
++    BYTE addr[4];
++    WCHAR *value;
++    unsigned int i;
++    BSTR str = NULL;
++    HRESULT hr;
++    GUID guid;
++
++    if (!(value = wcschr( text, '=' ))) return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
++    *value++ = 0;
++    text = trim( text );
++    value = trim( value );
++    name = CREATE( CAlternativeName, IAlternativeName );
++    for (i = 0; i < ARRAY_SIZE(types); i++) if (!wcsicmp( text, types[i].name )) break;
++    if (i == ARRAY_SIZE(types))
++    {
++        if (SUCCEEDED(hr = parse_data( value, TRUE, &str )))
++        {
++            hr = create_oid( text, &oid );
++            if (SUCCEEDED(hr)) hr = IAlternativeName_InitializeFromOtherName( name, oid, XCN_CRYPT_STRING_BINARY, str, VARIANT_FALSE );
++            IObjectId_Release( oid );
++        }
++    }
++    else switch (types[i].type)
++    {
++    case XCN_CERT_ALT_NAME_IP_ADDRESS:
++        if (!RtlIpv4StringToAddressW( value, TRUE, &end, (IN_ADDR *)addr ) && !*end) str = SysAllocStringByteLen( (char *)addr, 4 );
++        else if (!RtlIpv6StringToAddressW( value, &end, &addr6 ) && !*end) str = SysAllocStringByteLen( (char *)&addr6, 16 );
++        hr = str ? IAlternativeName_InitializeFromRawData( name, types[i].type, XCN_CRYPT_STRING_BINARY, str )
++                 : HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
++        break;
++    case XCN_CERT_ALT_NAME_DIRECTORY_NAME:
++        if (SUCCEEDED(hr = create_name( value, 0, &dn )) &&
++            SUCCEEDED(hr = IX500DistinguishedName_get_EncodedName( dn, XCN_CRYPT_STRING_BINARY, &str )))
++            hr = IAlternativeName_InitializeFromRawData( name, types[i].type, XCN_CRYPT_STRING_BINARY, str );
++        IX500DistinguishedName_Release( dn );
++        break;
++    case XCN_CERT_ALT_NAME_GUID:
++        if (FAILED(hr = CLSIDFromString( value, &guid ))) break;
++        str = SysAllocStringByteLen( (char *)&guid, sizeof(guid) );
++        hr = IAlternativeName_InitializeFromRawData( name, types[i].type, XCN_CRYPT_STRING_BINARY, str );
++        break;
++    default:
++        str = SysAllocString( value );
++        hr = IAlternativeName_InitializeFromString( name, types[i].type, str );
++        break;
++    }
++    SysFreeString( str );
++    if (SUCCEEDED(hr)) hr = IAlternativeNames_Add( names, name );
++    IAlternativeName_Release( name );
++    return hr;
++}
++
++static HRESULT create_alternative_names( WCHAR *text, IX509Extension **ret )
++{
++    IX509ExtensionAlternativeNames *ext;
++    IAlternativeNames *names = CREATE( CAlternativeNames, IAlternativeNames );
++    WCHAR *item, *context;
++    HRESULT hr = S_OK;
++
++    for (item = wcstok_s( text, L"&", &context ); item && SUCCEEDED(hr); item = wcstok_s( NULL, L"&", &context ))
++        if (*(item = trim( item ))) hr = add_alternative_name( names, item );
++    if (SUCCEEDED(hr))
++    {
++        ext = CREATE( CX509ExtensionAlternativeNames, IX509ExtensionAlternativeNames );
++        hr = IX509ExtensionAlternativeNames_InitializeEncode( ext, names );
++        *ret = (IX509Extension *)ext;
++    }
++    IAlternativeNames_Release( names );
++    return hr;
++}
++
++static HRESULT add_oids( IObjectIds *oids, WCHAR *text )
++{
++    WCHAR *item, *context;
++    IObjectId *oid;
++    HRESULT hr = S_OK;
++
++    for (item = wcstok_s( text, L",&", &context ); item && SUCCEEDED(hr); item = wcstok_s( NULL, L",&", &context ))
++    {
++        if (!*(item = trim( item ))) continue;
++        if (!wcsnicmp( item, L"oid=", 4 )) item += 4;
++        hr = create_oid( item, &oid );
++        if (SUCCEEDED(hr)) hr = IObjectIds_Add( oids, oid );
++        IObjectId_Release( oid );
++    }
++    return hr;
++}
++
++static HRESULT create_basic_constraints( WCHAR *text, IX509Extension **ret )
++{
++    IX509ExtensionBasicConstraints *ext;
++    VARIANT_BOOL ca = VARIANT_FALSE;
++    LONG length = -1;
++    const WCHAR *p;
++
++    wcslwr( text );
++    if ((p = wcsstr( text, L"ca=" ))) ca = p[3] == '1' || p[3] == 't' ? VARIANT_TRUE : VARIANT_FALSE;
++    if ((p = wcsstr( text, L"pathlength=" ))) length = wcstol( p + 11, NULL, 0 );
++    ext = CREATE( CX509ExtensionBasicConstraints, IX509ExtensionBasicConstraints );
++    *ret = (IX509Extension *)ext;
++    return IX509ExtensionBasicConstraints_InitializeEncode( ext, ca, length );
++}
++
++static BOOL is_critical( const WCHAR *oid )
++{
++    const WCHAR *value = find_value( L"Extensions", L"Critical" ), *p = value;
++    size_t len = wcslen( oid );
++
++    while (p && (p = wcsstr( p, oid )))
++    {
++        if ((p == value || wcschr( L", ", p[-1] )) && (!p[len] || wcschr( L", ", p[len] ))) return TRUE;
++        p++;
++    }
++    return FALSE;
++}
++
++static HRESULT add_extension( IX509Extensions *exts, IX509Extension *ext, BOOL critical )
++{
++    HRESULT hr = S_OK;
++
++    if (critical) hr = IX509Extension_put_Critical( ext, VARIANT_TRUE );
++    if (SUCCEEDED(hr)) hr = IX509Extensions_Add( exts, ext );
++    IX509Extension_Release( ext );
++    return hr;
++}
++
++static HRESULT add_extensions( IX509Extensions *exts )
++{
++    IObjectIds *usages = CREATE( CObjectIds, IObjectIds );
++    BOOL usages_critical = FALSE;
++    const WCHAR *value;
++    IX509Extension *ext;
++    IObjectId *oid;
++    HRESULT hr = S_OK;
++    unsigned int i;
++    DWORD usage = 0;
++    LONG count;
++    BSTR str;
++
++    if (get_setting( L"KeyUsage" ))
++    {
++        IX509ExtensionKeyUsage *ku = CREATE( CX509ExtensionKeyUsage, IX509ExtensionKeyUsage );
++
++        if (FAILED(hr = get_number( L"KeyUsage", &usage ))) return hr;
++        if (FAILED(hr = IX509ExtensionKeyUsage_InitializeEncode( ku, usage ))) return hr;
++        if (FAILED(hr = add_extension( exts, (IX509Extension *)ku, TRUE ))) return hr;
++    }
++    if ((value = find_value( L"RequestAttributes", L"CertificateTemplate" )))
++    {
++        IX509ExtensionTemplateName *template = CREATE( CX509ExtensionTemplateName, IX509ExtensionTemplateName );
++
++        str = SysAllocString( value );
++        hr = IX509ExtensionTemplateName_InitializeEncode( template, str );
++        SysFreeString( str );
++        if (FAILED(hr) || FAILED(hr = add_extension( exts, (IX509Extension *)template, FALSE ))) return hr;
++    }
++
++    for (i = 0; i < line_count && SUCCEEDED(hr); i++)
++    {
++        WCHAR *key = lines[i].key, *copy;
++        BOOL extensions = !wcsicmp( lines[i].section, L"Extensions" );
++
++        if (!extensions && wcsicmp( lines[i].section, L"EnhancedKeyUsageExtension" )) continue;
++        if (!wcsicmp( key, L"Critical" )) continue;
++        if (!(copy = wcsdup( lines[i].value ))) return E_OUTOFMEMORY;
++        ext = NULL;
++        if (!wcsicmp( key, L"OID" )) hr = add_oids( usages, copy );
++        else if (!extensions || !iswdigit( key[0] )) hr = HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
++        else if (!wcsnicmp( copy, L"{text}", 6 ) && !wcscmp( key, L"2.5.29.37" ))
++        {
++            hr = add_oids( usages, copy + 6 );
++            usages_critical = is_critical( key );
++        }
++        else if (!wcsnicmp( copy, L"{text}", 6 ) && !wcscmp( key, L"2.5.29.17" )) hr = create_alternative_names( copy + 6, &ext );
++        else if (!wcsnicmp( copy, L"{text}", 6 ) && !wcscmp( key, L"2.5.29.19" )) hr = create_basic_constraints( copy + 6, &ext );
++        else if (!wcsnicmp( copy, L"{text}", 6 )) hr = HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
++        else if (SUCCEEDED(hr = parse_data( copy, FALSE, &str )))
++        {
++            ext = CREATE( CX509Extension, IX509Extension );
++            hr = create_oid( key, &oid );
++            if (SUCCEEDED(hr)) hr = IX509Extension_Initialize( ext, oid, XCN_CRYPT_STRING_BINARY, str );
++            IObjectId_Release( oid );
++            SysFreeString( str );
++        }
++        if (SUCCEEDED(hr) && ext) hr = add_extension( exts, ext, is_critical( key ) );
++        if (FAILED(hr)) bad_value( lines[i].section, key, hr );
++        free( copy );
++    }
++
++    if (SUCCEEDED(hr) && SUCCEEDED(hr = IObjectIds_get_Count( usages, &count )) && count)
++    {
++        IX509ExtensionEnhancedKeyUsage *eku = CREATE( CX509ExtensionEnhancedKeyUsage, IX509ExtensionEnhancedKeyUsage );
++
++        if (SUCCEEDED(hr = IX509ExtensionEnhancedKeyUsage_InitializeEncode( eku, usages )))
++            hr = add_extension( exts, (IX509Extension *)eku, usages_critical );
++    }
++    IObjectIds_Release( usages );
++    return hr;
++}
++
++static HRESULT set_validity( IX509CertificateRequestCertificate *cert )
++{
++    static const struct { const WCHAR *name; int months, seconds; } periods[] =
++    {
++        { L"Years", 12 }, { L"Months", 1 }, { L"Weeks", 0, 7 * 86400 }, { L"Days", 0, 86400 }, { L"Hours", 0, 3600 },
++        { L"Minutes", 0, 60 }, { L"Seconds", 0, 1 },
++    };
++    const WCHAR *before = get_setting( L"NotBefore" ), *after = get_setting( L"NotAfter" ), *period = get_setting( L"ValidityPeriod" );
++    unsigned int i, len, month;
++    DWORD units = 1;
++    SYSTEMTIME time;
++    HRESULT hr;
++    DATE date;
++
++    if (before)
++    {
++        if (FAILED(hr = VarDateFromStr( before, LOCALE_USER_DEFAULT, 0, &date ))) return bad_value( SETTINGS, L"NotBefore", hr );
++        if (FAILED(hr = IX509CertificateRequestCertificate_put_NotBefore( cert, date ))) return hr;
++    }
++    if (after)
++    {
++        if (FAILED(hr = VarDateFromStr( after, LOCALE_USER_DEFAULT, 0, &date ))) return bad_value( SETTINGS, L"NotAfter", hr );
++        return IX509CertificateRequestCertificate_put_NotAfter( cert, date );
++    }
++    if (!period && !get_setting( L"ValidityPeriodUnits" )) return S_OK;
++    if (FAILED(hr = get_number( L"ValidityPeriodUnits", &units ))) return hr;
++    if (!period) period = L"Years";
++    len = wcslen( period );
++    for (i = 0; i < ARRAY_SIZE(periods); i++)
++        if (!wcsicmp( period, periods[i].name ) || (len == wcslen( periods[i].name ) - 1 && !wcsnicmp( period, periods[i].name, len ))) break;
++    if (i == ARRAY_SIZE(periods)) return bad_value( SETTINGS, L"ValidityPeriod", HRESULT_FROM_WIN32( ERROR_INVALID_DATA ) );
++
++    if (FAILED(hr = IX509CertificateRequestCertificate_get_NotBefore( cert, &date ))) return hr;
++    if (periods[i].months)
++    {
++        VariantTimeToSystemTime( date, &time );
++        month = time.wMonth - 1 + min( units, 120000 ) * periods[i].months;
++        time.wYear += month / 12;
++        time.wMonth = month % 12 + 1;
++        /* the 31st of a shorter month */
++        while (!SystemTimeToVariantTime( &time, &date )) if (!--time.wDay) return E_INVALIDARG;
++    }
++    else date += (double)units * periods[i].seconds / 86400;
++    return IX509CertificateRequestCertificate_put_NotAfter( cert, date );
++}
++
++static void print_certificate( BSTR data )
++{
++    const CERT_CONTEXT *cert = CertCreateCertificateContext( X509_ASN_ENCODING, (BYTE *)data, SysStringByteLen( data ) );
++    WCHAR text[1024], date[64], time[64];
++    SYSTEMTIME st;
++    FILETIME ft;
++    DWORD size, i;
++    BYTE hash[20];
++
++    if (!cert) return;
++    output( L"Installed Certificate:\r\n  Serial Number: " );
++    for (i = cert->pCertInfo->SerialNumber.cbData; i; i--) output( L"%02x", cert->pCertInfo->SerialNumber.pbData[i - 1] );
++    CertNameToStrW( X509_ASN_ENCODING, &cert->pCertInfo->Subject, CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG, text, ARRAY_SIZE(text) );
++    output( L"\r\n  Subject: %s\r\n", text );
++    for (i = 0; i < 2; i++)
++    {
++        FileTimeToLocalFileTime( i ? &cert->pCertInfo->NotAfter : &cert->pCertInfo->NotBefore, &ft );
++        FileTimeToSystemTime( &ft, &st );
++        GetDateFormatW( LOCALE_USER_DEFAULT, DATE_SHORTDATE, &st, NULL, date, ARRAY_SIZE(date) );
++        GetTimeFormatW( LOCALE_USER_DEFAULT, TIME_NOSECONDS, &st, NULL, time, ARRAY_SIZE(time) );
++        output( L"  %s: ", i ? L"NotAfter" : L"NotBefore" );
++        output( L"%s ", date );
++        output( L"%s\r\n", time );
++    }
++    size = sizeof(hash);
++    if (CertGetCertificateContextProperty( cert, CERT_HASH_PROP_ID, hash, &size ))
++    {
++        output( L"  Thumbprint: " );
++        for (i = 0; i < size; i++) output( L"%02x", hash[i] );
++        output( L"\r\n" );
++    }
++    CertFreeCertificateContext( cert );
++}
++
++/* -new */
++
++static HRESULT new_request( int argc, WCHAR *argv[] )
++{
++    static const WCHAR * const unsupported[] = { L"RenewalCert", L"RequesterName", L"PrivateKeyArchive" };
++    DWORD type = TypePkcs10, name_flags = 0;
++    IX509CertificateRequestPkcs10 *request;
++    X509CertificateEnrollmentContext context;
++    IX500DistinguishedName *name;
++    IX509Extensions *exts;
++    IX509Enrollment *enroll;
++    IX509PrivateKey *key;
++    const WCHAR *value;
++    IObjectId *oid;
++    unsigned int i;
++    BSTR str, data;
++    HRESULT hr;
++
++    if (FAILED(hr = load_policy( argv[0] ))) return hr;
++    for (i = 0; i < line_count; i++) if (!wcsicmp( lines[i].section, SETTINGS )) break;
++    if (i == line_count)
++    {
++        output( L"%s: ", argv[0] );
++        output( L"[NewRequest] is missing.\r\n" );
++        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
++    }
++    if (get_flag( L"MachineKeySet" ))
++    {
++        if (user) return bad_value( SETTINGS, L"MachineKeySet", E_INVALIDARG );
++        machine = TRUE;
++    }
++    context = machine ? ContextMachine : ContextUser;
++    if (FAILED(hr = get_number( L"RequestType", &type )) || FAILED(hr = get_number( L"X500NameFlags", &name_flags ))) return hr;
++    if (type != TypePkcs10 && type != TypeCertificate)
++        return bad_value( SETTINGS, L"RequestType", HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED ) );
++    for (i = 0; i < ARRAY_SIZE(unsupported); i++)
++        if (get_setting( unsupported[i] ) && wcsicmp( get_setting( unsupported[i] ), L"false" ))
++            return bad_value( SETTINGS, unsupported[i], HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED ) );
++    /* nobody should have to look for a key without a request */
++    if (argc > 1 && !force && GetFileAttributesW( argv[1] ) != INVALID_FILE_ATTRIBUTES)
++    {
++        output( L"%s: ", argv[1] );
++        output( L"file exists, use -f to overwrite it.\r\n" );
++        return HRESULT_FROM_WIN32( ERROR_FILE_EXISTS );
++    }
++
++    if (FAILED(hr = create_name( (value = get_setting( L"Subject" )) ? value : L"", name_flags, &name )))
++        return bad_value( SETTINGS, L"Subject", hr );
++    if (FAILED(hr = create_key( &key ))) return hr;
++
++    if (type == TypeCertificate) request = CREATE( CX509CertificateRequestCertificate, IX509CertificateRequestCertificate );
++    else request = CREATE( CX509CertificateRequestPkcs10, IX509CertificateRequestPkcs10 );
++    if (FAILED(hr = IX509CertificateRequestPkcs10_InitializeFromPrivateKey( request, context, key, NULL )) ||
++        FAILED(hr = IX509CertificateRequestPkcs10_put_Subject( request, name ))) goto failed;
++    if ((value = get_setting( L"HashAlgorithm" )))
++    {
++        if (FAILED(hr = create_algorithm( value, XCN_CRYPT_HASH_ALG_OID_GROUP_ID, &oid )))
++        {
++            bad_value( SETTINGS, L"HashAlgorithm", hr );
++            goto failed;
++        }
++        hr = IX509CertificateRequestPkcs10_put_HashAlgorithm( request, oid );
++        IObjectId_Release( oid );
++        if (FAILED(hr)) goto failed;
++    }
++    if (get_flag( L"AlternateSignatureAlgorithm" ) &&
++        FAILED(hr = IX509CertificateRequestPkcs10_put_AlternateSignatureAlgorithm( request, VARIANT_TRUE ))) goto failed;
++    if (get_setting( L"SMIME" ) &&
++        FAILED(hr = IX509CertificateRequestPkcs10_put_SmimeCapabilities( request, get_flag( L"SMIME" ) ? VARIANT_TRUE : VARIANT_FALSE )))
++        goto failed;
++    if (get_flag( L"SuppressDefaults" ) && FAILED(hr = IX509CertificateRequestPkcs10_put_SuppressDefaults( request, VARIANT_TRUE )))
++        goto failed;
++    if (type == TypeCertificate)
++    {
++        IX509CertificateRequestCertificate *cert = (IX509CertificateRequestCertificate *)request;
++
++        if (FAILED(hr = IX509CertificateRequestCertificate_put_Issuer( cert, name )) || FAILED(hr = set_validity( cert ))) goto failed;
++    }
++    if (FAILED(hr = IX509CertificateRequestPkcs10_get_X509Extensions( request, &exts )) || FAILED(hr = add_extensions( exts ))) goto failed;
++    IX509Extensions_Release( exts );
++    IX500DistinguishedName_Release( name );
++
++    enroll = CREATE( CX509Enrollment, IX509Enrollment );
++    if (FAILED(hr = IX509Enrollment_InitializeFromRequest( enroll, (IX509CertificateRequest *)request ))) goto failed;
++    if ((value = get_setting( L"FriendlyName" )))
++    {
++        str = SysAllocString( value );
++        IX509Enrollment_put_CertificateFriendlyName( enroll, str );
++        SysFreeString( str );
++    }
++    if (FAILED(hr = IX509Enrollment_CreateRequest( enroll, XCN_CRYPT_STRING_BINARY, &data ))) goto failed;
++    if (type == TypeCertificate)
++    {
++        if (FAILED(hr = IX509Enrollment_InstallResponse( enroll, AllowUntrustedRoot, data, XCN_CRYPT_STRING_BINARY, NULL ))) goto failed;
++        print_certificate( data );
++    }
++    if (!binary)
++    {
++        SysFreeString( data );
++        hr = IX509CertificateRequestPkcs10_get_RawData( request, type == TypeCertificate ? XCN_CRYPT_STRING_BASE64HEADER
++                                                                                     : XCN_CRYPT_STRING_BASE64REQUESTHEADER, &data );
++        if (FAILED(hr)) return hr;
++    }
++    IX509Enrollment_Release( enroll );
++    IX509CertificateRequestPkcs10_Release( request );
++    IX509PrivateKey_Release( key );
++    if (argc > 1) hr = write_encoded( argv[1], data );
++    else if (!binary) output( L"%s", data );
++    SysFreeString( data );
++    if (SUCCEEDED(hr)) output( L"\r\nCertReq: %s\r\n", type == TypeCertificate ? L"Certificate Created and Installed" : L"Request Created" );
++    return hr;
++
++failed:
++    if (!get_flag( L"UseExistingKeySet" )) IX509PrivateKey_Delete( key );
++    return hr;
++}
++
++/* -accept */
++
++static HRESULT accept_response( int argc, WCHAR *argv[] )
++{
++    InstallResponseRestrictionFlags flags = user || machine ? AllowNoOutstandingRequest : AllowNone;
++    IX509Enrollment *enroll;
++    EncodingType encoding;
++    BSTR data, cert;
++    HRESULT hr;
++    int i;
++
++    if (FAILED(hr = read_encoded( argv[0], &data, &encoding ))) return hr;
++    for (i = 0; i < 2; i++)
++    {
++        /* without an option the request decides */
++        if (i ? user : machine && !user) continue;
++        enroll = CREATE( CX509Enrollment, IX509Enrollment );
++        if (SUCCEEDED(hr = IX509Enrollment_Initialize( enroll, i ? ContextMachine : ContextUser )) &&
++            SUCCEEDED(hr = IX509Enrollment_InstallResponse( enroll, flags, data, encoding, NULL )) &&
++            SUCCEEDED(IX509Enrollment_get_Certificate( enroll, XCN_CRYPT_STRING_BINARY, &cert )))
++        {
++            print_certificate( cert );
++            SysFreeString( cert );
++        }
++        IX509Enrollment_Release( enroll );
++        if (hr != CRYPT_E_NOT_FOUND) break;
++    }
++    SysFreeString( data );
++    return hr;
++}
++
++/* -submit and -retrieve */
++
++static HRESULT ask_authority( LONG id, const WCHAR *path )
++{
++    ICertRequest *request;
++    ICertConfig *config;
++    EncodingType encoding;
++    BSTR name, attributes, data = NULL;
++    LONG disposition;
++    HRESULT hr;
++
++    if (path && FAILED(hr = read_encoded( path, &data, &encoding ))) return hr;
++    if (ca_config && wcscmp( ca_config, L"-" )) name = SysAllocString( ca_config );
++    else
++    {
++        config = CREATE( CCertConfig, ICertConfig );
++        hr = ICertConfig_GetConfig( config, CC_DEFAULTCONFIG, &name );
++        ICertConfig_Release( config );
++        if (FAILED(hr)) return hr;
++    }
++    attributes = SysAllocString( ca_attributes );
++    request = CREATE( CCertRequest, ICertRequest );
++    if (path) hr = ICertRequest_Submit( request, encoding == XCN_CRYPT_STRING_BINARY ? CR_IN_BINARY : CR_IN_ENCODEANY, data,
++                                        attributes, name, &disposition );
++    else hr = ICertRequest_RetrievePending( request, id, name, &disposition );
++    ICertRequest_Release( request );
++    SysFreeString( data );
++    SysFreeString( name );
++    SysFreeString( attributes );
++    /* there is no way to an authority yet */
++    return hr == S_OK ? HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED ) : hr;
++}
++
++static HRESULT submit( int argc, WCHAR *argv[] )
++{
++    return ask_authority( 0, argv[0] );
++}
++
++static HRESULT retrieve( int argc, WCHAR *argv[] )
++{
++    return ask_authority( wcstoul( argv[0], NULL, 0 ), NULL );
++}
++
++static HRESULT not_supported( int argc, WCHAR *argv[] )
++{
++    return HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED );
++}
++
++static const struct
++{
++    const WCHAR *name;
++    HRESULT    (*run)( int argc, WCHAR *argv[] );
++    int          min_args, max_args;
++    const WCHAR *args, *help;
++} verbs[] =
++{
++    { L"submit", submit, 1, 4, L"RequestFileIn [CertFileOut [CertChainFileOut [FullResponseFileOut]]]", L"Submit a request to a Certification Authority" },
++    { L"retrieve", retrieve, 1, 4, L"RequestId [CertFileOut [CertChainFileOut [FullResponseFileOut]]]", L"Retrieve a response to a previous request" },
++    { L"new", new_request, 1, 2, L"PolicyFileIn [RequestFileOut]", L"Create a new request as directed by PolicyFileIn" },
++    { L"accept", accept_response, 1, 1, L"CertChainFileIn | CertFileIn", L"Accept and install a response to a previous new request" },
++    { L"policy", not_supported, 0, 4, L"RequestFileIn PolicyFileIn RequestFileOut", L"Construct a cross certification request (not available)" },
++    { L"sign", not_supported, 0, 2, L"RequestFileIn RequestFileOut", L"Sign a cross certification request (not available)" },
++    { L"enroll", not_supported, 0, 3, L"TemplateName", L"Enroll for or renew a certificate (not available)" },
++};
++
++static void usage(void)
++{
++    unsigned int i;
++
++    output( L"Usage:\r\n  CertReq -?\r\n" );
++    for (i = 0; i < ARRAY_SIZE(verbs); i++)
++    {
++        output( L"\r\n  CertReq -%s [Options] %s\r\n", verbs[i].name, verbs[i].args );
++        output( L"    %s\r\n", verbs[i].help );
++    }
++    output( L"\r\nOptions:\r\n"
++            L"  -f                 -- Force overwrite of existing files\r\n"
++            L"  -q                 -- Suppress interactive dialogs\r\n"
++            L"  -binary            -- Output files in binary format instead of base64-encoded\r\n"
++            L"  -user              -- User context\r\n"
++            L"  -machine           -- Machine context\r\n"
++            L"  -config ConfigString     -- CAHostName\\CAName\r\n"
++            L"  -attrib AttributeString  -- Name and value string pairs, each separated by a colon\r\n" );
++}
++
++int __cdecl wmain( int argc, WCHAR *argv[] )
++{
++    static const WCHAR * const ignored[] = { L"any", L"crl", L"rpc", L"v", L"unicode", L"unicodetext", L"adminforcemachine", L"nochallenge" };
++    int i, count = 0, verb = -1;
++    BOOL help = argc < 2;
++    WCHAR **args;
++    HRESULT hr;
++
++    if (!(args = calloc( argc, sizeof(*args) ))) return E_OUTOFMEMORY;
++    for (i = 1; i < argc; i++)
++    {
++        WCHAR *arg = argv[i];
++        unsigned int j;
++
++        if ((arg[0] != '-' && arg[0] != '/') || !arg[1]) args[count++] = arg;
++        else if (is_option( arg, L"f" )) force = TRUE;
++        else if (is_option( arg, L"q" )) quiet = TRUE;
++        else if (is_option( arg, L"binary" )) binary = TRUE;
++        else if (is_option( arg, L"user" )) user = TRUE;
++        else if (is_option( arg, L"machine" )) machine = TRUE;
++        else if (is_option( arg, L"config" ) && i + 1 < argc) ca_config = argv[++i];
++        else if (is_option( arg, L"attrib" ) && i + 1 < argc) ca_attributes = argv[++i];
++        else if (is_option( arg, L"?" )) help = TRUE;
++        else
++        {
++            for (j = 0; j < ARRAY_SIZE(ignored); j++) if (is_option( arg, ignored[j] )) break;
++            if (j < ARRAY_SIZE(ignored)) continue;
++            for (j = 0; j < ARRAY_SIZE(verbs); j++) if (is_option( arg, verbs[j].name )) break;
++            if (j == ARRAY_SIZE(verbs) || verb >= 0)
++            {
++                output( L"Unknown argument: %s\r\n", arg );
++                usage();
++                return E_INVALIDARG;
++            }
++            verb = j;
++        }
++    }
++    if (help)
++    {
++        usage();
++        return 0;
++    }
++    if (verb < 0) verb = 0;
++    if (count < verbs[verb].min_args || count > verbs[verb].max_args || (user && machine))
++    {
++        output( L"%s\r\n\r\n", count < verbs[verb].min_args ? L"Missing argument" : L"Too many arguments" );
++        usage();
++        return E_INVALIDARG;
++    }
++
++    CoInitialize( NULL );
++    hr = verbs[verb].run( count, args );
++    if (FAILED(hr)) print_error( hr );
++    CoUninitialize();
++    return FAILED(hr) ? hr : 0;
++}
+-- 
+2.43.0
+

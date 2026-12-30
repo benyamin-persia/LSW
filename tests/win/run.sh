@@ -61,6 +61,8 @@ for t in $tests; do
 		check "environment" 0 '[%SHELL%] [/bin/sh] [%JAVA_HOME%] [C:\lib]' \
 			env SHELL=/bin/sh JAVA_HOME=/usr/lib/jvm 'PYTHONPATH=C:\lib' "$top/build/tools/lsw" \
 			cmd /c 'echo [%SHELL%] [%WINE_HOST_SHELL%] [%JAVA_HOME%] [%PYTHONPATH%]'
+		check "environment of children" 0 '[%LC_CTYPE%] [C.UTF-8]' \
+			env LC_CTYPE=C.UTF-8 "$top/build/tools/lsw" cmd /c 'cmd /c echo [%LC_CTYPE%] [%WINE_HOST_LC_CTYPE%]'
 		;;
 	hardware)
 		# only for the virtual machine: this writes to devices
