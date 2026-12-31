@@ -1,0 +1,429 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 00:23:59 +0000
+Subject: [PATCH] server: Tokens know their logon session and the token with
+ all rights.
+
+A token has the id of its logon session, which its statistics return, and
+can be linked to the one that has all rights of an administrator. The type
+of the elevation follows from the groups, and tokens of the accounts of
+services belong to session 0.
+
+NtQueryInformationToken() returns whether a token has restrictions, its
+origin and its policy.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/loader.c        | 16 ++++---
+ dlls/ntdll/unix/security.c | 69 +++++++++++++++++++++++++---
+ dlls/wow64/security.c      | 14 ++++++
+ server/protocol.def        | 11 +++++
+ server/token.c             | 93 ++++++++++++++++++++++++++++++++++++--
+ 5 files changed, 184 insertions(+), 19 deletions(-)
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 6258309a..6b821ef9 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4551,13 +4551,15 @@ static void elevate_token(void)
+ 
+     if (type == TokenElevationTypeFull) return;
+ 
+-    NtQueryInformationToken( GetCurrentThreadEffectiveToken(),
+-                             TokenLinkedToken, &linked, sizeof(linked), NULL );
+-    NtDuplicateToken( linked.LinkedToken, 0, NULL, FALSE, TokenPrimary, &token.Token );
+-
+-    token.Thread = NULL;
+-    NtSetInformationProcess( GetCurrentProcess(), ProcessAccessToken, &token, sizeof(token) );
+-    NtClose( token.Token );
++    /* users that aren't administrators don't have one */
++    if (NtQueryInformationToken( GetCurrentThreadEffectiveToken(),
++                                 TokenLinkedToken, &linked, sizeof(linked), NULL )) return;
++    if (!NtDuplicateToken( linked.LinkedToken, 0, NULL, FALSE, TokenPrimary, &token.Token ))
++    {
++        token.Thread = NULL;
++        NtSetInformationProcess( GetCurrentProcess(), ProcessAccessToken, &token, sizeof(token) );
++        NtClose( token.Token );
++    }
+     NtClose( linked.LinkedToken );
+ }
+ 
+diff --git a/dlls/ntdll/unix/security.c b/dlls/ntdll/unix/security.c
+index 58fc335f..dcf3d96c 100644
+--- a/dlls/ntdll/unix/security.c
++++ b/dlls/ntdll/unix/security.c
+@@ -451,19 +451,19 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+         sizeof(DWORD), /* TokenSessionId */
+         0,    /* TokenGroupsAndPrivileges */
+         0,    /* TokenSessionReference */
+-        0,    /* TokenSandBoxInert */
++        sizeof(DWORD), /* TokenSandBoxInert */
+         0,    /* TokenAuditPolicy */
+-        0,    /* TokenOrigin */
++        sizeof(TOKEN_ORIGIN), /* TokenOrigin */
+         sizeof(TOKEN_ELEVATION_TYPE), /* TokenElevationType */
+         sizeof(TOKEN_LINKED_TOKEN), /* TokenLinkedToken */
+         sizeof(TOKEN_ELEVATION), /* TokenElevation */
+-        0,    /* TokenHasRestrictions */
++        sizeof(DWORD), /* TokenHasRestrictions */
+         0,    /* TokenAccessInformation */
+-        0,    /* TokenVirtualizationAllowed */
++        sizeof(DWORD), /* TokenVirtualizationAllowed */
+         sizeof(DWORD), /* TokenVirtualizationEnabled */
+         sizeof(TOKEN_MANDATORY_LABEL) + sizeof(SID), /* TokenIntegrityLevel [sizeof(SID) includes one SubAuthority] */
+         sizeof(DWORD), /* TokenUIAccess */
+-        0,    /* TokenMandatoryPolicy */
++        sizeof(TOKEN_MANDATORY_POLICY), /* TokenMandatoryPolicy */
+         0,    /* TokenLogonSid */
+         sizeof(DWORD), /* TokenIsAppContainer */
+         0,    /* TokenCapabilities */
+@@ -682,8 +682,6 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+             {
+                 statistics->TokenId.LowPart  = reply->token_id.low_part;
+                 statistics->TokenId.HighPart = reply->token_id.high_part;
+-                statistics->AuthenticationId.LowPart  = 0; /* FIXME */
+-                statistics->AuthenticationId.HighPart = 0; /* FIXME */
+                 statistics->ExpirationTime.u.HighPart = 0x7fffffff;
+                 statistics->ExpirationTime.u.LowPart  = 0xffffffff;
+                 statistics->TokenType = reply->primary ? TokenPrimary : TokenImpersonation;
+@@ -700,6 +698,18 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+             }
+         }
+         SERVER_END_REQ;
++        if (status) break;
++        SERVER_START_REQ( get_token_auth_id )
++        {
++            TOKEN_STATISTICS *statistics = info;
++            req->handle = wine_server_obj_handle( token );
++            if (!(status = wine_server_call( req )))
++            {
++                statistics->AuthenticationId.LowPart  = reply->auth_id.low_part;
++                statistics->AuthenticationId.HighPart = reply->auth_id.high_part;
++            }
++        }
++        SERVER_END_REQ;
+         break;
+ 
+     case TokenType:
+@@ -759,6 +769,38 @@ NTSTATUS WINAPI NtQueryInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS c
+         SERVER_END_REQ;
+         break;
+ 
++    case TokenHasRestrictions:
++        SERVER_START_REQ( get_token_auth_id )
++        {
++            req->handle = wine_server_obj_handle( token );
++            if (!(status = wine_server_call( req ))) *(DWORD *)info = reply->restricted;
++        }
++        SERVER_END_REQ;
++        break;
++
++    case TokenMandatoryPolicy:
++    case TokenVirtualizationAllowed:
++    case TokenSandBoxInert:
++        SERVER_START_REQ( get_token_info )
++        {
++            req->handle = wine_server_obj_handle( token );
++            status = wine_server_call( req );
++            if (status) /* nothing */;
++            else if (class == TokenMandatoryPolicy)
++                *(DWORD *)info = reply->integrity < SECURITY_MANDATORY_HIGH_RID ? TOKEN_MANDATORY_POLICY_VALID_MASK
++                                                                                : TOKEN_MANDATORY_POLICY_NO_WRITEUP;
++            else if (class == TokenVirtualizationAllowed) *(DWORD *)info = reply->elevation_type == TokenElevationTypeLimited;
++            else *(DWORD *)info = 0;
++        }
++        SERVER_END_REQ;
++        break;
++
++    case TokenOrigin:
++        /* it's always the system that starts logon sessions */
++        ((TOKEN_ORIGIN *)info)->OriginatingLogonSession.LowPart = 0x3e7;
++        ((TOKEN_ORIGIN *)info)->OriginatingLogonSession.HighPart = 0;
++        break;
++
+     case TokenSessionId:
+         SERVER_START_REQ( get_token_info )
+         {
+@@ -937,6 +979,19 @@ NTSTATUS WINAPI NtSetInformationToken( HANDLE token, TOKEN_INFORMATION_CLASS cla
+         }
+         break;
+ 
++    case TokenLinkedToken:
++        if (length < sizeof(TOKEN_LINKED_TOKEN)) return STATUS_INFO_LENGTH_MISMATCH;
++        if (!info) return STATUS_ACCESS_VIOLATION;
++        SERVER_START_REQ( set_token_info )
++        {
++            req->handle = wine_server_obj_handle( token );
++            req->mask   = SET_TOKEN_INFO_LINKED;
++            req->linked = wine_server_obj_handle( ((TOKEN_LINKED_TOKEN *)info)->LinkedToken );
++            ret = wine_server_call( req );
++        }
++        SERVER_END_REQ;
++        break;
++
+     case TokenUIAccess:
+         /* services set it for the programs that they start on the desktop; all tokens have it */
+         if (length < sizeof(DWORD)) ret = STATUS_INFO_LENGTH_MISMATCH;
+diff --git a/dlls/wow64/security.c b/dlls/wow64/security.c
+index 2350b6a6..5dd4996a 100644
+--- a/dlls/wow64/security.c
++++ b/dlls/wow64/security.c
+@@ -509,6 +509,11 @@ NTSTATUS WINAPI wow64_NtQueryInformationToken( UINT *args )
+     case TokenType: /* TOKEN_TYPE */
+     case TokenElevationType:  /* TOKEN_ELEVATION_TYPE */
+     case TokenElevation: /* TOKEN_ELEVATION */
++    case TokenSandBoxInert:  /* ULONG */
++    case TokenOrigin:  /* TOKEN_ORIGIN */
++    case TokenHasRestrictions:  /* ULONG */
++    case TokenVirtualizationAllowed:  /* ULONG */
++    case TokenMandatoryPolicy:  /* TOKEN_MANDATORY_POLICY */
+     case TokenSessionId:  /* ULONG */
+     case TokenVirtualizationEnabled:  /* ULONG */
+     case TokenUIAccess:  /* ULONG */
+@@ -709,6 +714,15 @@ NTSTATUS WINAPI wow64_NtSetInformationToken( UINT *args )
+     case TokenUIAccess:   /* ULONG */
+         return NtSetInformationToken( handle, class, ptr, len );
+ 
++    case TokenLinkedToken:   /* TOKEN_LINKED_TOKEN */
++        if (len >= sizeof(ULONG))
++        {
++            TOKEN_LINKED_TOKEN linked = { LongToHandle( *(LONG *)ptr ) };
++
++            return NtSetInformationToken( handle, class, &linked, sizeof(linked) );
++        }
++        else return STATUS_INFO_LENGTH_MISMATCH;
++
+     case TokenDefaultDacl:   /* TOKEN_DEFAULT_DACL */
+         if (len >= sizeof(TOKEN_DEFAULT_DACL32))
+         {
+diff --git a/server/protocol.def b/server/protocol.def
+index b5f8f0c1..2ee7d9a6 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4646,10 +4646,12 @@ enum notify_type
+     unsigned int   mask;          /* values to set (see below) */
+     unsigned int   integrity;     /* integrity level */
+     unsigned int   session_id;    /* session id */
++    obj_handle_t   linked;        /* handle to the token with all rights of the user */
+ @END
+ #define SET_TOKEN_INFO_INTEGRITY       0x01
+ #define SET_TOKEN_INFO_NO_ALL_PACKAGES 0x02
+ #define SET_TOKEN_INFO_SESSION         0x04
++#define SET_TOKEN_INFO_LINKED          0x08
+ 
+ 
+ /* Create a token for the user that is logged on, for a service with an account of its own */
+@@ -5445,3 +5447,12 @@ enum fsync_type
+     data_size_t  total;         /* size that the reply has or needs */
+     VARARG(out,bytes);
+ @END
++
++
++/* Get the logon session of a token */
++@REQ(get_token_auth_id)
++    obj_handle_t handle;        /* handle to the token */
++@REPLY
++    struct luid  auth_id;       /* id of the logon session */
++    int            restricted;    /* have groups or privileges been taken out? */
++@END
+diff --git a/server/token.c b/server/token.c
+index 0921dce1..4b2517ca 100644
+--- a/server/token.c
++++ b/server/token.c
+@@ -91,6 +91,7 @@ static const struct sid creator_owner_sid = { SID_REVISION, 1, SECURITY_CREATOR_
+ static const struct sid creator_group_sid = { SID_REVISION, 1, SECURITY_CREATOR_SID_AUTHORITY, { SECURITY_CREATOR_GROUP_RID } };
+ static const struct sid local_sid = { SID_REVISION, 1, SECURITY_LOCAL_SID_AUTHORITY, { SECURITY_LOCAL_RID } };
+ static const struct sid interactive_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_INTERACTIVE_RID } };
++static const struct sid service_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_SERVICE_RID } };
+ static const struct sid anonymous_logon_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_ANONYMOUS_LOGON_RID } };
+ static const struct sid authenticated_user_sid = { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_AUTHENTICATED_USER_RID } };
+ static const struct sid high_label_sid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_HIGH_RID } };
+@@ -118,6 +119,7 @@ struct token
+     struct object  obj;             /* object header */
+     struct luid    token_id;        /* system-unique id of token */
+     struct luid    modified_id;     /* new id allocated every time token is modified */
++    struct luid    auth_id;         /* id of the logon session */
+     struct list    privileges;      /* privileges available to the token */
+     struct list    groups;          /* groups that the user of this token belongs to (sid_and_attributes) */
+     struct sid    *user;            /* SID of user this token represents */
+@@ -133,6 +135,8 @@ struct token
+     int            no_all_packages; /* container without the rights of all packages */
+     struct sid    *container;       /* SID of the app container */
+     struct list    capabilities;    /* capabilities in the app container (sid_and_attributes) */
++    struct token  *linked;          /* token with all rights of the user, if this one has fewer */
++    int            restricted;      /* made from one with more rights */
+     struct object **objects;        /* objects that live as long as the token */
+     unsigned int   object_count;
+     WCHAR         *package;         /* full name of the package and id of the application, with terminating nulls */
+@@ -140,6 +144,9 @@ struct token
+     unsigned int   package_policy;  /* what new processes get */
+ };
+ 
++/* the logon session of the user who started all this */
++static const struct luid user_logon_id = { 0x10000, 0 };
++
+ struct privilege
+ {
+     struct list entry;
+@@ -612,6 +619,7 @@ static void token_destroy( struct object *obj )
+ 
+     while (token->object_count) release_object( token->objects[--token->object_count] );
+     free( token->objects );
++    if (token->linked) release_object( token->linked );
+     free( token->container );
+     free( token->default_dacl );
+ }
+@@ -648,6 +656,9 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
+         token->container_id = 0;
+         token->no_all_packages = 0;
+         token->container = NULL;
++        token->auth_id = user_logon_id;
++        token->linked = NULL;
++        token->restricted = 0;
+         token->objects = NULL;
+         token->object_count = 0;
+         token->package = NULL;
+@@ -835,6 +846,9 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
+     }
+ 
+     token->integrity = src_token->integrity;
++    token->auth_id = src_token->auth_id;
++    token->restricted = src_token->restricted;
++    if (src_token->linked) token->linked = (struct token *)grab_object( src_token->linked );
+     if ((src_token->container && !copy_container( token, src_token )) || !copy_package( token, src_token ))
+     {
+         release_object( token );
+@@ -1472,6 +1486,24 @@ int check_token_access( struct token *token, const struct security_descriptor *s
+ }
+ 
+ 
++/* what UAC does with the tokens of logons: it splits those of administrators */
++static int get_elevation_type( const struct token *token )
++{
++    static const struct sid admins_sid = { SID_REVISION, 2, SECURITY_NT_AUTHORITY, { SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS }};
++    struct group *group;
++
++    if (token_is_service_account( token )) return TokenElevationTypeDefault;
++    LIST_FOR_EACH_ENTRY( group, &token->groups, struct group, entry )
++    {
++        if (!equal_sid( &group->sid, &admins_sid )) continue;
++        if (group->attrs & SE_GROUP_USE_FOR_DENY_ONLY) return TokenElevationTypeLimited;
++        /* the built-in administrator always has all rights */
++        if (token->user->sub_auth[token->user->sub_count - 1] == DOMAIN_USER_RID_ADMIN) return TokenElevationTypeDefault;
++        return TokenElevationTypeFull;
++    }
++    return TokenElevationTypeDefault;
++}
++
+ /* create a security token */
+ DECL_HANDLER(create_token)
+ {
+@@ -1582,12 +1614,13 @@ DECL_HANDLER(create_token)
+                           req->impersonation_level, TokenElevationTypeFull );
+     if (token)
+     {
+-        if (token_is_service_account( token ))
++        token->auth_id = req->token_id;
++        if (label)  /* that's a logon */
+         {
+-            /* UAC doesn't split the tokens of logons, which have a label */
+-            if (label) token->elevation = TokenElevationTypeDefault;
+-            token->session_id = 0;
++            token->elevation = get_elevation_type( token );
++            token->session_id = current->process->token->session_id;
+         }
++        if (token_is_service_account( token ) || token_sid_present( token, &service_sid, FALSE )) token->session_id = 0;
+         /* the one of the object remains that of its creator, who couldn't change the token otherwise */
+         if (label && label->sub_count == 1) token->integrity = label->sub_auth[0];
+         reply->token = alloc_handle( current->process, token, req->access, objattr->attributes );
+@@ -1757,6 +1790,7 @@ DECL_HANDLER(filter_token)
+         if (token)
+         {
+             unsigned int access = get_handle_access( current->process, req->handle );
++            token->restricted = 1;
+             reply->new_handle = alloc_handle_no_access_check( current->process, token, access, 0 );
+             release_object( token );
+         }
+@@ -1974,6 +2008,26 @@ DECL_HANDLER(set_token_info)
+             else if (req->session_id && req->session_id != default_session_id) set_error( STATUS_NO_SUCH_LOGON_SESSION );
+             else token->session_id = req->session_id;
+         }
++        if (req->mask & SET_TOKEN_INFO_LINKED)
++        {
++            struct token *linked;
++
++            /* whoever sets this could as well create such a token */
++            if ((linked = (struct token *)get_handle_obj( current->process, req->linked, TOKEN_DUPLICATE, &token_ops )))
++            {
++                /* one that is linked itself could make a circle */
++                if (linked == token || linked->linked || !equal_sid( linked->user, token->user ))
++                {
++                    release_object( linked );
++                    set_error( STATUS_INVALID_PARAMETER );
++                }
++                else
++                {
++                    if (token->linked) release_object( token->linked );
++                    token->linked = linked;
++                }
++            }
++        }
+         allocate_luid( &token->modified_id );
+         release_object( token );
+     }
+@@ -2187,6 +2241,18 @@ DECL_HANDLER(set_token_default_dacl)
+     }
+ }
+ 
++DECL_HANDLER(get_token_auth_id)
++{
++    struct token *token;
++
++    if ((token = (struct token *)get_handle_obj( current->process, req->handle, TOKEN_QUERY, &token_ops )))
++    {
++        reply->auth_id = token->auth_id;
++        reply->restricted = token->restricted || token->elevation == TokenElevationTypeLimited;
++        release_object( token );
++    }
++}
++
+ DECL_HANDLER(create_linked_token)
+ {
+     struct token *token, *linked;
+@@ -2195,6 +2261,23 @@ DECL_HANDLER(create_linked_token)
+     if ((token = (struct token *)get_handle_obj( current->process, req->handle,
+                                                  TOKEN_QUERY, &token_ops )))
+     {
++        /* only the operating system gets one that it can start programs with */
++        int primary = thread_single_check_privilege( current, SeTcbPrivilege );
++
++        if (token->linked)
++        {
++            linked = token_duplicate( token->linked, primary, SecurityIdentification, NULL, NULL, 0, NULL, 0 );
++            if (linked) reply->linked = alloc_handle( current->process, linked, TOKEN_ALL_ACCESS, 0 );
++            if (linked) release_object( linked );
++            release_object( token );
++            return;
++        }
++        if (token->elevation != TokenElevationTypeDefault && !equal_sid( token->user, security_unix_uid_to_sid( getuid() )))
++        {
++            set_error( STATUS_NO_SUCH_LOGON_SESSION );
++            release_object( token );
++            return;
++        }
+         switch (token->elevation)
+         {
+         case TokenElevationTypeFull:
+@@ -2207,7 +2290,7 @@ DECL_HANDLER(create_linked_token)
+             release_object( token );
+             return;
+         }
+-        if ((linked = token_create_admin( FALSE, SecurityIdentification, elevation, token->session_id )))
++        if ((linked = token_create_admin( primary, SecurityIdentification, elevation, token->session_id )))
+         {
+             if (copy_package( linked, token ))
+                 reply->linked = alloc_handle( current->process, linked, TOKEN_ALL_ACCESS, 0 );
+-- 
+2.43.0
+

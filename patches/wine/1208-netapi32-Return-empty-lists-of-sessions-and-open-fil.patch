@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 00:49:48 +0000
+Subject: [PATCH] netapi32: Return empty lists of sessions and open files.
+
+NetSessionEnum() returned success without setting the number of entries.
+Programs find out with it whether they have the rights of an administrator.
+NetShareDel() doesn't return success for shares that don't exist.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/netapi32/netapi32.c    | 43 ++++++++++++++++++++++++++-------
+ dlls/netapi32/tests/names.c | 47 ++++++++++++++++++++++++++++++++++++-
+ include/lmshare.h           |  1 +
+ 3 files changed, 82 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/netapi32/netapi32.c b/dlls/netapi32/netapi32.c
+index c7c7f50e..051b2dce 100644
+--- a/dlls/netapi32/netapi32.c
++++ b/dlls/netapi32/netapi32.c
+@@ -401,6 +401,15 @@ NET_API_STATUS WINAPI NetScheduleJobGetInfo(LPCWSTR server, DWORD jobid, LPBYTE
+     return ret;
+ }
+ 
++static BOOL is_administrator(void)
++{
++    char sid[SECURITY_MAX_SID_SIZE];
++    DWORD size = sizeof(sid);
++    BOOL ret;
++
++    return CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, sid, &size) && CheckTokenMembership(0, sid, &ret) && ret;
++}
++
+ /************************************************************
+  * NetSessionEnum  (NETAPI32.@)
+  *
+@@ -431,11 +440,20 @@ NET_API_STATUS WINAPI NetSessionEnum(LMSTR servername, LMSTR UncClientName,
+     LMSTR username, DWORD level, LPBYTE* bufptr, DWORD prefmaxlen, LPDWORD entriesread,
+     LPDWORD totalentries, LPDWORD resume_handle)
+ {
+-    FIXME("Stub (%s %s %s %ld %p %ld %p %p %p)\n", debugstr_w(servername),
++    TRACE("(%s %s %s %ld %p %ld %p %p %p)\n", debugstr_w(servername),
+         debugstr_w(UncClientName), debugstr_w(username),
+         level, bufptr, prefmaxlen, entriesread, totalentries, resume_handle);
+ 
+-    return NERR_Success;
++    if (level > 2 && level != 10 && level != 502) return ERROR_INVALID_LEVEL;
++    if (!bufptr || !entriesread || !totalentries) return ERROR_INVALID_PARAMETER;
++    *bufptr = NULL;
++    *entriesread = *totalentries = 0;
++    /* there's no server, but programs find out with this whether they have the rights of an administrator */
++    if (!is_administrator()) return ERROR_ACCESS_DENIED;
++    if (UncClientName && *UncClientName) return NERR_ClientNameNotFound;
++    if (username && *username) return NERR_UserNotFound;
++    if (resume_handle) *resume_handle = 0;
++    return NetApiBufferAllocate(0, (void **)bufptr);
+ }
+ 
+ /************************************************************
+@@ -458,10 +476,13 @@ NET_API_STATUS WINAPI NetSessionEnum(LMSTR servername, LMSTR UncClientName,
+ NET_API_STATUS WINAPI NetShareEnum( LMSTR servername, DWORD level, LPBYTE* bufptr,
+     DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, LPDWORD resume_handle)
+ {
+-    FIXME("Stub (%s %ld %p %ld %p %p %p)\n", debugstr_w(servername), level, bufptr,
++    FIXME("(%s %ld %p %ld %p %p %p): no server\n", debugstr_w(servername), level, bufptr,
+         prefmaxlen, entriesread, totalentries, resume_handle);
+ 
+-    return ERROR_NOT_SUPPORTED;
++    if (bufptr) *bufptr = NULL;
++    if (entriesread) *entriesread = 0;
++    if (totalentries) *totalentries = 0;
++    return NERR_ServerNotStarted;
+ }
+ 
+ /************************************************************
+@@ -483,8 +504,7 @@ NET_API_STATUS WINAPI NetShareDel(LMSTR servername, LMSTR netname, DWORD reserve
+         FIXME( "remote computers not supported\n" );
+     }
+ 
+-    FIXME("%s %s %ld\n", debugstr_w(servername), debugstr_w(netname), reserved);
+-    return NERR_Success;
++    return NERR_NetNameNotFound;
+ }
+ 
+ /************************************************************
+@@ -550,9 +570,16 @@ NET_API_STATUS WINAPI NetFileEnum(
+     DWORD Level, LPBYTE* BufPtr, DWORD PrefMaxLen,
+     LPDWORD EntriesRead, LPDWORD TotalEntries, PDWORD_PTR ResumeHandle)
+ {
+-    FIXME("(%s, %s, %s, %lu): stub\n", debugstr_w(ServerName), debugstr_w(BasePath),
++    TRACE("(%s, %s, %s, %lu)\n", debugstr_w(ServerName), debugstr_w(BasePath),
+         debugstr_w(UserName), Level);
+-    return ERROR_NOT_SUPPORTED;
++
++    if (Level != 2 && Level != 3) return ERROR_INVALID_LEVEL;
++    if (!BufPtr || !EntriesRead || !TotalEntries) return ERROR_INVALID_PARAMETER;
++    *BufPtr = NULL;
++    *EntriesRead = *TotalEntries = 0;
++    if (!is_administrator()) return ERROR_ACCESS_DENIED;
++    if (ResumeHandle) *ResumeHandle = 0;
++    return NetApiBufferAllocate(0, (void **)BufPtr);
+ }
+ 
+ static void wprint_mac(WCHAR* buffer, int len, const MIB_IFROW *ifRow)
+diff --git a/dlls/netapi32/tests/names.c b/dlls/netapi32/tests/names.c
+index 036a3908..20303d77 100644
+--- a/dlls/netapi32/tests/names.c
++++ b/dlls/netapi32/tests/names.c
+@@ -101,14 +101,58 @@ static void test_computer_names(void)
+ static void test_no_server(void)
+ {
+     SHARE_INFO_0 share = { (WCHAR *)L"wine_no_such_share" };
+-    DWORD ret;
++    DWORD ret, count, total;
++    BYTE *buffer;
+ 
+     ret = NetShareDelEx( NULL, 77, (BYTE *)&share );
+     ok( ret == ERROR_INVALID_LEVEL, "got %lu\n", ret );
+     ret = NetShareDelEx( NULL, 0, (BYTE *)&share );
+     ok( ret, "worked\n" );
++    ret = NetShareDel( NULL, (WCHAR *)L"wine_no_such_share", 0 );
++    ok( ret == NERR_NetNameNotFound || ret == NERR_ServerNotStarted, "got %lu\n", ret );
+     ret = NetSessionDel( NULL, (WCHAR *)L"\\\\wine_no_such_client", NULL );
+     ok( ret, "worked\n" );
++
++    count = total = 0xdeadbeef;
++    buffer = (void *)0xdeadbeef;
++    ret = NetSessionEnum( NULL, NULL, NULL, 77, &buffer, MAX_PREFERRED_LENGTH, &count, &total, NULL );
++    ok( ret == ERROR_INVALID_LEVEL, "got %lu\n", ret );
++    ret = NetSessionEnum( NULL, NULL, NULL, 10, &buffer, MAX_PREFERRED_LENGTH, &count, &total, NULL );
++    ok( !ret || ret == NERR_ServerNotStarted || ret == ERROR_ACCESS_DENIED, "got %lu\n", ret );
++    if (!ret)
++    {
++        ok( count == total && count < 1000, "got %lu, %lu\n", count, total );
++        NetApiBufferFree( buffer );
++    }
++    count = total = 0xdeadbeef;
++    ret = NetFileEnum( NULL, NULL, NULL, 3, &buffer, MAX_PREFERRED_LENGTH, &count, &total, NULL );
++    ok( !ret || ret == NERR_ServerNotStarted || ret == ERROR_ACCESS_DENIED, "got %lu\n", ret );
++    if (!ret)
++    {
++        ok( count == total && count < 1000, "got %lu, %lu\n", count, total );
++        NetApiBufferFree( buffer );
++    }
++    count = total = 0xdeadbeef;
++    ret = NetShareEnum( NULL, 1, &buffer, MAX_PREFERRED_LENGTH, &count, &total, NULL );
++    ok( !ret || ret == NERR_ServerNotStarted, "got %lu\n", ret );
++    if (!ret) NetApiBufferFree( buffer );
++}
++
++/* the texts for the error codes of the network functions */
++static void test_messages(void)
++{
++    HMODULE module = LoadLibraryExW( L"netmsg.dll", NULL, LOAD_LIBRARY_AS_DATAFILE );
++    WCHAR text[512];
++    DWORD len;
++
++    ok( module != NULL, "error %lu\n", GetLastError() );
++    len = FormatMessageW( FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS, module, NERR_UserNotFound, 0,
++                          text, ARRAY_SIZE(text), NULL );
++    ok( len > 10, "got %lu, error %lu\n", len, GetLastError() );
++    len = FormatMessageW( FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS, module, NERR_PasswordTooShort, 0,
++                          text, ARRAY_SIZE(text), NULL );
++    ok( len > 10, "got %lu, error %lu\n", len, GetLastError() );
++    FreeLibrary( module );
+ }
+ 
+ START_TEST(names)
+@@ -116,4 +160,5 @@ START_TEST(names)
+     test_subnet_names();
+     test_computer_names();
+     test_no_server();
++    test_messages();
+ }
+diff --git a/include/lmshare.h b/include/lmshare.h
+index 2cb71df4..1800479c 100644
+--- a/include/lmshare.h
++++ b/include/lmshare.h
+@@ -77,6 +77,7 @@ NET_API_STATUS WINAPI NetShareSetInfo(LMSTR,LMSTR,DWORD,LPBYTE,LPDWORD);
+ #define SHI_USES_UNLIMITED (DWORD)(-1)
+ 
+ NET_API_STATUS WINAPI NetSessionDel(LMSTR,LMSTR,LMSTR);
++NET_API_STATUS WINAPI NetFileEnum(LMSTR,LMSTR,LMSTR,DWORD,LPBYTE*,DWORD,LPDWORD,LPDWORD,PDWORD_PTR);
+ NET_API_STATUS WINAPI NetSessionEnum(LMSTR,LMSTR,LMSTR,DWORD,LPBYTE*,DWORD,LPDWORD,LPDWORD,LPDWORD);
+ NET_API_STATUS WINAPI NetSessionGetInfo(LMSTR,LMSTR,LMSTR,DWORD,LPBYTE*);
+ 
+-- 
+2.43.0
+

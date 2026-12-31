@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 00:49:48 +0000
+Subject: [PATCH] runas: Start programs as other users.
+
+Their password is checked, and with /savecred kept in the credential
+manager.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ include/wine/cmdtool.h |  29 ++++++++++
+ programs/runas/runas.c | 121 +++++++++++++++++++++++++++++++++--------
+ 2 files changed, 126 insertions(+), 24 deletions(-)
+
+diff --git a/include/wine/cmdtool.h b/include/wine/cmdtool.h
+index 58883a26..7308f476 100644
+--- a/include/wine/cmdtool.h
++++ b/include/wine/cmdtool.h
+@@ -88,6 +88,35 @@ static inline void WINAPIV error( const WCHAR *format, ... )
+     va_end( args );
+ }
+ 
++/* a line from the console without showing it, or from a pipe */
++static inline void read_secret( const WCHAR *prompt, WCHAR *text, DWORD size )
++{
++    HANDLE input = GetStdHandle( STD_INPUT_HANDLE );
++    DWORD mode, count = 0, len = 0;
++    WCHAR buffer[512];
++    char bytes[1024];
++
++    output( L"%s", prompt );
++    if (GetConsoleMode( input, &mode ))
++    {
++        SetConsoleMode( input, ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT );
++        if (!ReadConsoleW( input, buffer, ARRAY_SIZE(buffer) - 1, &len, NULL )) len = 0;
++        SetConsoleMode( input, mode );
++    }
++    else
++    {
++        while (count < sizeof(bytes) && ReadFile( input, bytes + count, 1, &len, NULL ) && len)
++            if (bytes[count++] == '\n') break;
++        len = MultiByteToWideChar( GetConsoleCP(), 0, bytes, count, buffer, ARRAY_SIZE(buffer) - 1 );
++        SecureZeroMemory( bytes, sizeof(bytes) );
++    }
++    while (len && (buffer[len - 1] == '\n' || buffer[len - 1] == '\r')) len--;
++    buffer[len] = 0;
++    lstrcpynW( text, buffer, size );
++    SecureZeroMemory( buffer, sizeof(buffer) );
++    output( L"\r\n" );
++}
++
+ /* the message for an error code, without the end of the line; valid until the next call */
+ static inline const WCHAR *get_error_text( DWORD code )
+ {
+diff --git a/programs/runas/runas.c b/programs/runas/runas.c
+index 9fa1c523..7c28d31d 100644
+--- a/programs/runas/runas.c
++++ b/programs/runas/runas.c
+@@ -25,14 +25,16 @@
+ #include "winnls.h"
+ #include "wincon.h"
+ #include "winsafer.h"
++#include "wincred.h"
++#include "lmcons.h"
+ #include "security.h"
+ #include "sddl.h"
+ #include "userenv.h"
+ 
+ #include "wine/cmdtool.h"
+ 
+-/* There is one user, the one who runs LSW, and no passwords are kept that could be checked. So programs can only be
+- * started as this user; for all others the logon fails, instead of starting the program as somebody else. */
++/* The password of the user who runs LSW isn't asked for by anything else, and programs get no rights with it that this
++ * one doesn't have already, so it isn't checked. All others need theirs. */
+ 
+ static void usage(void)
+ {
+@@ -101,22 +103,95 @@ static BOOL is_own_name( const WCHAR *arg, WCHAR *name )
+     return ret;
+ }
+ 
+-/* the password isn't used, but if it stayed in the console, the next program would read it */
+-static void ask_password( const WCHAR *user )
++static void ask_password( const WCHAR *user, WCHAR password[PWLEN + 1] )
+ {
+-    HANDLE console = GetStdHandle( STD_INPUT_HANDLE );
+-    WCHAR buffer[256];
+-    DWORD mode, count;
++    WCHAR prompt[512];
+ 
+-    output( L"Enter the password for %s: ", user );
+-    if (GetConsoleMode( console, &mode ))
++    swprintf( prompt, ARRAY_SIZE(prompt), L"Enter the password for %s: ", user );
++    read_secret( prompt, password, PWLEN + 1 );
++}
++
++/* /savecred keeps the password in the credential manager, under the name that Windows uses, too */
++static void get_target_name( const WCHAR *domain, const WCHAR *user, WCHAR *name, size_t size )
++{
++    swprintf( name, size, L"Domain:interactive=%s\\%s", domain, user );
++}
++
++static BOOL read_password( const WCHAR *domain, const WCHAR *user, WCHAR password[PWLEN + 1] )
++{
++    WCHAR name[512];
++    CREDENTIALW *cred;
++    BOOL ret = FALSE;
++
++    get_target_name( domain, user, name, ARRAY_SIZE(name) );
++    if (!CredReadW( name, CRED_TYPE_DOMAIN_PASSWORD, 0, &cred )) return FALSE;
++    if (cred->CredentialBlobSize && cred->CredentialBlobSize <= PWLEN * sizeof(WCHAR))
+     {
+-        SetConsoleMode( console, ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT );
+-        ReadConsoleW( console, buffer, ARRAY_SIZE(buffer), &count, NULL );
+-        SecureZeroMemory( buffer, sizeof(buffer) );
+-        SetConsoleMode( console, mode );
++        memcpy( password, cred->CredentialBlob, cred->CredentialBlobSize );
++        password[cred->CredentialBlobSize / sizeof(WCHAR)] = 0;
++        ret = TRUE;
+     }
+-    output( L"\r\n" );
++    CredFree( cred );
++    return ret;
++}
++
++static void save_password( const WCHAR *domain, const WCHAR *user, const WCHAR *password )
++{
++    WCHAR name[512], full_name[512];
++    CREDENTIALW cred = { 0 };
++
++    get_target_name( domain, user, name, ARRAY_SIZE(name) );
++    swprintf( full_name, ARRAY_SIZE(full_name), L"%s\\%s", domain, user );
++    cred.Type = CRED_TYPE_DOMAIN_PASSWORD;
++    cred.TargetName = name;
++    cred.UserName = full_name;
++    cred.Persist = CRED_PERSIST_ENTERPRISE;
++    cred.CredentialBlob = (BYTE *)password;
++    cred.CredentialBlobSize = wcslen( password ) * sizeof(WCHAR);
++    CredWriteW( &cred, 0 );
++}
++
++static int run_with_password( const WCHAR *arg, const WCHAR *own_name, const WCHAR *program, BOOL use_env, BOOL profile, BOOL save )
++{
++    WCHAR domain[256], user[256], password[PWLEN + 1], dir[MAX_PATH], *cmdline;
++    DWORD flags = profile ? LOGON_WITH_PROFILE : 0, code = 0;
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    BOOL known = FALSE;
++    const WCHAR *p;
++
++    /* the computer is the one of the own user */
++    if ((p = wcschr( own_name, '\\' ))) lstrcpynW( domain, own_name, min( ARRAY_SIZE(domain), p - own_name + 1 ) );
++    else domain[0] = 0;
++    lstrcpynW( user, arg, ARRAY_SIZE(user) );
++    if ((p = wcschr( arg, '\\' )))
++    {
++        if (!is_this_domain( arg, p - arg, domain )) lstrcpynW( domain, arg, min( ARRAY_SIZE(domain), p - arg + 1 ) );
++        lstrcpynW( user, p + 1, ARRAY_SIZE(user) );
++    }
++    else if ((p = wcsrchr( arg, '@' )))
++    {
++        if (!is_this_domain( p + 1, wcslen( p + 1 ), domain )) lstrcpynW( domain, p + 1, ARRAY_SIZE(domain) );
++        lstrcpynW( user, arg, min( ARRAY_SIZE(user), p - arg + 1 ) );
++    }
++
++    if (save) known = read_password( domain, user, password );
++    if (!known) ask_password( arg, password );
++    output( L"Attempting to start %s as user \"%s\\%s\" ...\r\n", program, domain, user );
++
++    if (!use_env) GetSystemDirectoryW( dir, ARRAY_SIZE(dir) );
++    if (!(cmdline = wcsdup( program ))) return 1;
++    if (CreateProcessWithLogonW( user, domain, password, flags, NULL, cmdline, CREATE_UNICODE_ENVIRONMENT,
++                                 use_env ? GetEnvironmentStringsW() : NULL, use_env ? NULL : dir, &si, &pi ))
++    {
++        CloseHandle( pi.hThread );
++        CloseHandle( pi.hProcess );
++        if (save && !known) save_password( domain, user, password );
++    }
++    else code = GetLastError();
++    free( cmdline );
++    SecureZeroMemory( password, sizeof(password) );
++    return code ? run_error( program, code ) : 0;
+ }
+ 
+ static BOOL start_program( HANDLE token, const WCHAR *program, void *env, const WCHAR *dir )
+@@ -172,25 +247,23 @@ static int run_with_level( const WCHAR *arg, const WCHAR *program )
+     return code ? run_error( program, code ) : 0;
+ }
+ 
+-static int run_as_user( const WCHAR *user, const WCHAR *program, BOOL use_env, BOOL net_only, BOOL saved )
++static int run_as_user( const WCHAR *user, const WCHAR *program, BOOL use_env, BOOL net_only, BOOL saved, BOOL profile )
+ {
+-    WCHAR name[256], system_dir[MAX_PATH];
++    WCHAR name[256], password[PWLEN + 1], system_dir[MAX_PATH];
+     ULONG size = ARRAY_SIZE(name);
+     void *env = NULL;
+     DWORD code = 0;
+     HANDLE token;
+ 
+     if (!GetUserNameExW( NameSamCompatible, name, &size )) return run_error( program, GetLastError() );
+-    if (!saved) ask_password( user );
++    if (!net_only && !is_own_name( user, name )) return run_with_password( user, name, program, use_env, profile, saved );
+ 
+-    if (!net_only && !is_own_name( user, name ))
++    if (!saved)
+     {
+-        output( L"Attempting to start %s as user \"%s\" ...\r\n", program, user );
+-        run_error( program, ERROR_LOGON_FAILURE );
+-        error( L"Programs can only be started as %s, there are no other users.\r\n", name );
+-        return 1;
++        /* if it stayed in the console, the next program would read it */
++        ask_password( user, password );
++        SecureZeroMemory( password, sizeof(password) );
+     }
+-
+     output( L"Attempting to start %s as user \"%s\" ...\r\n", program, net_only ? user : name );
+     if (net_only)
+         error( L"The program runs as %s, and the user name and password are not used for remote access:\r\n"
+@@ -248,5 +321,5 @@ int __cdecl wmain( int argc, WCHAR *argv[] )
+         error( L"RUNAS ERROR: Smart cards aren't supported.\r\n" );
+         return 1;
+     }
+-    return run_as_user( user, argv[i], use_env, net_only, saved );
++    return run_as_user( user, argv[i], use_env, net_only, saved, !no_profile );
+ }
+-- 
+2.43.0
+

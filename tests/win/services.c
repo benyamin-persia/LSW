@@ -19,6 +19,8 @@
 #include <shlobj.h>
 #include <userenv.h>
 #include <wtsapi32.h>
+#include <lm.h>
+#include <ntsecapi.h>
 
 #include "wintest.h"
 
@@ -685,6 +687,138 @@ static void test_account( const WCHAR *path, const WCHAR *account, DWORD type, c
     CloseServiceHandle( handle );
 }
 
+static BOOL add_right( const WCHAR *name, const WCHAR *right )
+{
+    LSA_OBJECT_ATTRIBUTES attr = { sizeof(attr) };
+    LSA_UNICODE_STRING str = { wcslen( right ) * 2, wcslen( right ) * 2 + 2, (WCHAR *)right };
+    char sid[SECURITY_MAX_SID_SIZE];
+    WCHAR domain[100];
+    DWORD size = sizeof(sid), len = ARRAYSIZE(domain);
+    LSA_HANDLE policy;
+    SID_NAME_USE use;
+    NTSTATUS status;
+
+    if (!LookupAccountNameW( NULL, name, sid, &size, domain, &len, &use )) return FALSE;
+    if (LsaOpenPolicy( NULL, &attr, POLICY_ALL_ACCESS, &policy )) return FALSE;
+    status = LsaAddAccountRights( policy, sid, &str, 1 );
+    LsaClose( policy );
+    return !status;
+}
+
+static DWORD start_and_wait( SC_HANDLE handle, char log[8192] )
+{
+    DWORD size, i;
+    HANDLE file;
+
+    log[0] = 0;
+    DeleteFileW( log_path );
+    if (!StartServiceW( handle, 0, NULL )) return GetLastError();
+    for (i = 0; i < 600 && !strstr( log, "done\n" ); i++)
+    {
+        Sleep( 100 );
+        size = 0;
+        file = CreateFileW( log_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+        if (file == INVALID_HANDLE_VALUE) continue;
+        ReadFile( file, log, 8191, &size, NULL );
+        CloseHandle( file );
+        log[size] = 0;
+    }
+    return 0;
+}
+
+/* an account with a password, as installers of databases make one */
+static void test_user( const WCHAR *path )
+{
+    static WCHAR name[] = L"lsw_service_user", password[] = L"Pass word 1!";
+    char log[8192], expect[MAX_PATH], account_name[] = "lsw_service_user", sidA[200];
+    WCHAR command[2 * MAX_PATH + 50], account[100], domain[100], *str;
+    USER_INFO_1 info = { name, password, 0, USER_PRIV_USER, NULL, NULL, UF_SCRIPT | UF_DONT_EXPIRE_PASSWD };
+    char sid[SECURITY_MAX_SID_SIZE];
+    DWORD size, len, ret, i;
+    SERVICE_STATUS state;
+    SC_HANDLE handle;
+    SID_NAME_USE use;
+    HKEY key;
+
+    NetUserDel( NULL, name );
+    swprintf( command, ARRAYSIZE(command), L"%ls account", path );
+    handle = CreateServiceW( manager, L"LswTestUser", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START,
+                             SERVICE_ERROR_IGNORE, command, NULL, NULL, NULL, L".\\lsw_service_user", password );
+    CHECK( !handle && GetLastError() == ERROR_INVALID_SERVICE_ACCOUNT, "error %lu", GetLastError() );
+    if (handle)
+    {
+        DeleteService( handle );
+        CloseServiceHandle( handle );
+    }
+
+    ret = NetUserAdd( NULL, 1, (BYTE *)&info, NULL );
+    CHECK( !ret, "error %lu", ret );
+    handle = CreateServiceW( manager, L"LswTestUser", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START,
+                             SERVICE_ERROR_IGNORE, command, NULL, NULL, NULL, L".\\lsw_service_user", password );
+    CHECK( handle != NULL, "error %lu", GetLastError() );
+    if (!handle) return;
+    ret = start_and_wait( handle, log );
+    CHECK( ret == ERROR_SERVICE_LOGON_FAILED, "without the right: error %lu", ret );
+    CHECK( add_right( name, L"SeServiceLogonRight" ), "can't add the right" );
+
+    for (i = 0; i < 2; i++)
+    {
+        ret = start_and_wait( handle, log );
+        CHECK( !ret, "error %lu", ret );
+        CHECK( !strcmp( get_entry( log, "service", "name" ), account_name ), "%s", log );
+        size = sizeof(sid);
+        len = ARRAYSIZE(domain);
+        LookupAccountNameW( NULL, name, sid, &size, domain, &len, &use );
+        ConvertSidToStringSidW( sid, &str );
+        WideCharToMultiByte( CP_ACP, 0, str, -1, sidA, sizeof(sidA), NULL, NULL );
+        LocalFree( str );
+        CHECK( !strcmp( get_entry( log, "service", "sid" ), sidA ), "%s", log );
+        CHECK( !strcmp( get_entry( log, "service", "label" ), "S-1-16-12288" ), "%s", log );
+        CHECK( !strcmp( get_entry( log, "service", "session" ), "0" ), "%s", log );
+        CHECK( !strcmp( get_entry( log, "service", "station" ), "other" ), "%s", log );
+        CHECK( !strcmp( get_entry( log, "service", "registry" ), "1" ), "%s", log );
+        CHECK( strstr( log, "group=S-1-5-6\n" ) != NULL, "%s", log );
+        sprintf( expect, "C:\\users\\%s", account_name );
+        CHECK( !_strnicmp( get_entry( log, "service", "profile" ), expect, strlen( expect ) ), "%s", log );
+        CHECK( strstr( get_entry( log, "service", "local" ), "\\AppData\\Local" ) != NULL, "%s", log );
+        CHECK( !strcmp( get_entry( log, "service", "exists" ), "1" ), "%s", log );
+        ControlService( handle, SERVICE_CONTROL_STOP, &state );
+        ret = wait_state( handle, SERVICE_STOPPED, 30000 );
+        CHECK( ret == SERVICE_STOPPED, "state %lu", ret );
+
+        if (i) break;
+        /* the name can have the computer in front, too */
+        size = ARRAYSIZE(account);
+        GetComputerNameW( account, &size );
+        wcscat( account, L"\\lsw_service_user" );
+        ret = ChangeServiceConfigW( handle, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL,
+                                    account, L"wrong", NULL );
+        CHECK( ret, "error %lu", GetLastError() );
+        ret = start_and_wait( handle, log );
+        CHECK( ret == ERROR_SERVICE_LOGON_FAILED, "with a wrong password: error %lu", ret );
+        ret = ChangeServiceConfigW( handle, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL,
+                                    L"nobody at all", password, NULL );
+        CHECK( !ret && GetLastError() == ERROR_INVALID_SERVICE_ACCOUNT, "error %lu", GetLastError() );
+        ret = ChangeServiceConfigW( handle, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL,
+                                    account, password, NULL );
+        CHECK( ret, "error %lu", GetLastError() );
+    }
+    CHECK( DeleteService( handle ), "error %lu", GetLastError() );
+    CloseServiceHandle( handle );
+
+    /* the profile is unloaded a little later */
+    MultiByteToWideChar( CP_ACP, 0, sidA, -1, account, ARRAYSIZE(account) );
+    for (i = 0; i < 100 && !RegOpenKeyExW( HKEY_USERS, account, 0, KEY_READ, &key ); i++)
+    {
+        RegCloseKey( key );
+        Sleep( 100 );
+    }
+    CHECK( i < 100, "the profile is still loaded" );
+    CHECK( DeleteProfileW( account, NULL, NULL ), "error %lu", GetLastError() );
+    ret = NetUserDel( NULL, name );
+    CHECK( !ret, "error %lu", ret );
+}
+
 static void test_accounts( const WCHAR *path )
 {
     WTS_SESSION_INFOW *sessions;
@@ -696,6 +830,8 @@ static void test_accounts( const WCHAR *path )
     test_account( path, L"LocalSystem", SERVICE_INTERACTIVE_PROCESS, "SYSTEM", "S-1-5-18", "system32\\config\\systemprofile" );
     test_account( path, L"NT AUTHORITY\\LocalService", 0, "LOCAL SERVICE", "S-1-5-19", "ServiceProfiles\\LocalService" );
     test_account( path, L"NT AUTHORITY\\NetworkService", 0, NULL, "S-1-5-20", "ServiceProfiles\\NetworkService" );
+
+    test_user( path );
 
     ret = WTSEnumerateSessionsW( NULL, 0, 1, &sessions, &count );
     CHECK( ret && count == 2, "%d %lu", ret, count );

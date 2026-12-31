@@ -1,0 +1,1428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 00:49:48 +0000
+Subject: [PATCH] netmsg: New DLL with the messages of the network functions.
+
+Programs look there for the texts of error codes from 2100.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac            |    1 +
+ dlls/netmsg/Makefile.in |    6 +
+ dlls/netmsg/netmsg.mc   | 1378 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 1385 insertions(+)
+ create mode 100644 dlls/netmsg/Makefile.in
+ create mode 100644 dlls/netmsg/netmsg.mc
+
+diff --git a/configure.ac b/configure.ac
+index 6f601786..33c50e2c 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3163,6 +3163,7 @@ WINE_CONFIG_MAKEFILE(dlls/netapi32/tests)
+ WINE_CONFIG_MAKEFILE(dlls/netcfgx)
+ WINE_CONFIG_MAKEFILE(dlls/netcfgx/tests)
+ WINE_CONFIG_MAKEFILE(dlls/netio.sys)
++WINE_CONFIG_MAKEFILE(dlls/netmsg)
+ WINE_CONFIG_MAKEFILE(dlls/netprofm)
+ WINE_CONFIG_MAKEFILE(dlls/netprofm/tests)
+ WINE_CONFIG_MAKEFILE(dlls/netutils)
+diff --git a/dlls/netmsg/Makefile.in b/dlls/netmsg/Makefile.in
+new file mode 100644
+index 00000000..acb0f3cd
+--- /dev/null
++++ b/dlls/netmsg/Makefile.in
+@@ -0,0 +1,6 @@
++MODULE    = netmsg.dll
++
++EXTRADLLFLAGS = -Wb,--data-only
++
++SOURCES = \
++	netmsg.mc
+diff --git a/dlls/netmsg/netmsg.mc b/dlls/netmsg/netmsg.mc
+new file mode 100644
+index 00000000..c258b7bc
+--- /dev/null
++++ b/dlls/netmsg/netmsg.mc
+@@ -0,0 +1,1378 @@
++; Messages of the network functions
++;
++; Copyright 2026 LSW contributors
++;
++; This library is free software; you can redistribute it and/or
++; modify it under the terms of the GNU Lesser General Public
++; License as published by the Free Software Foundation; either
++; version 2.1 of the License, or (at your option) any later version.
++;
++; This library is distributed in the hope that it will be useful,
++; but WITHOUT ANY WARRANTY; without even the implied warranty of
++; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++; Lesser General Public License for more details.
++;
++; You should have received a copy of the GNU Lesser General Public
++; License along with this library; if not, write to the Free Software
++; Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++;
++
++MessageIdTypedef=DWORD
++
++LanguageNames=(ENU=0x409:netmsg)
++
++SeverityNames=(Success=0x0:STATUS_SEVERITY_SUCCESS)
++FacilityNames=(Null=0x0:FACILITY_NULL)
++
++MessageId=2102
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NetNotStarted
++Language=ENU
++The network driver isn't installed.
++.
++
++MessageId=2103
++Severity=Success
++Facility=Null
++SymbolicName=NERR_UnknownServer
++Language=ENU
++The server isn't in the list of servers.
++.
++
++MessageId=2105
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NoNetworkResource
++Language=ENU
++There aren't enough network resources.
++.
++
++MessageId=2106
++Severity=Success
++Facility=Null
++SymbolicName=NERR_RemoteOnly
++Language=ENU
++This operation isn't possible on workstations.
++.
++
++MessageId=2107
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DevNotRedirected
++Language=ENU
++The device isn't connected.
++.
++
++MessageId=2114
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ServerNotStarted
++Language=ENU
++The Server service is not started.
++.
++
++MessageId=2115
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ItemNotFound
++Language=ENU
++The queue is empty.
++.
++
++MessageId=2116
++Severity=Success
++Facility=Null
++SymbolicName=NERR_UnknownDevDir
++Language=ENU
++The device or directory doesn't exist.
++.
++
++MessageId=2117
++Severity=Success
++Facility=Null
++SymbolicName=NERR_RedirectedPath
++Language=ENU
++The operation isn't possible for a resource that is redirected.
++.
++
++MessageId=2118
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DuplicateShare
++Language=ENU
++The name has already been shared.
++.
++
++MessageId=2119
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NoRoom
++Language=ENU
++The server is out of a resource that was requested.
++.
++
++MessageId=2121
++Severity=Success
++Facility=Null
++SymbolicName=NERR_TooManyItems
++Language=ENU
++The request is for more items than there can be.
++.
++
++MessageId=2122
++Severity=Success
++Facility=Null
++SymbolicName=NERR_InvalidMaxUsers
++Language=ENU
++The number of users isn't valid.
++.
++
++MessageId=2123
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BufTooSmall
++Language=ENU
++The buffer is too small for the data.
++.
++
++MessageId=2127
++Severity=Success
++Facility=Null
++SymbolicName=NERR_RemoteErr
++Language=ENU
++An error has occurred on the other computer.
++.
++
++MessageId=2131
++Severity=Success
++Facility=Null
++SymbolicName=NERR_LanmanIniError
++Language=ENU
++The configuration of the network can't be read or isn't valid.
++.
++
++MessageId=2136
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NetworkError
++Language=ENU
++A general network error has occurred.
++.
++
++MessageId=2137
++Severity=Success
++Facility=Null
++SymbolicName=NERR_WkstaInconsistentState
++Language=ENU
++The Workstation service is in an inconsistent state. Restart the computer before you start the service again.
++.
++
++MessageId=2138
++Severity=Success
++Facility=Null
++SymbolicName=NERR_WkstaNotStarted
++Language=ENU
++The Workstation service has not been started.
++.
++
++MessageId=2139
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BrowserNotStarted
++Language=ENU
++The information isn't available, because the Browser service has not been started.
++.
++
++MessageId=2140
++Severity=Success
++Facility=Null
++SymbolicName=NERR_InternalError
++Language=ENU
++An internal error has occurred.
++.
++
++MessageId=2141
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BadTransactConfig
++Language=ENU
++The server isn't configured for transactions.
++.
++
++MessageId=2142
++Severity=Success
++Facility=Null
++SymbolicName=NERR_InvalidAPI
++Language=ENU
++The server doesn't support this function.
++.
++
++MessageId=2143
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BadEventName
++Language=ENU
++The name of the event isn't valid.
++.
++
++MessageId=2144
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DupNameReboot
++Language=ENU
++The name of the computer exists already in the network. Change it and restart the computer.
++.
++
++MessageId=2146
++Severity=Success
++Facility=Null
++SymbolicName=NERR_CfgCompNotFound
++Language=ENU
++The component can't be found in the configuration.
++.
++
++MessageId=2147
++Severity=Success
++Facility=Null
++SymbolicName=NERR_CfgParamNotFound
++Language=ENU
++The parameter can't be found in the configuration.
++.
++
++MessageId=2149
++Severity=Success
++Facility=Null
++SymbolicName=NERR_LineTooLong
++Language=ENU
++A line in the configuration is too long.
++.
++
++MessageId=2150
++Severity=Success
++Facility=Null
++SymbolicName=NERR_QNotFound
++Language=ENU
++The printer doesn't exist.
++.
++
++MessageId=2151
++Severity=Success
++Facility=Null
++SymbolicName=NERR_JobNotFound
++Language=ENU
++The print job doesn't exist.
++.
++
++MessageId=2152
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DestNotFound
++Language=ENU
++The destination of the printer can't be found.
++.
++
++MessageId=2153
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DestExists
++Language=ENU
++The destination of the printer exists already.
++.
++
++MessageId=2154
++Severity=Success
++Facility=Null
++SymbolicName=NERR_QExists
++Language=ENU
++The queue of the printer exists already.
++.
++
++MessageId=2161
++Severity=Success
++Facility=Null
++SymbolicName=NERR_SpoolerNotLoaded
++Language=ENU
++The spooler isn't running.
++.
++
++MessageId=2166
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DriverNotFound
++Language=ENU
++The driver of the printer isn't known.
++.
++
++MessageId=2180
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ServiceTableLocked
++Language=ENU
++The database of services is locked, or the service doesn't answer.
++.
++
++MessageId=2181
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ServiceTableFull
++Language=ENU
++The table of services is full.
++.
++
++MessageId=2182
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ServiceInstalled
++Language=ENU
++The requested service has already been started.
++.
++
++MessageId=2183
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ServiceEntryLocked
++Language=ENU
++The service does not respond to control actions.
++.
++
++MessageId=2184
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ServiceNotInstalled
++Language=ENU
++The service has not been started.
++.
++
++MessageId=2185
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BadServiceName
++Language=ENU
++The service name is invalid.
++.
++
++MessageId=2186
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ServiceCtlTimeout
++Language=ENU
++The service is not responding to the control function.
++.
++
++MessageId=2187
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ServiceCtlBusy
++Language=ENU
++The service control is busy.
++.
++
++MessageId=2188
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BadServiceProgName
++Language=ENU
++The name of the service's program isn't valid in the configuration.
++.
++
++MessageId=2189
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ServiceNotCtrl
++Language=ENU
++The service can't be controlled in its present state.
++.
++
++MessageId=2190
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ServiceKillProc
++Language=ENU
++The service ended unexpectedly.
++.
++
++MessageId=2191
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ServiceCtlNotValid
++Language=ENU
++The requested pause, continue, or stop is not valid for this service.
++.
++
++MessageId=2192
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NotInDispatchTbl
++Language=ENU
++The service couldn't be found in the table of the dispatcher.
++.
++
++MessageId=2193
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BadControlRecv
++Language=ENU
++The pipe of the service has failed to read.
++.
++
++MessageId=2194
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ServiceNotStarting
++Language=ENU
++No thread could be made for the new service.
++.
++
++MessageId=2200
++Severity=Success
++Facility=Null
++SymbolicName=NERR_AlreadyLoggedOn
++Language=ENU
++This computer is already logged on to the network.
++.
++
++MessageId=2201
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NotLoggedOn
++Language=ENU
++The computer isn't logged on to the network.
++.
++
++MessageId=2202
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BadUsername
++Language=ENU
++The user name or group name isn't valid.
++.
++
++MessageId=2203
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BadPassword
++Language=ENU
++The password parameter is invalid.
++.
++
++MessageId=2209
++Severity=Success
++Facility=Null
++SymbolicName=NERR_LogonsPaused
++Language=ENU
++Logons are paused.
++.
++
++MessageId=2210
++Severity=Success
++Facility=Null
++SymbolicName=NERR_LogonServerConflict
++Language=ENU
++There is a conflict between the logon servers.
++.
++
++MessageId=2211
++Severity=Success
++Facility=Null
++SymbolicName=NERR_LogonNoUserPath
++Language=ENU
++The server has no valid path for this user.
++.
++
++MessageId=2212
++Severity=Success
++Facility=Null
++SymbolicName=NERR_LogonScriptError
++Language=ENU
++An error occurred while loading or running the logon script.
++.
++
++MessageId=2214
++Severity=Success
++Facility=Null
++SymbolicName=NERR_StandaloneLogon
++Language=ENU
++No logon server was given. The computer is logged on as a standalone one.
++.
++
++MessageId=2215
++Severity=Success
++Facility=Null
++SymbolicName=NERR_LogonServerNotFound
++Language=ENU
++The logon server can't be found.
++.
++
++MessageId=2216
++Severity=Success
++Facility=Null
++SymbolicName=NERR_LogonDomainExists
++Language=ENU
++The computer has already a logon domain.
++.
++
++MessageId=2217
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NonValidatedLogon
++Language=ENU
++The logon server couldn't check the logon.
++.
++
++MessageId=2219
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ACFNotFound
++Language=ENU
++The database of security can't be found.
++.
++
++MessageId=2220
++Severity=Success
++Facility=Null
++SymbolicName=NERR_GroupNotFound
++Language=ENU
++The group name could not be found.
++.
++
++MessageId=2221
++Severity=Success
++Facility=Null
++SymbolicName=NERR_UserNotFound
++Language=ENU
++The user name could not be found.
++.
++
++MessageId=2222
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ResourceNotFound
++Language=ENU
++The resource name could not be found.
++.
++
++MessageId=2223
++Severity=Success
++Facility=Null
++SymbolicName=NERR_GroupExists
++Language=ENU
++The group already exists.
++.
++
++MessageId=2224
++Severity=Success
++Facility=Null
++SymbolicName=NERR_UserExists
++Language=ENU
++The account already exists.
++.
++
++MessageId=2225
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ResourceExists
++Language=ENU
++The resource permission list already exists.
++.
++
++MessageId=2226
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NotPrimary
++Language=ENU
++This operation is only allowed on the primary domain controller of the domain.
++.
++
++MessageId=2227
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ACFNotLoaded
++Language=ENU
++The database of security has not been started.
++.
++
++MessageId=2228
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ACFNoRoom
++Language=ENU
++There are too many names in the database of user accounts.
++.
++
++MessageId=2229
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ACFFileIOFail
++Language=ENU
++A disk error has occurred.
++.
++
++MessageId=2230
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ACFTooManyLists
++Language=ENU
++The limit of 64 entries per resource was exceeded.
++.
++
++MessageId=2231
++Severity=Success
++Facility=Null
++SymbolicName=NERR_UserLogon
++Language=ENU
++A user who has a session can't be deleted.
++.
++
++MessageId=2232
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ACFNoParent
++Language=ENU
++The parent directory can't be found.
++.
++
++MessageId=2233
++Severity=Success
++Facility=Null
++SymbolicName=NERR_CanNotGrowSegment
++Language=ENU
++The database of security can't grow in memory.
++.
++
++MessageId=2234
++Severity=Success
++Facility=Null
++SymbolicName=NERR_SpeGroupOp
++Language=ENU
++This operation is not allowed on this special group.
++.
++
++MessageId=2235
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NotInCache
++Language=ENU
++This user isn't known in the session of the user accounts.
++.
++
++MessageId=2236
++Severity=Success
++Facility=Null
++SymbolicName=NERR_UserInGroup
++Language=ENU
++The user already belongs to this group.
++.
++
++MessageId=2237
++Severity=Success
++Facility=Null
++SymbolicName=NERR_UserNotInGroup
++Language=ENU
++The user does not belong to this group.
++.
++
++MessageId=2238
++Severity=Success
++Facility=Null
++SymbolicName=NERR_AccountUndefined
++Language=ENU
++This user account is undefined.
++.
++
++MessageId=2239
++Severity=Success
++Facility=Null
++SymbolicName=NERR_AccountExpired
++Language=ENU
++This user account has expired.
++.
++
++MessageId=2240
++Severity=Success
++Facility=Null
++SymbolicName=NERR_InvalidWorkstation
++Language=ENU
++The user is not allowed to log on from this workstation.
++.
++
++MessageId=2241
++Severity=Success
++Facility=Null
++SymbolicName=NERR_InvalidLogonHours
++Language=ENU
++The user is not allowed to log on at this time.
++.
++
++MessageId=2242
++Severity=Success
++Facility=Null
++SymbolicName=NERR_PasswordExpired
++Language=ENU
++The password of this user has expired.
++.
++
++MessageId=2243
++Severity=Success
++Facility=Null
++SymbolicName=NERR_PasswordCantChange
++Language=ENU
++The password of this user cannot change.
++.
++
++MessageId=2244
++Severity=Success
++Facility=Null
++SymbolicName=NERR_PasswordHistConflict
++Language=ENU
++This password cannot be used now.
++.
++
++MessageId=2245
++Severity=Success
++Facility=Null
++SymbolicName=NERR_PasswordTooShort
++Language=ENU
++The password does not meet the password policy requirements. Check the minimum password length, password complexity and password history requirements.
++.
++
++MessageId=2246
++Severity=Success
++Facility=Null
++SymbolicName=NERR_PasswordTooRecent
++Language=ENU
++The password of this user is too recent to change.
++.
++
++MessageId=2247
++Severity=Success
++Facility=Null
++SymbolicName=NERR_InvalidDatabase
++Language=ENU
++The database of security is damaged.
++.
++
++MessageId=2248
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DatabaseUpToDate
++Language=ENU
++No updates are necessary for this copy of the database.
++.
++
++MessageId=2249
++Severity=Success
++Facility=Null
++SymbolicName=NERR_SyncRequired
++Language=ENU
++This copy of the database is outdated and has to be updated.
++.
++
++MessageId=2250
++Severity=Success
++Facility=Null
++SymbolicName=NERR_UseNotFound
++Language=ENU
++The network connection could not be found.
++.
++
++MessageId=2251
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BadAsgType
++Language=ENU
++The type of the connection isn't valid.
++.
++
++MessageId=2252
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DeviceIsShared
++Language=ENU
++This device is shared at the moment.
++.
++
++MessageId=2270
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NoComputerName
++Language=ENU
++The name of the computer couldn't be added as an alias for messages.
++.
++
++MessageId=2271
++Severity=Success
++Facility=Null
++SymbolicName=NERR_MsgAlreadyStarted
++Language=ENU
++The Messenger service has already been started.
++.
++
++MessageId=2273
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NameNotFound
++Language=ENU
++The alias for messages can't be found in the network.
++.
++
++MessageId=2276
++Severity=Success
++Facility=Null
++SymbolicName=NERR_AlreadyExists
++Language=ENU
++The alias for messages exists already.
++.
++
++MessageId=2277
++Severity=Success
++Facility=Null
++SymbolicName=NERR_TooManyNames
++Language=ENU
++There can't be more aliases for messages.
++.
++
++MessageId=2284
++Severity=Success
++Facility=Null
++SymbolicName=NERR_MsgNotStarted
++Language=ENU
++The Messenger service has not been started.
++.
++
++MessageId=2294
++Severity=Success
++Facility=Null
++SymbolicName=NERR_InvalidDevice
++Language=ENU
++The name of the device isn't valid.
++.
++
++MessageId=2297
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DuplicateName
++Language=ENU
++There are two such names in the network.
++.
++
++MessageId=2310
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NetNameNotFound
++Language=ENU
++This shared resource does not exist.
++.
++
++MessageId=2311
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DeviceNotShared
++Language=ENU
++This device is not shared.
++.
++
++MessageId=2312
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ClientNameNotFound
++Language=ENU
++A session does not exist with that computer name.
++.
++
++MessageId=2314
++Severity=Success
++Facility=Null
++SymbolicName=NERR_FileIdNotFound
++Language=ENU
++There is not an open file with that identification number.
++.
++
++MessageId=2315
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ExecFailure
++Language=ENU
++A command for remote administration has failed.
++.
++
++MessageId=2316
++Severity=Success
++Facility=Null
++SymbolicName=NERR_TmpFile
++Language=ENU
++A temporary file couldn't be opened.
++.
++
++MessageId=2317
++Severity=Success
++Facility=Null
++SymbolicName=NERR_TooMuchData
++Language=ENU
++Too much data came back from a command for remote administration.
++.
++
++MessageId=2318
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DeviceShareConflict
++Language=ENU
++This device can't be shared as a printer and as something else.
++.
++
++MessageId=2319
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BrowserTableIncomplete
++Language=ENU
++The list of servers may be incomplete.
++.
++
++MessageId=2320
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NotLocalDomain
++Language=ENU
++The domain isn't active on this computer.
++.
++
++MessageId=2321
++Severity=Success
++Facility=Null
++SymbolicName=NERR_IsDfsShare
++Language=ENU
++The share has to be removed from the distributed file system before it can be deleted.
++.
++
++MessageId=2331
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DevInvalidOpCode
++Language=ENU
++The operation isn't valid for this device.
++.
++
++MessageId=2332
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DevNotFound
++Language=ENU
++This device can't be shared.
++.
++
++MessageId=2333
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DevNotOpen
++Language=ENU
++This device was not open.
++.
++
++MessageId=2338
++Severity=Success
++Facility=Null
++SymbolicName=NERR_QueueNotFound
++Language=ENU
++The queue doesn't exist.
++.
++
++MessageId=2351
++Severity=Success
++Facility=Null
++SymbolicName=NERR_InvalidComputer
++Language=ENU
++This computer name is invalid.
++.
++
++MessageId=2354
++Severity=Success
++Facility=Null
++SymbolicName=NERR_MaxLenExceeded
++Language=ENU
++The string and the prefix for it are too long.
++.
++
++MessageId=2356
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BadComponent
++Language=ENU
++This component of the path is invalid.
++.
++
++MessageId=2357
++Severity=Success
++Facility=Null
++SymbolicName=NERR_CantType
++Language=ENU
++The type of the input couldn't be determined.
++.
++
++MessageId=2362
++Severity=Success
++Facility=Null
++SymbolicName=NERR_TooManyEntries
++Language=ENU
++The buffer for types is too small.
++.
++
++MessageId=2392
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ShareNotFound
++Language=ENU
++The share doesn't exist.
++.
++
++MessageId=2401
++Severity=Success
++Facility=Null
++SymbolicName=NERR_OpenFiles
++Language=ENU
++There are open files on the connection.
++.
++
++MessageId=2402
++Severity=Success
++Facility=Null
++SymbolicName=NERR_ActiveConns
++Language=ENU
++Active connections still exist.
++.
++
++MessageId=2403
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BadPasswordCore
++Language=ENU
++This share name or password is invalid.
++.
++
++MessageId=2404
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DevInUse
++Language=ENU
++The device is being accessed by an active process.
++.
++
++MessageId=2405
++Severity=Success
++Facility=Null
++SymbolicName=NERR_LocalDrive
++Language=ENU
++The drive letter is in use locally.
++.
++
++MessageId=2430
++Severity=Success
++Facility=Null
++SymbolicName=NERR_AlertExists
++Language=ENU
++The client is already registered for this event.
++.
++
++MessageId=2434
++Severity=Success
++Facility=Null
++SymbolicName=NERR_AcctLimitExceeded
++Language=ENU
++The restrictions of the account don't allow this logon.
++.
++
++MessageId=2452
++Severity=Success
++Facility=Null
++SymbolicName=NERR_LastAdmin
++Language=ENU
++The operation is not allowed on the last administrative account.
++.
++
++MessageId=2453
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DCNotFound
++Language=ENU
++Could not find domain controller for this domain.
++.
++
++MessageId=2454
++Severity=Success
++Facility=Null
++SymbolicName=NERR_LogonTrackingError
++Language=ENU
++The logon information for this user couldn't be set.
++.
++
++MessageId=2455
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NetlogonNotStarted
++Language=ENU
++The Netlogon service has not been started.
++.
++
++MessageId=2457
++Severity=Success
++Facility=Null
++SymbolicName=NERR_TimeDiffAtDC
++Language=ENU
++The clocks of this computer and of the domain controller differ too much.
++.
++
++MessageId=2458
++Severity=Success
++Facility=Null
++SymbolicName=NERR_PasswordMismatch
++Language=ENU
++A password mismatch has been detected.
++.
++
++MessageId=2460
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NoSuchServer
++Language=ENU
++The server doesn't have this identification number.
++.
++
++MessageId=2461
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NoSuchSession
++Language=ENU
++The session doesn't have this identification number.
++.
++
++MessageId=2462
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NoSuchConnection
++Language=ENU
++The connection doesn't have this identification number.
++.
++
++MessageId=2463
++Severity=Success
++Facility=Null
++SymbolicName=NERR_TooManyServers
++Language=ENU
++There is no space for another entry in the table of servers.
++.
++
++MessageId=2464
++Severity=Success
++Facility=Null
++SymbolicName=NERR_TooManySessions
++Language=ENU
++There is no space for another entry in the table of sessions.
++.
++
++MessageId=2465
++Severity=Success
++Facility=Null
++SymbolicName=NERR_TooManyConnections
++Language=ENU
++There is no space for another entry in the table of connections.
++.
++
++MessageId=2466
++Severity=Success
++Facility=Null
++SymbolicName=NERR_TooManyFiles
++Language=ENU
++There is no space for another entry in the table of open files.
++.
++
++MessageId=2467
++Severity=Success
++Facility=Null
++SymbolicName=NERR_NoAlternateServers
++Language=ENU
++No alternate server is registered.
++.
++
++MessageId=2470
++Severity=Success
++Facility=Null
++SymbolicName=NERR_TryDownLevel
++Language=ENU
++Try the older form of the remote procedure call.
++.
++
++MessageId=2550
++Severity=Success
++Facility=Null
++SymbolicName=NERR_BrowserConfiguredToNotRun
++Language=ENU
++The Browser service was configured not to run.
++.
++
++MessageId=2660
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DfsInternalCorruption
++Language=ENU
++The data of the distributed file system is damaged.
++.
++
++MessageId=2662
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DfsNoSuchVolume
++Language=ENU
++The volume doesn't exist in the distributed file system.
++.
++
++MessageId=2663
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DfsVolumeAlreadyExists
++Language=ENU
++The volume exists already in the distributed file system.
++.
++
++MessageId=2664
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DfsAlreadyShared
++Language=ENU
++The share exists already in the distributed file system.
++.
++
++MessageId=2665
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DfsNoSuchShare
++Language=ENU
++The share doesn't exist in the distributed file system.
++.
++
++MessageId=2690
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DfsInternalError
++Language=ENU
++An internal error has occurred in the distributed file system.
++.
++
++MessageId=2691
++Severity=Success
++Facility=Null
++SymbolicName=NERR_SetupAlreadyJoined
++Language=ENU
++This computer is already joined to a domain.
++.
++
++MessageId=2692
++Severity=Success
++Facility=Null
++SymbolicName=NERR_SetupNotJoined
++Language=ENU
++This computer is not currently joined to a domain.
++.
++
++MessageId=2693
++Severity=Success
++Facility=Null
++SymbolicName=NERR_SetupDomainController
++Language=ENU
++This computer is a domain controller and cannot be unjoined from a domain.
++.
++
++MessageId=2694
++Severity=Success
++Facility=Null
++SymbolicName=NERR_DefaultJoinRequired
++Language=ENU
++The domain controller can't make computer accounts in this place of the directory. Try again without it.
++.
++
++MessageId=2695
++Severity=Success
++Facility=Null
++SymbolicName=NERR_InvalidWorkgroupName
++Language=ENU
++The specified workgroup name is invalid.
++.
++
++MessageId=2701
++Severity=Success
++Facility=Null
++SymbolicName=NERR_PasswordMustChange
++Language=ENU
++The password of this user must change before the first logon.
++.
++
++MessageId=2702
++Severity=Success
++Facility=Null
++SymbolicName=NERR_AccountLockedOut
++Language=ENU
++The account of this user is locked at the moment.
++.
++
++MessageId=2703
++Severity=Success
++Facility=Null
++SymbolicName=NERR_PasswordTooLong
++Language=ENU
++The password is longer than the password policy allows.
++.
++
++MessageId=2704
++Severity=Success
++Facility=Null
++SymbolicName=NERR_PasswordNotComplexEnough
++Language=ENU
++The password doesn't meet the complexity rules of the password policy.
++.
++
++MessageId=2705
++Severity=Success
++Facility=Null
++SymbolicName=NERR_PasswordFilterError
++Language=ENU
++The password doesn't meet the rules of a password filter.
++.
++
++MessageId=3506
++Severity=Success
++Facility=Null
++SymbolicName=NETMSG_UNKNOWN_OPTION
++Language=ENU
++The option %1 is unknown.
++.
++
++MessageId=3508
++Severity=Success
++Facility=Null
++SymbolicName=NETMSG_COMPLETED
++Language=ENU
++The command completed successfully.
++.
++
++MessageId=3515
++Severity=Success
++Facility=Null
++SymbolicName=NETMSG_ONLY_DC
++Language=ENU
++This command can be used only on a Windows Domain Controller.
++.
++
++MessageId=3783
++Severity=Success
++Facility=Null
++SymbolicName=NETMSG_NO_ACCOUNT
++Language=ENU
++There is no such global user or group: %1.
++.
++
++MessageId=3871
++Severity=Success
++Facility=Null
++SymbolicName=NETMSG_BAD_NUMBER
++Language=ENU
++This is not a valid Windows network message number.
++.
++
+-- 
+2.43.0
+

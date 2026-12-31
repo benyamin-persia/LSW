@@ -1,0 +1,1266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 00:49:48 +0000
+Subject: [PATCH] net: Add commands for accounts.
+
+These are user, localgroup, accounts, helpmsg, session, file, statistics,
+pause and continue; group and share return the error that they return on
+computers without a domain and without a server.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ programs/net/Makefile.in |    1 +
+ programs/net/accounts.c  | 1164 ++++++++++++++++++++++++++++++++++++++
+ programs/net/net.c       |    3 +
+ programs/net/net.rc      |    2 +-
+ programs/net/netcmd.h    |   21 +
+ 5 files changed, 1190 insertions(+), 1 deletion(-)
+ create mode 100644 programs/net/accounts.c
+ create mode 100644 programs/net/netcmd.h
+
+diff --git a/programs/net/Makefile.in b/programs/net/Makefile.in
+index af239a35..82403110 100644
+--- a/programs/net/Makefile.in
++++ b/programs/net/Makefile.in
+@@ -4,5 +4,6 @@ IMPORTS   = mpr netapi32 user32 advapi32
+ EXTRADLLFLAGS = -mconsole -municode
+ 
+ SOURCES = \
++	accounts.c \
+ 	net.c \
+ 	net.rc
+diff --git a/programs/net/accounts.c b/programs/net/accounts.c
+new file mode 100644
+index 00000000..e428d104
+--- /dev/null
++++ b/programs/net/accounts.c
+@@ -0,0 +1,1164 @@
++/*
++ * Accounts of users and groups, and other parts of net.exe that ask the network functions
++ *
++ * Copyright 2026 LSW contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winuser.h"
++#include "wincon.h"
++#include "ntsecapi.h"
++#include "lm.h"
++#include "sddl.h"
++
++#include "wine/cmdtool.h"
++#include "netcmd.h"
++
++#define MESSAGE_ONLY_DC        3515
++#define MESSAGE_NO_ACCOUNT     3783
++#define MESSAGE_BAD_NUMBER     3871
++
++static const WCHAR separator[] =
++    L"-------------------------------------------------------------------------------\r\n";
++
++static const WCHAR user_syntax[] =
++    L"NET USER\r\n"
++    L"[username [password | *] [options]] [/DOMAIN]\r\n"
++    L"         username {password | *} /ADD [options] [/DOMAIN]\r\n"
++    L"         username [/DELETE] [/DOMAIN]\r\n"
++    L"         username [/TIMES:{times | ALL}]\r\n"
++    L"         username [/ACTIVE: {YES | NO}]\r\n";
++static const WCHAR localgroup_syntax[] =
++    L"NET LOCALGROUP\r\n"
++    L"[groupname [/COMMENT:\"text\"]] [/DOMAIN]\r\n"
++    L"              groupname {/ADD [/COMMENT:\"text\"] | /DELETE}  [/DOMAIN]\r\n"
++    L"              groupname name [...] {/ADD | /DELETE} [/DOMAIN]\r\n";
++static const WCHAR group_syntax[] =
++    L"NET GROUP\r\n"
++    L"[groupname [/COMMENT:\"text\"]] [/DOMAIN]\r\n"
++    L"          groupname {/ADD [/COMMENT:\"text\"] | /DELETE}  [/DOMAIN]\r\n"
++    L"          groupname username [...] {/ADD | /DELETE} [/DOMAIN]\r\n";
++static const WCHAR accounts_syntax[] =
++    L"NET ACCOUNTS\r\n"
++    L"[/FORCELOGOFF:{minutes | NO}] [/MINPWLEN:length]\r\n"
++    L"              [/MAXPWAGE:{days | UNLIMITED}] [/MINPWAGE:days]\r\n"
++    L"              [/UNIQUEPW:number] [/DOMAIN]\r\n"
++    L"              [/LOCKOUTTHRESHOLD:number] [/LOCKOUTDURATION:minutes]\r\n"
++    L"              [/LOCKOUTWINDOW:minutes]\r\n";
++static const WCHAR helpmsg_syntax[] = L"NET HELPMSG\r\nmessage#\r\n";
++static const WCHAR session_syntax[] = L"NET SESSION\r\n[\\\\computername] [/DELETE] [/LIST]\r\n";
++static const WCHAR file_syntax[] = L"NET FILE\r\n[id [/CLOSE]]\r\n";
++static const WCHAR share_syntax[] = L"NET SHARE\r\nsharename\r\n";
++static const WCHAR statistics_syntax[] = L"NET STATISTICS\r\n[WORKSTATION | SERVER]\r\n";
++
++static int completed(void)
++{
++    output( L"The command completed successfully.\r\n\r\n" );
++    return 0;
++}
++
++static int print_syntax( const WCHAR *syntax, BOOL help )
++{
++    if (help) output( L"The syntax of this command is:\r\n\r\n%s\r\n", syntax );
++    else error( L"The syntax of this command is:\r\n\r\n%s\r\n", syntax );
++    return help ? 0 : 1;
++}
++
++/* the text of the error codes of the network functions, which aren't in the system's table; to be freed with LocalFree() */
++static WCHAR *get_message( DWORD code, const WCHAR *arg )
++{
++    WCHAR *text = NULL, *p;
++    HMODULE module;
++
++    if (code >= NERR_BASE && code < 4000)
++    {
++        const WCHAR *args[] = { arg ? arg : L"" };
++
++        if (!(module = LoadLibraryExW( L"netmsg.dll", NULL, LOAD_LIBRARY_AS_DATAFILE ))) return NULL;
++        FormatMessageW( FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_ARGUMENT_ARRAY,
++                        module, code, 0, (WCHAR *)&text, 0, (va_list *)args );
++        FreeLibrary( module );
++    }
++    else FormatMessageW( FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
++                         NULL, code, 0, (WCHAR *)&text, 0, NULL );
++    if (text) for (p = text + wcslen( text ); p > text && (p[-1] == '\r' || p[-1] == '\n'); p--) p[-1] = 0;
++    return text;
++}
++
++static int print_error( DWORD code, const WCHAR *arg )
++{
++    WCHAR *text = get_message( code, arg );
++
++    if (code >= NERR_BASE && code < 4000)
++        error( L"%s\r\n\r\nMore help is available by typing NET HELPMSG %lu.\r\n\r\n", text ? text : L"", code );
++    else
++        error( L"System error %lu has occurred.\r\n\r\n%s\r\n\r\n", code, text ? text : L"" );
++    LocalFree( text );
++    return 2;
++}
++
++static int finish( DWORD code )
++{
++    return code ? print_error( code, NULL ) : completed();
++}
++
++/* Options are the same in upper and lower case, and can be shortened as long as they are clear. */
++
++struct option
++{
++    const WCHAR *name;
++    BOOL         has_value;
++    const WCHAR *value;    /* empty for options without one, NULL if it isn't there */
++};
++
++static BOOL parse_options( struct option *options, unsigned int count, int *argc, const WCHAR *argv[], const WCHAR *syntax )
++{
++    int i, out = 0;
++
++    for (i = 0; i < *argc; i++)
++    {
++        const WCHAR *arg = argv[i], *value;
++        struct option *found = NULL;
++        unsigned int j, matches = 0;
++        size_t len;
++
++        if (arg[0] != '/')
++        {
++            argv[out++] = arg;
++            continue;
++        }
++        value = wcschr( ++arg, ':' );
++        len = value ? value - arg : wcslen( arg );
++        for (j = 0; j < count; j++)
++        {
++            if (!len || wcsnicmp( arg, options[j].name, len )) continue;
++            found = &options[j];
++            if (options[j].name[len]) matches++;
++            else
++            {
++                matches = 1;
++                break;
++            }
++        }
++        if (matches != 1)
++        {
++            if (matches) error( L"The option %s is ambiguous.\r\n\r\n", argv[i] );
++            else error( L"The option %s is unknown.\r\n\r\n", argv[i] );
++            print_syntax( syntax, FALSE );
++            return FALSE;
++        }
++        if (found->has_value != !!value)
++        {
++            error( L"The syntax of the option %s is wrong.\r\n\r\n", argv[i] );
++            print_syntax( syntax, FALSE );
++            return FALSE;
++        }
++        found->value = value ? value + 1 : L"";
++    }
++    *argc = out;
++    return TRUE;
++}
++
++static int bad_option( const WCHAR *name )
++{
++    error( L"You entered an invalid value for the /%s option.\r\n\r\n", name );
++    return 2;
++}
++
++static BOOL parse_yes_no( const WCHAR *value, BOOL *ret )
++{
++    if (!wcsicmp( value, L"yes" ) || !wcsicmp( value, L"y" )) *ret = TRUE;
++    else if (!wcsicmp( value, L"no" ) || !wcsicmp( value, L"n" )) *ret = FALSE;
++    else return FALSE;
++    return TRUE;
++}
++
++static BOOL parse_number( const WCHAR *value, DWORD max, DWORD *ret )
++{
++    WCHAR *end;
++
++    if (*value < '0' || *value > '9') return FALSE;
++    *ret = wcstoul( value, &end, 10 );
++    return !*end && *ret <= max;
++}
++
++static const WCHAR *const month_names[] =
++{
++    L"january", L"february", L"march", L"april", L"may", L"june", L"july", L"august", L"september", L"october",
++    L"november", L"december"
++};
++
++static ULONGLONG time_from_filetime( const FILETIME *ft )
++{
++    return ((((ULONGLONG)ft->dwHighDateTime << 32) | ft->dwLowDateTime) - 116444736000000000) / 10000000;
++}
++
++static void filetime_from_time( ULONGLONG time, FILETIME *ft )
++{
++    time = time * 10000000 + 116444736000000000;
++    ft->dwLowDateTime = time;
++    ft->dwHighDateTime = time >> 32;
++}
++
++/* month, day and year in the order of the user's language, the year may be missing */
++static BOOL parse_date( const WCHAR *value, DWORD *ret )
++{
++    unsigned int numbers[3], count = 0, i, month = 0, day, year = 0;
++    SYSTEMTIME st = {0}, now, utc;
++    WCHAR order[4] = L"0", *end;
++    BOOL has_year;
++    FILETIME ft;
++
++    if (!wcsicmp( value, L"never" ))
++    {
++        *ret = TIMEQ_FOREVER;
++        return TRUE;
++    }
++    while (*value)
++    {
++        if (*value >= '0' && *value <= '9')
++        {
++            if (count == 3) return FALSE;
++            numbers[count++] = wcstoul( value, &end, 10 );
++            value = end;
++        }
++        else
++        {
++            size_t len = 0;
++
++            while ((value[len] | 0x20) >= 'a' && (value[len] | 0x20) <= 'z') len++;
++            if (len < 3 || month) return FALSE;
++            for (i = 0; i < 12; i++) if (!wcsnicmp( value, month_names[i], len )) break;
++            if (i == 12) return FALSE;
++            month = i + 1;
++            value += len;
++        }
++        if (!*value) break;
++        if (!wcschr( L",/-.", *value )) return FALSE;
++        value++;
++    }
++
++    if (month)
++    {
++        if (count < 1 || count > 2) return FALSE;
++        has_year = count == 2;
++        day = numbers[0];
++        if (has_year) year = numbers[1];
++    }
++    else
++    {
++        if (count < 2) return FALSE;
++        has_year = count == 3;
++        GetLocaleInfoW( LOCALE_USER_DEFAULT, LOCALE_IDATE, order, ARRAY_SIZE(order) );
++        i = 0;
++        if (has_year && order[0] == '2') year = numbers[i++];
++        if (order[0] == '1')
++        {
++            day = numbers[i++];
++            month = numbers[i++];
++        }
++        else
++        {
++            month = numbers[i++];
++            day = numbers[i++];
++        }
++        if (has_year && order[0] != '2') year = numbers[i];
++    }
++
++    GetLocalTime( &now );
++    if (!has_year) year = now.wYear + (month < now.wMonth || (month == now.wMonth && day <= now.wDay));
++    else if (year < 80) year += 2000;
++    else if (year < 100) year += 1900;
++    st.wYear = year;
++    st.wMonth = month;
++    st.wDay = day;
++    if (!TzSpecificLocalTimeToSystemTime( NULL, &st, &utc ) || !SystemTimeToFileTime( &utc, &ft )) return FALSE;
++    if (year < 1970 || time_from_filetime( &ft ) >= TIMEQ_FOREVER) return FALSE;
++    *ret = time_from_filetime( &ft );
++    return TRUE;
++}
++
++static void print_time( const WCHAR *name, ULONGLONG time )
++{
++    WCHAR date_text[80], time_text[80];
++    SYSTEMTIME st, local;
++    FILETIME ft;
++
++    filetime_from_time( time, &ft );
++    FileTimeToSystemTime( &ft, &st );
++    SystemTimeToTzSpecificLocalTime( NULL, &st, &local );
++    GetDateFormatW( LOCALE_USER_DEFAULT, DATE_SHORTDATE, &local, NULL, date_text, ARRAY_SIZE(date_text) );
++    GetTimeFormatW( LOCALE_USER_DEFAULT, 0, &local, NULL, time_text, ARRAY_SIZE(time_text) );
++    output( L"%-29s%s %s\r\n", name, date_text, time_text );
++}
++
++/* The hours of a week in which the user can log on are bits, in universal time. */
++
++static const WCHAR *const day_names[] =
++{
++    L"Sunday", L"Monday", L"Tuesday", L"Wednesday", L"Thursday", L"Friday", L"Saturday"
++};
++
++static int get_time_bias(void)
++{
++    TIME_ZONE_INFORMATION tz;
++
++    /* without the daylight time, which isn't the same for the whole year */
++    GetTimeZoneInformation( &tz );
++    return tz.Bias / 60;
++}
++
++static BOOL get_hour( const BYTE *hours, unsigned int hour, int bias )
++{
++    hour = (hour + bias + 168) % 168;
++    return (hours[hour / 8] >> (hour % 8)) & 1;
++}
++
++static BOOL parse_day( const WCHAR **text, unsigned int *day )
++{
++    size_t len = 0;
++    unsigned int i;
++
++    while (((*text)[len] | 0x20) >= 'a' && ((*text)[len] | 0x20) <= 'z') len++;
++    if (!len) return FALSE;
++    if (len == 1 && !wcsnicmp( *text, L"t", 1 )) i = 2;        /* and not Thursday */
++    else
++    {
++        for (i = 0; i < 7; i++) if (!wcsnicmp( *text, day_names[i], len )) break;
++        if (i == 7 || (len == 1 && (**text == 's' || **text == 'S'))) return FALSE;
++    }
++    *day = i;
++    *text += len;
++    return TRUE;
++}
++
++/* 8AM, 8a.m., 8, 8:00 */
++static BOOL parse_hour( const WCHAR **text, unsigned int *hour )
++{
++    const WCHAR *p = *text;
++    WCHAR *end;
++    BOOL pm;
++
++    if (*p < '0' || *p > '9') return FALSE;
++    *hour = wcstoul( p, &end, 10 );
++    p = end;
++    if (*p == ':')
++    {
++        if (p[1] != '0' || p[2] != '0') return FALSE;
++        p += 3;
++    }
++    if ((*p | 0x20) == 'a' || (*p | 0x20) == 'p')
++    {
++        pm = (*p | 0x20) == 'p';
++        if (*++p == '.') p++;
++        if ((*p | 0x20) != 'm') return FALSE;
++        if (*++p == '.') p++;
++        if (!*hour || *hour > 12) return FALSE;
++        *hour = *hour % 12 + (pm ? 12 : 0);
++    }
++    *text = p;
++    return *hour <= 24;
++}
++
++static BOOL parse_times( const WCHAR *text, BYTE hours[21] )
++{
++    int bias = get_time_bias();
++
++    if (!wcsicmp( text, L"all" ))
++    {
++        memset( hours, 0xff, 21 );
++        return TRUE;
++    }
++    memset( hours, 0, 21 );
++    while (*text)
++    {
++        BOOL days[7] = {0};
++        unsigned int first, last, i, hour;
++        BOOL has_times = FALSE;
++
++        do
++        {
++            if (!parse_day( &text, &first )) return FALSE;
++            last = first;
++            if (*text == '-' && (text++, !parse_day( &text, &last ))) return FALSE;
++            for (i = first; ; i = (i + 1) % 7)
++            {
++                days[i] = TRUE;
++                if (i == last) break;
++            }
++            if (*text != ',') return FALSE;
++            text++;
++        } while (*text < '0' || *text > '9');
++
++        for (;;)
++        {
++            if (!parse_hour( &text, &first )) return FALSE;
++            last = first + 1;
++            if (*text == '-' && (text++, !parse_hour( &text, &last ))) return FALSE;
++            if (!last) last = 24;
++            if (last <= first) return FALSE;
++            for (i = 0; i < 7; i++)
++            {
++                if (!days[i]) continue;
++                for (hour = first; hour < last; hour++)
++                {
++                    unsigned int bit = (i * 24 + hour + bias + 168) % 168;
++                    hours[bit / 8] |= 1 << (bit % 8);
++                }
++            }
++            has_times = TRUE;
++            if (*text != ',') break;
++            text++;
++        }
++        if (!has_times || (*text && *text != ';')) return FALSE;
++        if (*text) text++;
++    }
++    return TRUE;
++}
++
++static void print_hours( const BYTE *hours )
++{
++    int bias = get_time_bias();
++    const WCHAR *name = L"Logon hours allowed";
++    unsigned int day, hour, start, count = 0;
++
++    if (hours) for (hour = 0; hour < 168; hour++) count += get_hour( hours, hour, 0 );
++    if (!hours || count == 168) output( L"%-29sAll\r\n", name );
++    else if (!count) output( L"%-29sNone\r\n", name );
++    else for (day = 0; day < 7; day++)
++    {
++        for (hour = 0; hour < 24; hour++)
++        {
++            WCHAR from[80], to[80];
++            SYSTEMTIME st = { 2000, 1, 0, 1 };
++
++            if (!get_hour( hours, day * 24 + hour, bias )) continue;
++            start = hour;
++            while (hour < 24 && get_hour( hours, day * 24 + hour, bias )) hour++;
++            st.wHour = start;
++            GetTimeFormatW( LOCALE_USER_DEFAULT, 0, &st, NULL, from, ARRAY_SIZE(from) );
++            st.wHour = hour % 24;
++            GetTimeFormatW( LOCALE_USER_DEFAULT, 0, &st, NULL, to, ARRAY_SIZE(to) );
++            output( L"%-29s%s %s - %s\r\n", name, day_names[day], from, to );
++            name = L"";
++        }
++    }
++}
++
++static int __cdecl compare_names( const void *a, const void *b )
++{
++    return wcsicmp( *(const WCHAR *const *)a, *(const WCHAR *const *)b );
++}
++
++/* the first member of all these structures is the name */
++static const WCHAR **sort_names( const void *data, DWORD count, size_t size )
++{
++    const WCHAR **names = malloc( max( count, 1 ) * sizeof(*names) );
++    DWORD i;
++
++    if (!names) return NULL;
++    for (i = 0; i < count; i++) names[i] = *(const WCHAR *const *)((const char *)data + i * size);
++    qsort( names, count, sizeof(*names), compare_names );
++    return names;
++}
++
++static const WCHAR *get_server_name(void)
++{
++    static WCHAR name[MAX_COMPUTERNAME_LENGTH + 1];
++    DWORD size = ARRAY_SIZE(name);
++
++    GetComputerNameW( name, &size );
++    return name;
++}
++
++static int list_users(void)
++{
++    DWORD status, count, total, i;
++    USER_INFO_0 *users;
++    const WCHAR **names;
++
++    if ((status = NetUserEnum( NULL, 0, FILTER_NORMAL_ACCOUNT, (BYTE **)&users, MAX_PREFERRED_LENGTH, &count, &total, NULL )))
++        return print_error( status, NULL );
++    output( L"\r\nUser accounts for \\\\%s\r\n\r\n%s", get_server_name(), separator );
++    if ((names = sort_names( users, count, sizeof(*users) )))
++        for (i = 0; i < count; i++) output( L"%-25s%s", names[i], i % 3 == 2 || i == count - 1 ? L"\r\n" : L"" );
++    free( names );
++    NetApiBufferFree( users );
++    return completed();
++}
++
++static void print_groups( const WCHAR *title, const void *data, DWORD count, size_t size )
++{
++    const WCHAR **names = sort_names( data, count, size );
++    WCHAR name[GNLEN + 2];
++    DWORD i;
++
++    output( L"%-29s", title );
++    if (names) for (i = 0; i < count; i++)
++    {
++        if (i && !(i % 2)) output( L"\r\n%-29s", L"" );
++        swprintf( name, ARRAY_SIZE(name), L"*%s", names[i] );
++        output( L"%-22s", name );
++    }
++    output( L"\r\n" );
++    free( names );
++}
++
++static int show_user( const WCHAR *name )
++{
++    LOCALGROUP_USERS_INFO_0 *local_groups;
++    DWORD status, count, total;
++    GROUP_USERS_INFO_0 *groups;
++    USER_MODALS_INFO_0 *policy;
++    USER_INFO_4 *user;
++    ULONGLONG now;
++    FILETIME ft;
++
++    if ((status = NetUserGetInfo( NULL, name, 4, (BYTE **)&user ))) return print_error( status, NULL );
++    if ((status = NetUserModalsGet( NULL, 0, (BYTE **)&policy )))
++    {
++        NetApiBufferFree( user );
++        return print_error( status, NULL );
++    }
++    GetSystemTimeAsFileTime( &ft );
++    now = time_from_filetime( &ft );
++
++    output( L"%-29s%s\r\n", L"User name", user->usri4_name );
++    output( L"%-29s%s\r\n", L"Full Name", user->usri4_full_name ? user->usri4_full_name : L"" );
++    output( L"%-29s%s\r\n", L"Comment", user->usri4_comment ? user->usri4_comment : L"" );
++    output( L"%-29s%s\r\n", L"User's comment", user->usri4_usr_comment ? user->usri4_usr_comment : L"" );
++    output( L"%-29s%03lu%s\r\n", L"Country/region code", user->usri4_country_code,
++            user->usri4_country_code ? L"" : L" (System Default)" );
++    output( L"%-29s%s\r\n", L"Account active",
++            user->usri4_flags & UF_LOCKOUT ? L"Locked" : user->usri4_flags & UF_ACCOUNTDISABLE ? L"No" : L"Yes" );
++    if (user->usri4_acct_expires == TIMEQ_FOREVER || !user->usri4_acct_expires)
++        output( L"%-29s%s\r\n", L"Account expires", L"Never" );
++    else print_time( L"Account expires", user->usri4_acct_expires );
++    output( L"\r\n" );
++
++    now -= user->usri4_password_age;
++    print_time( L"Password last set", now );
++    if ((user->usri4_flags & UF_DONT_EXPIRE_PASSWD) || policy->usrmod0_max_passwd_age == TIMEQ_FOREVER)
++        output( L"%-29s%s\r\n", L"Password expires", L"Never" );
++    else if (user->usri4_password_expired) print_time( L"Password expires", now );
++    else print_time( L"Password expires", now + policy->usrmod0_max_passwd_age );
++    print_time( L"Password changeable", now + policy->usrmod0_min_passwd_age );
++    output( L"%-29s%s\r\n", L"Password required", user->usri4_flags & UF_PASSWD_NOTREQD ? L"No" : L"Yes" );
++    output( L"%-29s%s\r\n", L"User may change password", user->usri4_flags & UF_PASSWD_CANT_CHANGE ? L"No" : L"Yes" );
++    output( L"\r\n" );
++
++    output( L"%-29s%s\r\n", L"Workstations allowed",
++            user->usri4_workstations && *user->usri4_workstations ? user->usri4_workstations : L"All" );
++    output( L"%-29s%s\r\n", L"Logon script", user->usri4_script_path ? user->usri4_script_path : L"" );
++    output( L"%-29s%s\r\n", L"User profile", user->usri4_profile ? user->usri4_profile : L"" );
++    output( L"%-29s%s\r\n", L"Home directory", user->usri4_home_dir ? user->usri4_home_dir : L"" );
++    if (user->usri4_last_logon) print_time( L"Last logon", user->usri4_last_logon );
++    else output( L"%-29s%s\r\n", L"Last logon", L"Never" );
++    output( L"\r\n" );
++    print_hours( user->usri4_logon_hours );
++    output( L"\r\n" );
++    NetApiBufferFree( user );
++    NetApiBufferFree( policy );
++
++    if (!NetUserGetLocalGroups( NULL, name, 0, 0, (BYTE **)&local_groups, MAX_PREFERRED_LENGTH, &count, &total ))
++    {
++        print_groups( L"Local Group Memberships", local_groups, count, sizeof(*local_groups) );
++        NetApiBufferFree( local_groups );
++    }
++    if (!NetUserGetGroups( NULL, name, 0, (BYTE **)&groups, MAX_PREFERRED_LENGTH, &count, &total ))
++    {
++        print_groups( L"Global Group memberships", groups, count, sizeof(*groups) );
++        NetApiBufferFree( groups );
++    }
++    return completed();
++}
++
++/* some of each kind, so that rules for passwords accept it */
++static void make_password( WCHAR password[15] )
++{
++    static const char chars[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789-_=+#%&*";
++    BYTE random[14];
++    unsigned int i, kinds;
++
++    do
++    {
++        RtlGenRandom( random, sizeof(random) );
++        for (i = kinds = 0; i < sizeof(random); i++)
++        {
++            char c = chars[random[i] % (sizeof(chars) - 1)];
++            password[i] = c;
++            kinds |= c >= 'A' && c <= 'Z' ? 1 : c >= 'a' && c <= 'z' ? 2 : c >= '0' && c <= '9' ? 4 : 8;
++        }
++        password[i] = 0;
++    } while (kinds != 15);
++}
++
++static int ask_password( WCHAR password[PWLEN + 1] )
++{
++    WCHAR again[PWLEN + 1];
++    int ret;
++
++    read_secret( L"Type a password for the user: ", password, PWLEN + 1 );
++    read_secret( L"Retype the password to confirm: ", again, ARRAY_SIZE(again) );
++    ret = wcscmp( password, again );
++    SecureZeroMemory( again, sizeof(again) );
++    if (ret) error( L"The passwords do not match.\r\n\r\n" );
++    return ret ? 2 : 0;
++}
++
++/* everybody who can log on is a member of the group, whatever it is called */
++static void add_to_users( const WCHAR *user )
++{
++    char sid[SECURITY_MAX_SID_SIZE];
++    DWORD size = sizeof(sid), len = GNLEN + 1, domain_len = DNLEN + 1;
++    WCHAR name[GNLEN + 1], domain[DNLEN + 1];
++    LOCALGROUP_MEMBERS_INFO_3 member = { (WCHAR *)user };
++    SID_NAME_USE use;
++
++    if (CreateWellKnownSid( WinBuiltinUsersSid, NULL, sid, &size ) &&
++        LookupAccountSidW( NULL, sid, name, &len, domain, &domain_len, &use ))
++        NetLocalGroupAddMembers( NULL, name, 3, (BYTE *)&member, 1 );
++}
++
++enum user_option
++{
++    USER_ADD, USER_DELETE, USER_DOMAIN, USER_RANDOM, USER_ACTIVE, USER_COMMENT, USER_COUNTRYCODE, USER_EXPIRES,
++    USER_FULLNAME, USER_HOMEDIR, USER_LOGONPASSWORDCHG, USER_PASSWORDCHG, USER_PASSWORDREQ, USER_PROFILEPATH,
++    USER_SCRIPTPATH, USER_TIMES, USER_USERCOMMENT, USER_WORKSTATIONS
++};
++
++static int net_user( int argc, const WCHAR *argv[] )
++{
++    struct option options[] =
++    {
++        { L"ADD" }, { L"DELETE" }, { L"DOMAIN" }, { L"RANDOM" }, { L"ACTIVE", TRUE }, { L"COMMENT", TRUE },
++        { L"COUNTRYCODE", TRUE }, { L"EXPIRES", TRUE }, { L"FULLNAME", TRUE }, { L"HOMEDIR", TRUE },
++        { L"LOGONPASSWORDCHG", TRUE }, { L"PASSWORDCHG", TRUE }, { L"PASSWORDREQ", TRUE }, { L"PROFILEPATH", TRUE },
++        { L"SCRIPTPATH", TRUE }, { L"TIMES", TRUE }, { L"USERCOMMENT", TRUE }, { L"WORKSTATIONS", TRUE }
++    };
++    WCHAR password[PWLEN + 1];
++    USER_INFO_3 info = {0}, *old = NULL;
++    BOOL has_password, changes = FALSE, value;
++    const WCHAR *name;
++    DWORD status, parm;
++    BYTE hours[21];
++    unsigned int i;
++    int ret;
++
++    if (!parse_options( options, ARRAY_SIZE(options), &argc, argv, user_syntax )) return 1;
++    for (i = USER_RANDOM; i < ARRAY_SIZE(options); i++) if (options[i].value) changes = TRUE;
++    name = argc ? argv[0] : NULL;
++    has_password = argc == 2 || options[USER_RANDOM].value;
++    if (argc > 2 || (argc == 2 && options[USER_RANDOM].value) || (options[USER_ADD].value && options[USER_DELETE].value) ||
++        (options[USER_DELETE].value && (changes || has_password)) || (!name && (changes || options[USER_ADD].value ||
++        options[USER_DELETE].value)))
++        return print_syntax( user_syntax, FALSE );
++    if (options[USER_DOMAIN].value) return print_error( ERROR_NO_SUCH_DOMAIN, NULL );
++
++    if (!name) return list_users();
++    if (options[USER_DELETE].value) return finish( NetUserDel( NULL, name ) );
++    if (!options[USER_ADD].value && !has_password && !changes) return show_user( name );
++
++    if (options[USER_ADD].value)
++    {
++        info.usri3_name = (WCHAR *)name;
++        info.usri3_priv = USER_PRIV_USER;
++        info.usri3_flags = UF_SCRIPT | UF_NORMAL_ACCOUNT;
++        info.usri3_acct_expires = TIMEQ_FOREVER;
++        info.usri3_max_storage = USER_MAXSTORAGE_UNLIMITED;
++        info.usri3_primary_group_id = DOMAIN_GROUP_RID_USERS;
++    }
++    else
++    {
++        if ((status = NetUserGetInfo( NULL, name, 3, (BYTE **)&old ))) return print_error( status, NULL );
++        info = *old;
++    }
++
++    ret = 2;
++    if (options[USER_ACTIVE].value)
++    {
++        if (!parse_yes_no( options[USER_ACTIVE].value, &value ))
++        {
++            ret = bad_option( L"ACTIVE" );
++            goto done;
++        }
++        /* this is how administrators unlock accounts, too */
++        if (value) info.usri3_flags &= ~(UF_ACCOUNTDISABLE | UF_LOCKOUT);
++        else info.usri3_flags |= UF_ACCOUNTDISABLE;
++    }
++    if (options[USER_COMMENT].value) info.usri3_comment = (WCHAR *)options[USER_COMMENT].value;
++    if (options[USER_USERCOMMENT].value) info.usri3_usr_comment = (WCHAR *)options[USER_USERCOMMENT].value;
++    if (options[USER_FULLNAME].value) info.usri3_full_name = (WCHAR *)options[USER_FULLNAME].value;
++    if (options[USER_HOMEDIR].value) info.usri3_home_dir = (WCHAR *)options[USER_HOMEDIR].value;
++    if (options[USER_PROFILEPATH].value) info.usri3_profile = (WCHAR *)options[USER_PROFILEPATH].value;
++    if (options[USER_SCRIPTPATH].value) info.usri3_script_path = (WCHAR *)options[USER_SCRIPTPATH].value;
++    if (options[USER_WORKSTATIONS].value)
++        info.usri3_workstations = wcscmp( options[USER_WORKSTATIONS].value, L"*" ) ? (WCHAR *)options[USER_WORKSTATIONS].value
++                                                                                   : (WCHAR *)L"";
++    if (options[USER_COUNTRYCODE].value && !parse_number( options[USER_COUNTRYCODE].value, 999, &info.usri3_country_code ))
++    {
++        ret = bad_option( L"COUNTRYCODE" );
++        goto done;
++    }
++    if (options[USER_EXPIRES].value && !parse_date( options[USER_EXPIRES].value, &info.usri3_acct_expires ))
++    {
++        ret = bad_option( L"EXPIRES" );
++        goto done;
++    }
++    if (options[USER_LOGONPASSWORDCHG].value)
++    {
++        if (!parse_yes_no( options[USER_LOGONPASSWORDCHG].value, &value ))
++        {
++            ret = bad_option( L"LOGONPASSWORDCHG" );
++            goto done;
++        }
++        info.usri3_password_expired = value;
++    }
++    if (options[USER_PASSWORDCHG].value)
++    {
++        if (!parse_yes_no( options[USER_PASSWORDCHG].value, &value ))
++        {
++            ret = bad_option( L"PASSWORDCHG" );
++            goto done;
++        }
++        if (value) info.usri3_flags &= ~UF_PASSWD_CANT_CHANGE;
++        else info.usri3_flags |= UF_PASSWD_CANT_CHANGE;
++    }
++    if (options[USER_PASSWORDREQ].value)
++    {
++        if (!parse_yes_no( options[USER_PASSWORDREQ].value, &value ))
++        {
++            ret = bad_option( L"PASSWORDREQ" );
++            goto done;
++        }
++        if (value) info.usri3_flags &= ~UF_PASSWD_NOTREQD;
++        else info.usri3_flags |= UF_PASSWD_NOTREQD;
++    }
++    if (options[USER_TIMES].value)
++    {
++        if (!parse_times( options[USER_TIMES].value, hours ))
++        {
++            ret = bad_option( L"TIMES" );
++            goto done;
++        }
++        info.usri3_units_per_week = UNITS_PER_WEEK;
++        info.usri3_logon_hours = hours;
++    }
++
++    info.usri3_password = NULL;
++    if (options[USER_RANDOM].value) make_password( password );
++    else if (argc == 2 && !wcscmp( argv[1], L"*" ))
++    {
++        if ((ret = ask_password( password ))) goto done;
++    }
++    else if (argc == 2)
++    {
++        if (wcslen( argv[1] ) > PWLEN)
++        {
++            ret = print_error( NERR_PasswordTooLong, NULL );
++            goto done;
++        }
++        wcscpy( password, argv[1] );
++    }
++    else password[0] = 0;
++    if (has_password || options[USER_ADD].value) info.usri3_password = password;
++
++    if (!options[USER_ADD].value) status = NetUserSetInfo( NULL, name, 3, (BYTE *)&info, &parm );
++    else if (!(status = NetUserAdd( NULL, 3, (BYTE *)&info, &parm ))) add_to_users( name );
++    if (!status && options[USER_RANDOM].value) output( L"Password for %s is: %s\r\n\r\n", name, password );
++    ret = finish( status );
++
++done:
++    SecureZeroMemory( password, sizeof(password) );
++    if (old) NetApiBufferFree( old );
++    return ret;
++}
++
++static int list_localgroups(void)
++{
++    DWORD status, count, total, i;
++    LOCALGROUP_INFO_0 *groups;
++    const WCHAR **names;
++
++    if ((status = NetLocalGroupEnum( NULL, 0, (BYTE **)&groups, MAX_PREFERRED_LENGTH, &count, &total, NULL )))
++        return print_error( status, NULL );
++    output( L"\r\nAliases for \\\\%s\r\n\r\n%s", get_server_name(), separator );
++    if ((names = sort_names( groups, count, sizeof(*groups) )))
++        for (i = 0; i < count; i++) output( L"*%s\r\n", names[i] );
++    free( names );
++    NetApiBufferFree( groups );
++    return completed();
++}
++
++static int show_localgroup( const WCHAR *name )
++{
++    LOCALGROUP_MEMBERS_INFO_3 *members;
++    DWORD status, count, total, i;
++    LOCALGROUP_INFO_1 *info;
++    const WCHAR **names, *server = get_server_name();
++    size_t len = wcslen( server );
++
++    if ((status = NetLocalGroupGetInfo( NULL, name, 1, (BYTE **)&info ))) return print_error( status, NULL );
++    if ((status = NetLocalGroupGetMembers( NULL, name, 3, (BYTE **)&members, MAX_PREFERRED_LENGTH, &count, &total, NULL )))
++    {
++        NetApiBufferFree( info );
++        return print_error( status, NULL );
++    }
++    output( L"Alias name     %s\r\n", info->lgrpi1_name );
++    output( L"Comment        %s\r\n\r\n", info->lgrpi1_comment ? info->lgrpi1_comment : L"" );
++    output( L"Members\r\n\r\n%s", separator );
++    NetApiBufferFree( info );
++    /* those of this computer without its name */
++    for (i = 0; i < count; i++)
++        if (!wcsnicmp( members[i].lgrmi3_domainandname, server, len ) && members[i].lgrmi3_domainandname[len] == '\\')
++            members[i].lgrmi3_domainandname += len + 1;
++    if ((names = sort_names( members, count, sizeof(*members) )))
++        for (i = 0; i < count; i++) output( L"%s\r\n", names[i] );
++    free( names );
++    NetApiBufferFree( members );
++    return completed();
++}
++
++static BOOL is_account( const WCHAR *name )
++{
++    char sid[SECURITY_MAX_SID_SIZE];
++    WCHAR domain[DNLEN + 1];
++    DWORD size = sizeof(sid), len = ARRAY_SIZE(domain);
++    SID_NAME_USE use;
++
++    return LookupAccountNameW( NULL, name, sid, &size, domain, &len, &use );
++}
++
++static int net_localgroup( int argc, const WCHAR *argv[] )
++{
++    struct option options[] = { { L"ADD" }, { L"DELETE" }, { L"DOMAIN" }, { L"COMMENT", TRUE } };
++    const WCHAR *add, *delete, *comment;
++    LOCALGROUP_INFO_1 info;
++    DWORD status, parm;
++    int i;
++
++    if (!parse_options( options, ARRAY_SIZE(options), &argc, argv, localgroup_syntax )) return 1;
++    add = options[0].value;
++    delete = options[1].value;
++    comment = options[3].value;
++    if ((add && delete) || (!argc && (add || delete || comment)) || (argc > 1 && (comment || (!add && !delete))) ||
++        (delete && comment))
++        return print_syntax( localgroup_syntax, FALSE );
++    if (options[2].value) return print_error( ERROR_NO_SUCH_DOMAIN, NULL );
++
++    if (!argc) return list_localgroups();
++    if (argc == 1)
++    {
++        info.lgrpi1_name = (WCHAR *)argv[0];
++        info.lgrpi1_comment = comment ? (WCHAR *)comment : (WCHAR *)L"";
++        if (add) return finish( NetLocalGroupAdd( NULL, 1, (BYTE *)&info, &parm ) );
++        if (delete) return finish( NetLocalGroupDel( NULL, argv[0] ) );
++        if (comment) return finish( NetLocalGroupSetInfo( NULL, argv[0], 1, (BYTE *)&info, &parm ) );
++        return show_localgroup( argv[0] );
++    }
++
++    for (i = 1; i < argc; i++) if (!is_account( argv[i] )) return print_error( MESSAGE_NO_ACCOUNT, argv[i] );
++    for (i = 1; i < argc; i++)
++    {
++        LOCALGROUP_MEMBERS_INFO_3 member = { (WCHAR *)argv[i] };
++
++        status = add ? NetLocalGroupAddMembers( NULL, argv[0], 3, (BYTE *)&member, 1 )
++                     : NetLocalGroupDelMembers( NULL, argv[0], 3, (BYTE *)&member, 1 );
++        if (status) return print_error( status, argv[i] );
++    }
++    return completed();
++}
++
++static int net_group( int argc, const WCHAR *argv[] )
++{
++    return print_error( MESSAGE_ONLY_DC, NULL );
++}
++
++static void print_minutes( const WCHAR *name, DWORD seconds, const WCHAR *forever )
++{
++    if (seconds == TIMEQ_FOREVER) output( L"%-54s%s\r\n", name, forever );
++    else output( L"%-54s%lu\r\n", name, seconds / 60 );
++}
++
++static int show_accounts(void)
++{
++    USER_MODALS_INFO_3 *lockout;
++    USER_MODALS_INFO_0 *info;
++    DWORD status;
++
++    if ((status = NetUserModalsGet( NULL, 0, (BYTE **)&info ))) return print_error( status, NULL );
++    if ((status = NetUserModalsGet( NULL, 3, (BYTE **)&lockout )))
++    {
++        NetApiBufferFree( info );
++        return print_error( status, NULL );
++    }
++    print_minutes( L"Force user logoff how long after time expires?:", info->usrmod0_force_logoff, L"Never" );
++    output( L"%-54s%lu\r\n", L"Minimum password age (days):", info->usrmod0_min_passwd_age / 86400 );
++    if (info->usrmod0_max_passwd_age == TIMEQ_FOREVER) output( L"%-54s%s\r\n", L"Maximum password age (days):", L"Unlimited" );
++    else output( L"%-54s%lu\r\n", L"Maximum password age (days):", info->usrmod0_max_passwd_age / 86400 );
++    output( L"%-54s%lu\r\n", L"Minimum password length:", info->usrmod0_min_passwd_len );
++    if (!info->usrmod0_password_hist_len) output( L"%-54s%s\r\n", L"Length of password history maintained:", L"None" );
++    else output( L"%-54s%lu\r\n", L"Length of password history maintained:", info->usrmod0_password_hist_len );
++    if (!lockout->usrmod3_lockout_threshold) output( L"%-54s%s\r\n", L"Lockout threshold:", L"Never" );
++    else output( L"%-54s%lu\r\n", L"Lockout threshold:", lockout->usrmod3_lockout_threshold );
++    print_minutes( L"Lockout duration (minutes):", lockout->usrmod3_lockout_duration, L"Never" );
++    print_minutes( L"Lockout observation window (minutes):", lockout->usrmod3_lockout_observation_window, L"Never" );
++    output( L"%-54s%s\r\n", L"Computer role:", L"WORKSTATION" );
++    NetApiBufferFree( info );
++    NetApiBufferFree( lockout );
++    return completed();
++}
++
++enum accounts_option
++{
++    ACCOUNTS_FORCELOGOFF, ACCOUNTS_MINPWLEN, ACCOUNTS_MAXPWAGE, ACCOUNTS_MINPWAGE, ACCOUNTS_UNIQUEPW, ACCOUNTS_THRESHOLD,
++    ACCOUNTS_DURATION, ACCOUNTS_WINDOW, ACCOUNTS_DOMAIN
++};
++
++static int net_accounts( int argc, const WCHAR *argv[] )
++{
++    struct option options[] =
++    {
++        { L"FORCELOGOFF", TRUE }, { L"MINPWLEN", TRUE }, { L"MAXPWAGE", TRUE }, { L"MINPWAGE", TRUE }, { L"UNIQUEPW", TRUE },
++        { L"LOCKOUTTHRESHOLD", TRUE }, { L"LOCKOUTDURATION", TRUE }, { L"LOCKOUTWINDOW", TRUE }, { L"DOMAIN" }
++    };
++    static const DWORD limits[] = { 999999, 14, 999, 998, 24, 999, 99999, 99999 };
++    DWORD numbers[ARRAY_SIZE(limits)], status, parm;
++    BOOL changes = FALSE, lockout_changes = FALSE;
++    USER_MODALS_INFO_3 *lockout;
++    USER_MODALS_INFO_0 *info;
++    unsigned int i;
++
++    if (!parse_options( options, ARRAY_SIZE(options), &argc, argv, accounts_syntax )) return 1;
++    if (argc) return print_syntax( accounts_syntax, FALSE );
++    if (options[ACCOUNTS_DOMAIN].value) return print_error( ERROR_NO_SUCH_DOMAIN, NULL );
++    for (i = 0; i < ARRAY_SIZE(limits); i++)
++    {
++        const WCHAR *value = options[i].value;
++
++        if (!value) continue;
++        if (i < ACCOUNTS_THRESHOLD) changes = TRUE;
++        else lockout_changes = TRUE;
++        if ((i == ACCOUNTS_FORCELOGOFF && !wcsicmp( value, L"no" )) || (i == ACCOUNTS_MAXPWAGE && !wcsicmp( value, L"unlimited" )))
++            numbers[i] = TIMEQ_FOREVER;
++        else if (!parse_number( value, limits[i], &numbers[i] ) || (i == ACCOUNTS_MAXPWAGE && !numbers[i]))
++            return bad_option( options[i].name );
++    }
++    if (!changes && !lockout_changes) return show_accounts();
++
++    if ((status = NetUserModalsGet( NULL, 0, (BYTE **)&info ))) return print_error( status, NULL );
++    if ((status = NetUserModalsGet( NULL, 3, (BYTE **)&lockout )))
++    {
++        NetApiBufferFree( info );
++        return print_error( status, NULL );
++    }
++    if (options[ACCOUNTS_FORCELOGOFF].value)
++        info->usrmod0_force_logoff = numbers[ACCOUNTS_FORCELOGOFF] == TIMEQ_FOREVER ? TIMEQ_FOREVER
++                                                                                    : numbers[ACCOUNTS_FORCELOGOFF] * 60;
++    if (options[ACCOUNTS_MINPWLEN].value) info->usrmod0_min_passwd_len = numbers[ACCOUNTS_MINPWLEN];
++    if (options[ACCOUNTS_MAXPWAGE].value)
++        info->usrmod0_max_passwd_age = numbers[ACCOUNTS_MAXPWAGE] == TIMEQ_FOREVER ? TIMEQ_FOREVER
++                                                                                   : numbers[ACCOUNTS_MAXPWAGE] * 86400;
++    if (options[ACCOUNTS_MINPWAGE].value) info->usrmod0_min_passwd_age = numbers[ACCOUNTS_MINPWAGE] * 86400;
++    if (options[ACCOUNTS_UNIQUEPW].value) info->usrmod0_password_hist_len = numbers[ACCOUNTS_UNIQUEPW];
++    if (options[ACCOUNTS_THRESHOLD].value) lockout->usrmod3_lockout_threshold = numbers[ACCOUNTS_THRESHOLD];
++    if (options[ACCOUNTS_DURATION].value)  /* 0 is until an administrator unlocks the account */
++        lockout->usrmod3_lockout_duration = numbers[ACCOUNTS_DURATION] ? numbers[ACCOUNTS_DURATION] * 60 : TIMEQ_FOREVER;
++    if (options[ACCOUNTS_WINDOW].value) lockout->usrmod3_lockout_observation_window = numbers[ACCOUNTS_WINDOW] * 60;
++
++    if (info->usrmod0_max_passwd_age != TIMEQ_FOREVER && info->usrmod0_min_passwd_age >= info->usrmod0_max_passwd_age)
++    {
++        error( L"The minimum password age has to be less than the maximum password age.\r\n\r\n" );
++        status = ~0u;
++    }
++    else if (lockout->usrmod3_lockout_observation_window > lockout->usrmod3_lockout_duration)
++    {
++        error( L"The lockout window can't be longer than the lockout duration.\r\n\r\n" );
++        status = ~0u;
++    }
++    if (!status && changes) status = NetUserModalsSet( NULL, 0, (BYTE *)info, &parm );
++    if (!status && lockout_changes) status = NetUserModalsSet( NULL, 3, (BYTE *)lockout, &parm );
++    NetApiBufferFree( info );
++    NetApiBufferFree( lockout );
++    return status == ~0u ? 2 : finish( status );
++}
++
++static int net_helpmsg( int argc, const WCHAR *argv[] )
++{
++    const WCHAR *arg = argc == 1 ? argv[0] : NULL;
++    WCHAR *text;
++    DWORD code;
++
++    /* they are often written as NET3515 */
++    if (arg && !wcsnicmp( arg, L"net", 3 )) arg += 3;
++    if (!arg || !parse_number( arg, ~0u, &code )) return print_syntax( helpmsg_syntax, FALSE );
++    if (!(text = get_message( code, L"***" ))) return print_error( MESSAGE_BAD_NUMBER, NULL );
++    output( L"\r\n%s\r\n\r\n", text );
++    LocalFree( text );
++    return 0;
++}
++
++/* scripts find out with this whether they have the rights of an administrator */
++static int net_session( int argc, const WCHAR *argv[] )
++{
++    struct option options[] = { { L"DELETE" }, { L"LIST" } };
++    DWORD status, count = 0, total = 0;
++    BYTE *sessions = NULL;
++
++    if (!parse_options( options, ARRAY_SIZE(options), &argc, argv, session_syntax )) return 1;
++    if (argc > 1) return print_syntax( session_syntax, FALSE );
++    if ((status = NetSessionEnum( NULL, NULL, NULL, 2, &sessions, MAX_PREFERRED_LENGTH, &count, &total, NULL )))
++        return print_error( status, NULL );
++    NetApiBufferFree( sessions );
++    if (argc) return print_error( NERR_ClientNameNotFound, NULL );
++    output( L"There are no entries in the list.\r\n\r\n" );
++    return 0;
++}
++
++static int net_file( int argc, const WCHAR *argv[] )
++{
++    struct option options[] = { { L"CLOSE" } };
++    DWORD status, count = 0, total = 0;
++    BYTE *files = NULL;
++
++    if (!parse_options( options, ARRAY_SIZE(options), &argc, argv, file_syntax )) return 1;
++    if (argc > 1 || (options[0].value && !argc)) return print_syntax( file_syntax, FALSE );
++    if ((status = NetFileEnum( NULL, NULL, NULL, 3, &files, MAX_PREFERRED_LENGTH, &count, &total, NULL )))
++        return print_error( status, NULL );
++    NetApiBufferFree( files );
++    if (argc) return print_error( NERR_FileIdNotFound, NULL );
++    output( L"There are no entries in the list.\r\n\r\n" );
++    return 0;
++}
++
++/* nobody provides files to other computers here; that's done by Samba, if at all */
++static int net_share( int argc, const WCHAR *argv[] )
++{
++    return print_error( NERR_ServerNotStarted, NULL );
++}
++
++static int net_statistics( int argc, const WCHAR *argv[] )
++{
++    static const WCHAR *const names[] = { L"WORKSTATION", L"SERVER", L"WORK", L"SVR", L"SRV" };
++    FILETIME ft;
++    unsigned int i;
++
++    if (argc > 1) return print_syntax( statistics_syntax, FALSE );
++    if (!argc)
++    {
++        output( L"Statistics are available for the following running services:\r\n\r\n   Workstation\r\n\r\n" );
++        return completed();
++    }
++    for (i = 0; i < ARRAY_SIZE(names); i++) if (!wcsicmp( argv[0], names[i] )) break;
++    if (i == ARRAY_SIZE(names)) return print_syntax( statistics_syntax, FALSE );
++
++    /* what most want to know is when the computer was started */
++    GetSystemTimeAsFileTime( &ft );
++    output( L"%s Statistics for \\\\%s\r\n\r\n\r\n", i == 0 || i == 2 ? L"Workstation" : L"Server", get_server_name() );
++    print_time( L"Statistics since", time_from_filetime( &ft ) - GetTickCount64() / 1000 );
++    output( L"\r\n\r\n" );
++    return completed();
++}
++
++static int net_control( const WCHAR *name, DWORD code, DWORD wanted )
++{
++    SC_HANDLE manager, service;
++    SERVICE_STATUS status;
++    WCHAR display[256];
++    DWORD size = ARRAY_SIZE(display), ret = 0, i;
++
++    if (!(manager = OpenSCManagerW( NULL, NULL, SC_MANAGER_CONNECT ))) return print_error( GetLastError(), NULL );
++    if (GetServiceKeyNameW( manager, name, display, &size )) name = wcsdup( display );
++    size = ARRAY_SIZE(display);
++    if (!GetServiceDisplayNameW( manager, name, display, &size )) lstrcpynW( display, name, ARRAY_SIZE(display) );
++    if (!(service = OpenServiceW( manager, name, SERVICE_PAUSE_CONTINUE | SERVICE_QUERY_STATUS )))
++        ret = GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST ? NERR_BadServiceName : GetLastError();
++    else if (!ControlService( service, code, &status ))
++        ret = GetLastError() == ERROR_SERVICE_NOT_ACTIVE ? NERR_ServiceNotInstalled :
++              GetLastError() == ERROR_INVALID_SERVICE_CONTROL ? NERR_ServiceCtlNotValid : GetLastError();
++    else for (i = 0; i < 100 && status.dwCurrentState != wanted && QueryServiceStatus( service, &status ); i++) Sleep( 100 );
++    if (service) CloseServiceHandle( service );
++    CloseServiceHandle( manager );
++    if (ret) return print_error( ret, NULL );
++    output( L"The %s service was %s successfully.\r\n\r\n", display, code == SERVICE_CONTROL_PAUSE ? L"paused" : L"continued" );
++    return 0;
++}
++
++static int net_pause( int argc, const WCHAR *argv[] )
++{
++    if (argc != 1) return print_syntax( L"NET PAUSE\r\nservice\r\n", FALSE );
++    return net_control( argv[0], SERVICE_CONTROL_PAUSE, SERVICE_PAUSED );
++}
++
++static int net_continue( int argc, const WCHAR *argv[] )
++{
++    if (argc != 1) return print_syntax( L"NET CONTINUE\r\nservice\r\n", FALSE );
++    return net_control( argv[0], SERVICE_CONTROL_CONTINUE, SERVICE_RUNNING );
++}
++
++static const struct
++{
++    const WCHAR *name;
++    int        (*func)( int argc, const WCHAR *argv[] );
++    const WCHAR *syntax;
++}
++commands[] =
++{
++    { L"ACCOUNTS",   net_accounts,   accounts_syntax },
++    { L"CONTINUE",   net_continue,   L"NET CONTINUE\r\nservice\r\n" },
++    { L"FILE",       net_file,       file_syntax },
++    { L"FILES",      net_file,       file_syntax },
++    { L"GROUP",      net_group,      group_syntax },
++    { L"GROUPS",     net_group,      group_syntax },
++    { L"HELPMSG",    net_helpmsg,    helpmsg_syntax },
++    { L"LOCALGROUP", net_localgroup, localgroup_syntax },
++    { L"PAUSE",      net_pause,      L"NET PAUSE\r\nservice\r\n" },
++    { L"SESSION",    net_session,    session_syntax },
++    { L"SESSIONS",   net_session,    session_syntax },
++    { L"SESS",       net_session,    session_syntax },
++    { L"SHARE",      net_share,      share_syntax },
++    { L"STATISTICS", net_statistics, statistics_syntax },
++    { L"STATS",      net_statistics, statistics_syntax },
++    { L"USER",       net_user,       user_syntax },
++    { L"USERS",      net_user,       user_syntax },
++};
++
++/* argv[1] is the command; returns -1 for one that isn't here */
++int run_account_command( int argc, const WCHAR *argv[] )
++{
++    const WCHAR *name = argv[1];
++    BOOL help = FALSE;
++    unsigned int i;
++    int j;
++
++    if (!wcsicmp( name, L"help" ) && argc == 3)
++    {
++        name = argv[2];
++        help = TRUE;
++    }
++    for (i = 0; i < ARRAY_SIZE(commands); i++) if (!wcsicmp( name, commands[i].name )) break;
++    if (i == ARRAY_SIZE(commands)) return -1;
++    for (j = 2; j < argc; j++) if (!wcsicmp( argv[j], L"/?" ) || !wcsicmp( argv[j], L"/help" )) help = TRUE;
++    if (help) return print_syntax( commands[i].syntax, TRUE );
++    return commands[i].func( argc - 2, argv + 2 );
++}
+diff --git a/programs/net/net.c b/programs/net/net.c
+index f91a1da5..c7b88010 100644
+--- a/programs/net/net.c
++++ b/programs/net/net.c
+@@ -21,6 +21,7 @@
+ #include <lm.h>
+ #include <wine/debug.h>
+ 
++#include "netcmd.h"
+ #include "resources.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(net);
+@@ -538,6 +539,8 @@ int __cdecl wmain(int argc, const WCHAR* argv[])
+         return 1;
+     }
+ 
++    if ((i = run_account_command(argc, argv)) >= 0) return i;
++
+     if(arg_is(argv[1], L"help"))
+     {
+         if(argc > 3)
+diff --git a/programs/net/net.rc b/programs/net/net.rc
+index dd78c555..3f38a6e2 100644
+--- a/programs/net/net.rc
++++ b/programs/net/net.rc
+@@ -26,7 +26,7 @@ LANGUAGE LANG_ENGLISH, SUBLANG_DEFAULT
+ 
+ STRINGTABLE
+ {
+-    STRING_USAGE, "The syntax of this command is:\n\nNET command [arguments]\n    -or-\nNET command /HELP\n\nWhere 'command' is one of HELP, START, STOP or USE.\n"
++    STRING_USAGE, "The syntax of this command is:\n\nNET command [arguments]\n    -or-\nNET command /HELP\n\nWhere 'command' is one of ACCOUNTS, CONTINUE, FILE, GROUP, HELP, HELPMSG, LOCALGROUP, PAUSE, SESSION, SHARE, START, STATISTICS, STOP, USE or USER.\n"
+     STRING_START_USAGE, "The syntax of this command is:\n\nNET START [service]\n\nDisplays the list of running services if 'service' is omitted. Otherwise 'service' is the name of the service to start.\n"
+     STRING_STOP_USAGE, "The syntax of this command is:\n\nNET STOP service\n\nWhere 'service' is the name of the service to stop.\n"
+     STRING_STOP_DEP, "Stopping dependent service: %1\n"
+diff --git a/programs/net/netcmd.h b/programs/net/netcmd.h
+new file mode 100644
+index 00000000..9aa5ee11
+--- /dev/null
++++ b/programs/net/netcmd.h
+@@ -0,0 +1,21 @@
++/*
++ * Commands of net.exe that aren't in net.c
++ *
++ * Copyright 2026 LSW contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++extern int run_account_command( int argc, const WCHAR *argv[] );
+-- 
+2.43.0
+

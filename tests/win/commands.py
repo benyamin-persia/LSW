@@ -2560,6 +2560,20 @@ def test_whoami():
     expect(1, rx('^ERROR: '), 'whoami', '/nh')
 
 
+def delete_user(name):
+    """Also the profile, which net leaves there."""
+    expect(0, 'The command completed successfully.\n\n', 'net', 'user', name, '/delete')
+    profiles = r'HKLM\Software\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    for key, path in re.findall(r'^HKEY_LOCAL_MACHINE.*\\(S-1-[-\d]+)\n(?:    .*\n)*?    ProfileImagePath +REG_EXPAND_SZ +(.*)\n',
+                                run('reg', 'query', profiles, '/s')[1], re.M):
+        if not re.fullmatch(r'.*\\users\\%s(\.[^\\]*)?' % name, path, re.I): continue
+        for i in range(50):
+            if run('reg', 'query', 'HKU\\' + key)[0]: break  # it isn't loaded any more
+            time.sleep(0.2)
+        run('reg', 'delete', profiles + '\\' + key, '/f')
+        run('cmd', '/c', 'rmdir', '/s', '/q', path)
+
+
 def test_runas(d):
     name = run('whoami')[1].strip()
     domain, user = name.split('\\')
@@ -2592,10 +2606,45 @@ def test_runas(d):
     text = wait_for(d + '/env.txt', ' end')
     check(windows(d).lower() in text.lower() and 'marked end' in text, 'environment with /env: %s' % text)
 
-    # nobody else can start programs, and it doesn't look as if they could
-    for other in ('Administrator', 'OTHER\\' + user, user + '@example.com', user + 'x'):
-        expect(1, rx(r'RUNAS ERROR: Unable to run - cmd /c echo > other.txt\n1326: .*\nPrograms can only be started as %s' % re.escape(name)),
-               'runas', '/user:' + other, 'cmd /c echo > other.txt', cwd=d)
+    # others need their password
+    run('net', 'user', 'lsw_runas', '/delete')
+    expect(0, None, 'net', 'user', 'lsw_runas', 'Right 1 pw', '/add')
+    for other in ('nobody', 'OTHER\\' + user, user + '@example.com', user + 'x', 'lsw_runas'):
+        expect(1, rx(r'RUNAS ERROR: Unable to run - cmd /c echo > other.txt\n1326: '),
+               'runas', '/user:' + other, 'cmd /c echo > other.txt', cwd=d, stdin=b'wrong\n')
+    # an account that isn't active
+    expect(1, rx(r'RUNAS ERROR: Unable to run - cmd /c echo > other.txt\n13(26|27|31): '),
+           'runas', '/user:Administrator', 'cmd /c echo > other.txt', cwd=d, stdin=b'\n')
+    for i, other in enumerate(('lsw_runas', domain + '\\lsw_runas', 'LSW_RUNAS@' + domain)):
+        batch(0, rx(r'^Enter the password for %s: \nAttempting to start .* as user "%s\\lsw_runas" \.\.\.\n$'
+                    % (re.escape(other), re.escape(domain)), re.I),
+              d, '@set MARK=marked\n@runas %s/user:%s "cmd /c %s %s"' % ('/env ' if i == 1 else '', other, windows(d + '/who.cmd'),
+                                                                       windows(d + '/user%d.txt' % i)), stdin=b'Right 1 pw\r\n')
+        text = wait_for(d + '/user%d.txt' % i, ' end')
+        check('S-1-16-8192' in text and 'BUILTIN\\Users' in text and 'S-1-5-32-544' not in text and 'SeDebugPrivilege' not in text,
+              'groups of another user: %s' % text)
+        if i == 1:
+            check(windows(d).lower() in text.lower() and 'marked end' in text, 'environment with /env: %s' % text)
+        else:
+            check('\\windows\\system32\n' in text.lower() and 'marked' not in text, 'environment of another user: %s' % text)
+    # its own folders and registry
+    write(d + '/own.cmd', '@echo %USERNAME% %USERPROFILE% %APPDATA% > %1\r\n@reg add HKCU\\Software\\LswRunas /v name /d test /f >> %1 2>&1\r\n'
+                          '@reg query HKCU\\Software\\LswRunas >> %1 2>&1\r\n@whoami >> %1\r\n'
+                          '@reg add HKLM\\System\\CurrentControlSet\\Services\\LswRunas /f >> %1 2>&1\r\n@echo end >> %1\r\n')
+    run('runas', '/user:lsw_runas', 'cmd /c %s %s' % (windows(d + '/own.cmd'), windows(d + '/folders.txt')), stdin=b'Right 1 pw\n')
+    text = wait_for(d + '/folders.txt', 'end')
+    check(re.match(r'lsw_runas (C:\\users\\lsw_runas[^ ]*) \1\\AppData\\Roaming *\n', text, re.I), 'folders of another user: %s' % text)
+    check(re.search(r'name +REG_SZ +test\n', text) and domain.lower() + '\\lsw_runas\n' in text.lower(), 'registry of another user: %s' % text)
+    expect(1, None, 'reg', 'query', r'HKCU\Software\LswRunas')
+    # with /savecred it has to be typed only once
+    expect(0, rx('^Enter the password'), 'runas', '/savecred', '/user:lsw_runas', 'cmd /c exit', stdin=b'Right 1 pw\n')
+    expect(0, rx('^Attempting to start'), 'runas', '/savecred', '/user:lsw_runas', 'cmd /c exit')
+    run('cmdkey', '/delete:Domain:interactive=%s\\lsw_runas' % domain)
+    expect(1, rx('^Enter the password'), 'runas', '/savecred', '/user:lsw_runas', 'cmd /c exit')
+    lines = typed(['Right 1 pw'], 'runas', '/user:lsw_runas', 'cmd /c exit')
+    check(not [line for line in lines if 'Right' in line], 'the password is shown: %s' % lines)
+    check(not [line for line in lines if 'ERROR' in line], 'the typed password is wrong: %s' % lines)
+    delete_user('lsw_runas')
     time.sleep(1)
     check(not os.path.exists(d + '/other.txt'), 'a program was started for another user')
     expect(1, rx("Smart cards aren't supported"), 'runas', '/smartcard', 'cmd')
@@ -2606,6 +2655,143 @@ def test_runas(d):
     lines = typed(['secret word'], 'runas', '/user:' + user, 'cmd /c exit')
     check(not [line for line in lines if 'secret' in line], 'the password is shown: %s' % lines)
     check([line for line in lines if line.startswith('Attempting to start')], 'the password is not read: %s' % lines)
+
+
+def test_accounts(d):
+    name = run('whoami')[1].strip()
+    domain, own = name.split('\\')
+    done = 'The command completed successfully.\n\n'
+    line = '-' * 79 + '\n'
+
+    def failed(code, text, more=None):
+        if more is None: more = code
+        if code >= 2100: return '%s\n\nMore help is available by typing NET HELPMSG %d.\n\n' % (text, code)
+        return rx(r'^System error %d has occurred\.\n\n' % code)
+
+    run('net', 'user', 'lsw_test', '/delete')
+    run('net', 'localgroup', 'lsw_group', '/delete')
+    text = expect(0, rx(r'^\nUser accounts for \\\\%s\n\n%s(.*\n)+%s$' % (re.escape(domain), line, re.escape(done)), re.I), 'net', 'user')
+    users = re.findall(r'(.{25})', text.split(line)[1])
+    check({'Administrator', 'Guest', own} <= {u.strip() for u in users}, 'net user: %r' % text)
+    text = expect(0, rx(r'^User name +%s\n' % own), 'net', 'user', own.upper())
+    check(re.search(r'^Account active +Yes\nAccount expires +Never\n', text, re.M) and
+          re.search(r'^Local Group Memberships +\*Administrators +\*Users *\nGlobal Group memberships +\*None *\n', text, re.M), text)
+
+    not_found = failed(2221, 'The user name could not be found.')
+    for args in ((), ('/active:no',), ('password',), ('/delete',)):
+        expect(2, not_found, 'net', 'user', 'lsw_test', *args)
+    expect(0, done, 'net', 'user', 'lsw_test', 'Pass word 1', '/add', '/fullname:Test User', '/comment:for a test', '/expires:never')
+    expect(2, failed(2224, 'The account already exists.'), 'net', 'user', 'lsw_test', 'x', '/ADD')
+    text = expect(0, rx(r'^User name +lsw_test\nFull Name +Test User\nComment +for a test\n'), 'net', 'user', 'lsw_test')
+    check(re.search(r'^Password required +Yes\nUser may change password +Yes\n', text, re.M) and
+          re.search(r'^Last logon +Never\n\nLogon hours allowed +All\n\nLocal Group Memberships +\*Users *\n', text, re.M), text)
+    year = time.gmtime().tm_year
+    expect(0, done, 'net', 'user', 'lsw_test', '/active:no', '/passwordchg:no', '/passwordreq:no', '/times:M-W,F,8AM-5PM;Su,22:00-24:00',
+           '/expires:3/4/%d' % (year + 2), '/logonpasswordchg:yes', '/homedir:C:\\home', '/scriptpath:logon.cmd', '/usercomment:hello')
+    text = expect(0, rx(r"^User's comment +hello\n"), 'net', 'user', 'lsw_test')
+    for entry in ('Account active +No', 'Account expires +3/4/%d 12:00:00 AM' % (year + 2), 'Password required +No', 'Full Name +Test User',
+                  'User may change password +No', 'Logon script +logon.cmd', r'Home directory +C:\\home',
+                  'Logon hours allowed +Sunday 10:00:00 PM - 12:00:00 AM\n +Monday 8:00:00 AM - 5:00:00 PM\n +Tuesday [^\n]*\n +Wednesday [^\n]*\n'
+                  ' +Friday 8:00:00 AM - 5:00:00 PM\n'):
+        check(re.search('^%s(\n|$)' % entry, text, re.M), 'no %r in %s' % (entry, text))
+    # these all mean the same day, the next one with this date if there is no year
+    for date in ('jan,9,%d' % (year + 1), 'January,9,%d' % (year + 1), '1/9/%02d' % ((year + 1) % 100), '01/09/%d' % (year + 1)):
+        expect(0, done, 'net', 'user', 'lsw_test', '/expires:' + date)
+        expect(0, rx(r'^Account expires +1/9/%d 12:00:00 AM$' % (year + 1)), 'net', 'user', 'lsw_test')
+    expect(0, done, 'net', 'user', 'lsw_test', '/expires:1/9', '/times:all', '/active:yes')
+    text = expect(0, rx(r'^Account expires +1/9/(%d|%d) 12:00:00 AM$' % (year, year + 1)), 'net', 'user', 'lsw_test')
+    check(re.search('^Logon hours allowed +All\n', text, re.M), text)
+    expect(0, done, 'net', 'user', 'lsw_test', '/times:')
+    expect(0, rx('^Logon hours allowed +None\n'), 'net', 'user', 'lsw_test')
+    for option in ('/expires:2/30/2030', '/expires:soon', '/expires:foo,3', '/times:M', '/times:X,3', '/times:M,5PM-8AM', '/times:M,8:30',
+                   '/active:maybe', '/countrycode:1x', '/passwordchg:'):
+        expect(2, rx('^You entered an invalid value for the /%s option' % option[1:].split(':')[0].upper()), 'net', 'user', 'lsw_test', option)
+    for args in (('/foo',), ('/pass:yes',), ('/active',), ('/add', '/delete'), ('/add:x',), ('a', 'b', 'c'), ('lsw_test', '/delete', '/active:no'), ('/add',)):
+        expect(1, rx(r'^The syntax of this command is:\n\nNET USER\n'), 'net', 'user', *args)
+
+    # passwords: typed ones aren't shown, random ones are
+    expect(0, done, 'net', 'user', 'lsw_test', '/times:all', '/expires:never', '/logonpasswordchg:no', '/passwordreq:yes')
+    def works(password):
+        return run('runas', '/user:lsw_test', 'cmd /c exit', stdin=password.encode() + b'\n')[0] == 0
+    expect(0, 'Type a password for the user: \nRetype the password to confirm: \n' + done, 'net', 'user', 'lsw_test', '*', stdin=b'from pipe\nfrom pipe\n')
+    check(works('from pipe') and not works('Pass word 1'), 'the password from a pipe is wrong')
+    expect(2, rx('^The passwords do not match'), 'net', 'user', 'lsw_test', '*', stdin=b'one\ntwo\n')
+    lines = typed(['typed pw', 'typed pw'], 'net', 'user', 'lsw_test', '*')
+    check(not [l for l in lines if 'typed' in l], 'the password is shown: %s' % lines)
+    check(works('typed pw'), 'the typed password is wrong')
+    text = expect(0, rx(r'^Password for lsw_test is: \S{14}\n\nThe command completed successfully\.\n\n$'), 'net', 'user', 'lsw_test', '/random')
+    check(works(re.search(r'is: (\S+)', text)[1]), 'the random password is wrong')
+    check(not works('typed pw'), 'the old password works')
+
+    # local groups
+    text = expect(0, rx(r'^\nAliases for \\\\%s\n\n%s\*' % (re.escape(domain), line), re.I), 'net', 'localgroup')
+    groups = re.findall(r'^\*(.*)$', text, re.M)
+    check(groups == sorted(groups, key=str.lower) and {'Administrators', 'Guests', 'Users', 'Remote Desktop Users'} <= set(groups), text)
+    text = expect(0, rx(r'^Alias name     Administrators\nComment        .+\n\nMembers\n\n%s(.*\n)*%s$' % (line, re.escape(done))),
+                  'net', 'localgroup', 'administrators')
+    check(own in text.split(line)[1].split('\n'), text)
+    expect(2, failed(1376, ''), 'net', 'localgroup', 'lsw_group')
+    expect(0, done, 'net', 'localgroup', 'lsw_group', '/add', '/comment:some text')
+    expect(2, failed(1379, ''), 'net', 'localgroup', 'lsw_group', '/add')
+    expect(0, done, 'net', 'localgroup', 'lsw_group', 'lsw_test', domain + '\\' + own, 'NT AUTHORITY\\INTERACTIVE', '/add')
+    expect(0, 'Alias name     lsw_group\nComment        some text\n\nMembers\n\n%slsw_test\nNT AUTHORITY\\INTERACTIVE\n%s\n%s' % (line, own, done),
+           'net', 'localgroup', 'lsw_group')
+    expect(2, failed(1378, ''), 'net', 'localgroup', 'lsw_group', 'lsw_test', '/add')
+    expect(2, failed(3783, 'There is no such global user or group: nobody at all.'), 'net', 'localgroup', 'lsw_group', 'nobody at all', '/add')
+    expect(0, rx(r'^Local Group Memberships +\*lsw_group +\*Users *\n'), 'net', 'user', 'lsw_test')
+    expect(0, done, 'net', 'localgroup', 'lsw_group', 'lsw_test', '/del')
+    expect(2, failed(1377, ''), 'net', 'localgroup', 'lsw_group', 'lsw_test', '/delete')
+    expect(0, done, 'net', 'localgroup', 'lsw_group', '/comment:other text')
+    expect(0, rx('^Comment        other text\n'), 'net', 'localgroup', 'lsw_group')
+    expect(0, done, 'net', 'localgroup', 'lsw_group', '/delete')
+    expect(1, rx(r'^The syntax of this command is:\n\nNET LOCALGROUP\n'), 'net', 'localgroup', 'a', 'b')
+    expect(2, failed(3515, 'This command can be used only on a Windows Domain Controller.'), 'net', 'group')
+    expect(2, failed(1355, ''), 'net', 'user', '/domain')
+
+    # the rules for all accounts
+    text = expect(0, rx(r'^Force user logoff how long after time expires\?: +Never\nMinimum password age \(days\): +0\nMaximum password age \(days\): +42\n'
+                        r'Minimum password length: +0\nLength of password history maintained: +None\nLockout threshold: +Never\n'
+                        r'Lockout duration \(minutes\): +30\nLockout observation window \(minutes\): +30\nComputer role: +WORKSTATION\n'), 'net', 'accounts')
+    try:
+        expect(0, done, 'net', 'accounts', '/minpwlen:8', '/maxpwage:unlimited', '/uniquepw:3', '/lockoutthreshold:2', '/lockoutwindow:5',
+               '/lockoutduration:10', '/forcelogoff:15')
+        changed = expect(0, None, 'net', 'accounts')
+        for entry in ('time expires\\?: +15', 'Maximum password age.* +Unlimited', 'password length: +8', 'maintained: +3', 'threshold: +2',
+                      r'duration \(minutes\): +10', r'window \(minutes\): +5'):
+            check(re.search(entry + '\n', changed), 'no %r in %s' % (entry, changed))
+        expect(2, rx('^The password does not meet the password policy requirements'), 'net', 'user', 'lsw_test', 'short')
+        expect(0, done, 'net', 'user', 'lsw_test', 'long enough')
+        check(works('long enough'), 'the new password is wrong')
+        check(not works('wrong 1') and not works('wrong 2'), 'wrong passwords work')
+        check(not works('long enough'), "the account isn't locked")
+        expect(0, rx('^Account active +Locked\n'), 'net', 'user', 'lsw_test')
+        expect(0, done, 'net', 'user', 'lsw_test', '/active:yes')
+        check(works('long enough'), 'the account is still locked')
+        expect(2, rx('^You entered an invalid value for the /MAXPWAGE option'), 'net', 'accounts', '/maxpwage:1000')
+        expect(2, rx('^The lockout window'), 'net', 'accounts', '/lockoutwindow:11')
+    finally:
+        expect(0, done, 'net', 'accounts', '/forcelogoff:no', '/minpwlen:0', '/maxpwage:42', '/minpwage:0', '/uniquepw:0', '/lockoutthreshold:0',
+               '/lockoutduration:30', '/lockoutwindow:30')
+    expect(0, text, 'net', 'accounts')
+
+    # who isn't an administrator can look, but not change anything, and scripts use "net session" to find out
+    expect(0, 'There are no entries in the list.\n\n', 'net', 'session')
+    write(d + '/user.cmd', '@net session > %1 2>&1\r\n@echo %errorlevel% >> %1\r\n@net user lsw_other x /add >> %1 2>&1\r\n@net user lsw_test >> %1 2>&1\r\n'
+                           '@net localgroup Administrators lsw_test /add >> %1 2>&1\r\n@echo end >> %1\r\n')
+    run('runas', '/user:lsw_test', 'cmd /c %s %s' % (windows(d + '/user.cmd'), windows(d + '/user.txt')), stdin=b'long enough\n')
+    text = wait_for(d + '/user.txt', 'end')
+    check(len(re.findall('System error 5 has occurred', text)) == 3 and '\n2 \n' in text and re.search('User name +lsw_test', text), text)
+    delete_user('lsw_test')
+    expect(2, not_found, 'net', 'user', 'lsw_other')
+
+    expect(0, '\nThe user name could not be found.\n\n', 'net', 'helpmsg', '2221')
+    expect(0, rx('^\n.*denied'), 'net', 'helpmsg', '5')
+    expect(2, rx('^This is not a valid Windows network message number'), 'net', 'helpmsg', '3999')
+    expect(1, rx('NET HELPMSG'), 'net', 'helpmsg', 'x')
+    expect(2, failed(2114, 'The Server service is not started.'), 'net', 'share')
+    expect(0, rx(r'^Workstation Statistics for \\\\%s\n\n\nStatistics since +\d+/\d+/\d+ \d+:\d+:\d+ [AP]M\n' % re.escape(domain), re.I), 'net', 'statistics', 'workstation')
+    expect(0, rx(r'^The syntax of this command is:\n\nNET USER\n'), 'net', 'help', 'user')
+    expect(0, rx(r'^The syntax of this command is:\n\nNET LOCALGROUP\n'), 'net', 'localgroup', '/?')
 
 
 def test_cipher(d):
@@ -5986,7 +6172,7 @@ def main():
                              'robocopy', 'volumes', 'delete', 'scripts', 'cmd', 'find', 'findstr', 'icacls', 'setx', 'certutil', 'shutdown', 'curl',
                              'tar', 'comp', 'replace', 'compact', 'mountvol', 'cmdkey', 'system', 'sfc', 'query', 'bitsadmin', 'ping', 'nslookup',
                              'bcdedit', 'wmic', 'wmiscripts', 'wmiobjects', 'wmiperf', 'wevtutil', 'dism', 'makecab', 'where', 'wsf', 'netstat', 'w32tm', 'doskey', 'subst',
-                             'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
+                             'tskill', 'session', 'help', 'label', 'mshta', 'whoami', 'runas', 'accounts', 'cipher', 'eventcreate', 'auditpol', 'gpresult',
                              'regini', 'ftp', 'nbtstat', 'at', 'volume_tools', 'remote_tools', 'sdbinst', 'nltest', 'perf', 'wmievents', 'diskpart',
                              'diskimage', 'mode', 'powershell', 'msiexec', 'netsh_http', 'winhttp', 'wininet', 'mail', 'discs', 'certificates',
                              'pictures', 'player', 'dotnet', 'automation', 'upnp']

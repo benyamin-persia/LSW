@@ -424,11 +424,39 @@ in the memory of the process, and nobody else ever saw the user. LSW has a datab
   program that isn't elevated can't change even its own user's password.
 * `netapi32.dll` is a layer above it, as on Windows. Its many structures are described by tables with one line for each field.
 * The user who started LSW is the one with the number 1000. LSW doesn't know this user's password.
+* `netmsg.dll` has the texts for the error codes of the network functions, for `net` and for programs that look there.
 * `HKLM\SECURITY\Policy` has the rights of accounts, with Windows' defaults, and private data, which isn't
   encrypted, only protected like the hashes.
 * `LookupAccountName()` and its relatives look at the accounts that every Windows has, then at services, the
   user, the database, and names that programs have given to SIDs below `S-1-5-80` to `S-1-5-111`. Those are gone with the last
   program, as they are gone on Windows after a restart.
+
+### Logons and profiles (`advapi32/logon.c`, `userenv/profile.c`, `msv1_0/local.c`)
+
+`LogonUser()` of Wine returned success for each name and password, with a token that is good for nothing. A program that
+checks passwords with it let everybody in, and one that needs the token couldn't go on. Now:
+
+* `__wine_logon_user()` in `advapi32.dll` does what the local security authority does on Windows: it finds the account, checks
+  the password against the stored hash with the rules for wrong passwords, expired accounts and logon hours, and then
+  whether the account may log on in this way (`SeServiceLogonRight` and so on). `LogonUser()` hides
+  the reason for some of the failures, as on Windows; `services.exe`, `runas` and others go through the same function.
+* The token gets the user's SID, the groups and aliases, the SIDs that tell how the user has logged on, one for the session, and
+  the privileges of all these. An administrator who logs on interactively gets two: one without these rights, and the full
+  one linked to it (`TokenLinkedToken`). wineserver keeps the number of the logon session and the linked token; the
+  program that started everything has the full one.
+* The password of the user who started LSW is the one on Linux, if none was set in the prefix. `unix_chkpwd` checks it, which
+  screen lockers use, too; it answers only for the own user. The password goes there through a socket and
+  isn't in the arguments. If the program isn't there, or the account has no local password, the logon fails.
+* `LoadUserProfile()` creates a directory below `C:\users` from the one of the default user, and an entry in the list of profiles.
+  The user's part of the registry is the file `NTUSER.DAT` there, which is loaded at `HKEY_USERS\<SID>`. New ones get the settings of
+  Wine itself from the user who started LSW, because the display wouldn't work without them. `DeleteProfile()`
+  removes only directories that are directly below `C:\users`, and doesn't follow links.
+* `CreateProcessWithLogonW()` puts all of this together. It leaves the profile loaded until the last program ends.
+* The password of a service's account is a private datum of the policy, `_SC_<name of the service>`, like on Windows. If the logon
+  fails, `StartService()` returns 1069.
+
+For Linux, the programs of all accounts are the same user. An account is therefore no protection against a program that calls Linux
+directly, or that opens files: only objects, the registry and what LSW itself checks tell accounts apart.
 
 ### Hotkeys
 

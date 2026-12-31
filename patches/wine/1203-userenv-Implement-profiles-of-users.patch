@@ -1,0 +1,1484 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 00:23:59 +0000
+Subject: [PATCH] userenv: Implement profiles of users.
+
+CreateProfile(), DeleteProfile(), LoadUserProfile() and UnloadUserProfile()
+make a directory with the usual folders, an entry in the list of profiles,
+and a part of the registry in the file NTUSER.DAT. Until now
+LoadUserProfile() returned the registry of the user who runs Wine for
+everybody.
+
+HKEY_CURRENT_USER is the one of the default user if the profile isn't
+loaded, and the directories of the shell are looked up in the list.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/reg.c             |   8 +-
+ dlls/shell32/shellpath.c     |  24 +-
+ dlls/userenv/Makefile.in     |   1 +
+ dlls/userenv/profile.c       | 846 +++++++++++++++++++++++++++++++++++
+ dlls/userenv/tests/userenv.c | 210 ++++++++-
+ dlls/userenv/userenv.spec    |   3 +
+ dlls/userenv/userenv_main.c  | 147 +-----
+ include/userenv.h            |  10 +
+ loader/wine.inf.in           |  10 +
+ programs/wineboot/wineboot.c |   3 +
+ 10 files changed, 1131 insertions(+), 131 deletions(-)
+ create mode 100644 dlls/userenv/profile.c
+
+diff --git a/dlls/ntdll/reg.c b/dlls/ntdll/reg.c
+index 3afc84b0..55341602 100644
+--- a/dlls/ntdll/reg.c
++++ b/dlls/ntdll/reg.c
+@@ -233,8 +233,14 @@ NTSTATUS WINAPI RtlOpenCurrentUser(
+ 
+         if ((ret = RtlFormatCurrentUserKeyPath(&ObjectName))) return ret;
+ 	InitializeObjectAttributes(&ObjectAttributes,&ObjectName,OBJ_CASE_INSENSITIVE,0, NULL);
+-	ret = NtCreateKey(KeyHandle, DesiredAccess, &ObjectAttributes, 0, NULL, 0, NULL);
++	ret = NtOpenKey(KeyHandle, DesiredAccess, &ObjectAttributes);
+ 	RtlFreeUnicodeString(&ObjectName);
++	if (ret == STATUS_OBJECT_NAME_NOT_FOUND)
++	{
++	    /* the profile of the user isn't loaded */
++	    RtlInitUnicodeString(&ObjectName, L"\\Registry\\User\\.Default");
++	    ret = NtOpenKey(KeyHandle, DesiredAccess, &ObjectAttributes);
++	}
+ 	return ret;
+ }
+ 
+diff --git a/dlls/shell32/shellpath.c b/dlls/shell32/shellpath.c
+index 4bd43a61..2e796e8d 100644
+--- a/dlls/shell32/shellpath.c
++++ b/dlls/shell32/shellpath.c
+@@ -2504,6 +2504,9 @@ static HRESULT _SHOpenProfilesKey(PHKEY pKey)
+ 
+     lRet = RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", 0, NULL, 0,
+      KEY_ALL_ACCESS, NULL, pKey, &disp);
++    /* only administrators can change it */
++    if (lRet == ERROR_ACCESS_DENIED)
++        lRet = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", 0, KEY_READ, pKey);
+     return HRESULT_FROM_WIN32(lRet);
+ }
+ 
+@@ -2539,7 +2542,7 @@ static HRESULT _SHGetProfilesValue(HKEY profilesKey, LPCWSTR szValueName,
+         lRet = RegSetValueExW(profilesKey, szValueName, 0, REG_EXPAND_SZ,
+                               (LPBYTE)szValue,
+                               (lstrlenW(szValue) + 1) * sizeof(WCHAR));
+-        if (lRet)
++        if (lRet && lRet != ERROR_ACCESS_DENIED)
+             hr = HRESULT_FROM_WIN32(lRet);
+         else
+             hr = S_OK;
+@@ -2548,6 +2551,19 @@ static HRESULT _SHGetProfilesValue(HKEY profilesKey, LPCWSTR szValueName,
+     return hr;
+ }
+ 
++/* the directory of a user, which can have another name than the user */
++static BOOL get_profile_image_path(HKEY profiles, PSID sid, WCHAR path[MAX_PATH])
++{
++    DWORD size = MAX_PATH * sizeof(WCHAR);
++    WCHAR *name;
++    LSTATUS ret;
++
++    if (!ConvertSidToStringSidW(sid, &name)) return FALSE;
++    ret = RegGetValueW(profiles, name, L"ProfileImagePath", RRF_RT_REG_SZ, NULL, path, &size);
++    LocalFree(name);
++    return !ret && path[0] && path[0] != '%';
++}
++
+ /* Attempts to expand environment variables from szSrc into szDest, which is
+  * assumed to be MAX_PATH characters in length.  Before referring to the
+  * environment, handles a few variables directly, because the environment
+@@ -2683,6 +2699,12 @@ static HRESULT _SHExpandEnvironmentStrings(HANDLE hToken, LPCWSTR szSrc, LPWSTR
+                 }
+                 else
+                 {
++                    if (get_profile_image_path(key, token_user->User.Sid, szDest))
++                    {
++                        PathAppendW(szDest, szTemp + lstrlenW(L"%USERPROFILE%"));
++                        lstrcpyW(szTemp, szDest);
++                        continue;
++                    }
+                     lstrcpyW(szDest, szProfilesPrefix);
+                     if (!LookupAccountSidW(NULL, token_user->User.Sid, user_name, &user_length,
+                                            domain, &domain_length, &name_use))
+diff --git a/dlls/userenv/Makefile.in b/dlls/userenv/Makefile.in
+index 615d8fdc..296e5822 100644
+--- a/dlls/userenv/Makefile.in
++++ b/dlls/userenv/Makefile.in
+@@ -5,4 +5,5 @@ DELAYIMPORTS = bcrypt ole32
+ IMPORTLIB = userenv
+ 
+ SOURCES = \
++	profile.c \
+ 	userenv_main.c
+diff --git a/dlls/userenv/profile.c b/dlls/userenv/profile.c
+new file mode 100644
+index 00000000..518ac0a9
+--- /dev/null
++++ b/dlls/userenv/profile.c
+@@ -0,0 +1,846 @@
++/*
++ * The profiles of users: their directories and parts of the registry
++ *
++ * Copyright 2026 the LSW project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ *
++ * Windows does this in a service. The profile of the user who started everything is always there: wineserver
++ * loads it, and wineboot makes its key in the list. The others have the file NTUSER.DAT in their directory.
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winreg.h"
++#include "winternl.h"
++#include "sddl.h"
++#include "aclapi.h"
++#include "lmcons.h"
++#include "objbase.h"
++#include "profinfo.h"
++#include "userenv.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL( userenv );
++
++#define HOST_USER_RID 1000
++
++#define SECURITY_MAX_SID_STRING_CHARACTERS (2 + 4 + 15 + 11 * SID_MAX_SUB_AUTHORITIES + 1)
++
++static const WCHAR profile_listW[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
++
++static WCHAR *strdupAW( const char *str )
++{
++    int len;
++    WCHAR *ret;
++
++    if (!str) return NULL;
++    len = MultiByteToWideChar( CP_ACP, 0, str, -1, NULL, 0 );
++    if ((ret = malloc( len * sizeof(WCHAR) ))) MultiByteToWideChar( CP_ACP, 0, str, -1, ret, len );
++    return ret;
++}
++
++static LSTATUS open_profile_key( const WCHAR *sid, BOOL create, HKEY *key )
++{
++    WCHAR path[ARRAY_SIZE(profile_listW) + SECURITY_MAX_SID_STRING_CHARACTERS + 1];
++
++    if (wcslen( sid ) > SECURITY_MAX_SID_STRING_CHARACTERS) return ERROR_INVALID_SID;
++    wcscpy( path, profile_listW );
++    wcscat( path, L"\\" );
++    wcscat( path, sid );
++    if (create) return RegCreateKeyExW( HKEY_LOCAL_MACHINE, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, key, NULL );
++    return RegOpenKeyExW( HKEY_LOCAL_MACHINE, path, 0, KEY_READ, key );
++}
++
++static LSTATUS get_profile_path( const WCHAR *sid, WCHAR path[MAX_PATH] )
++{
++    DWORD size = MAX_PATH * sizeof(WCHAR);
++    LSTATUS status;
++    HKEY key;
++
++    if ((status = open_profile_key( sid, FALSE, &key ))) return status;
++    status = RegGetValueW( key, NULL, L"ProfileImagePath", RRF_RT_REG_SZ, NULL, path, &size );
++    RegCloseKey( key );
++    return status;
++}
++
++/* without a backslash at the end */
++static BOOL get_list_directory( const WCHAR *name, WCHAR path[MAX_PATH] )
++{
++    DWORD size = MAX_PATH * sizeof(WCHAR), len;
++    LSTATUS status = RegGetValueW( HKEY_LOCAL_MACHINE, profile_listW, name, RRF_RT_REG_SZ, NULL, path, &size );
++
++    if (status)
++    {
++        SetLastError( status );
++        /* older prefixes don't have this value */
++        if (wcscmp( name, L"Default" ) || !get_list_directory( L"ProfilesDirectory", path ) || wcslen( path ) + 9 > MAX_PATH)
++            return FALSE;
++        wcscat( path, L"\\Default" );
++    }
++    len = wcslen( path );
++    while (len && path[len - 1] == '\\') path[--len] = 0;
++    return TRUE;
++}
++
++static WCHAR *get_token_sid( HANDLE token )
++{
++    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
++    DWORD size;
++    WCHAR *ret;
++
++    if (!GetTokenInformation( token, TokenUser, buffer, sizeof(buffer), &size )) return NULL;
++    if (!ConvertSidToStringSidW( ((TOKEN_USER *)buffer)->User.Sid, &ret )) return NULL;
++    return ret;
++}
++
++/* the one who started everything */
++static BOOL is_host_user( const WCHAR *sid )
++{
++    return !wcsncmp( sid, L"S-1-5-21-", 9 ) && wcstoul( wcsrchr( sid, '-' ) + 1, NULL, 10 ) == HOST_USER_RID;
++}
++
++static BOOL is_loaded( const WCHAR *sid )
++{
++    HKEY key;
++
++    if (RegOpenKeyExW( HKEY_USERS, sid, 0, KEY_READ, &key )) return FALSE;
++    RegCloseKey( key );
++    return TRUE;
++}
++
++struct state
++{
++    HANDLE  mutex;
++    HANDLE  token;       /* of the thread */
++    BOOLEAN backup, restore;
++};
++
++/* The rights to load files into the registry are those of the program, and it's the only one that changes profiles now. */
++static BOOL begin_change( struct state *state )
++{
++    NTSTATUS status;
++
++    state->token = 0;
++    if (!(state->mutex = CreateMutexW( NULL, FALSE, L"Global\\__wine_profile_mutex" ))) return FALSE;
++    WaitForSingleObject( state->mutex, INFINITE );
++    if (OpenThreadToken( GetCurrentThread(), TOKEN_IMPERSONATE, TRUE, &state->token )) RevertToSelf();
++
++    if (!(status = RtlAdjustPrivilege( SE_RESTORE_PRIVILEGE, TRUE, FALSE, &state->restore )))
++    {
++        if (!(status = RtlAdjustPrivilege( SE_BACKUP_PRIVILEGE, TRUE, FALSE, &state->backup ))) return TRUE;
++        RtlAdjustPrivilege( SE_RESTORE_PRIVILEGE, state->restore, FALSE, &state->restore );
++    }
++    if (state->token)
++    {
++        SetThreadToken( NULL, state->token );
++        CloseHandle( state->token );
++    }
++    ReleaseMutex( state->mutex );
++    CloseHandle( state->mutex );
++    SetLastError( RtlNtStatusToDosError( status ));
++    return FALSE;
++}
++
++static void end_change( struct state *state )
++{
++    DWORD error = GetLastError();
++    BOOLEAN old;
++
++    RtlAdjustPrivilege( SE_BACKUP_PRIVILEGE, state->backup, FALSE, &old );
++    RtlAdjustPrivilege( SE_RESTORE_PRIVILEGE, state->restore, FALSE, &old );
++    if (state->token)
++    {
++        SetThreadToken( NULL, state->token );
++        CloseHandle( state->token );
++    }
++    ReleaseMutex( state->mutex );
++    CloseHandle( state->mutex );
++    SetLastError( error );
++}
++
++static BOOL create_directory( const WCHAR *path )
++{
++    return CreateDirectoryW( path, NULL ) || GetLastError() == ERROR_ALREADY_EXISTS;
++}
++
++/* What a user finds at the first logon. Files of the default profile are copied, too, except for the registry. */
++static void copy_directory( const WCHAR *src, const WCHAR *dst )
++{
++    WCHAR *src_path, *dst_path;
++    WIN32_FIND_DATAW data;
++    size_t src_len = wcslen( src ), dst_len = wcslen( dst );
++    HANDLE find;
++
++    if (!(src_path = malloc( (src_len + ARRAY_SIZE(data.cFileName) + 2) * sizeof(WCHAR) ))) return;
++    if (!(dst_path = malloc( (dst_len + ARRAY_SIZE(data.cFileName) + 2) * sizeof(WCHAR) )))
++    {
++        free( src_path );
++        return;
++    }
++    wcscpy( src_path, src );
++    wcscpy( dst_path, dst );
++    src_path[src_len++] = '\\';
++    dst_path[dst_len++] = '\\';
++    wcscpy( src_path + src_len, L"*" );
++    if ((find = FindFirstFileW( src_path, &data )) != INVALID_HANDLE_VALUE)
++    {
++        do
++        {
++            if (!wcscmp( data.cFileName, L"." ) || !wcscmp( data.cFileName, L".." )) continue;
++            if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
++            wcscpy( src_path + src_len, data.cFileName );
++            wcscpy( dst_path + dst_len, data.cFileName );
++            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) CopyFileW( src_path, dst_path, TRUE );
++            else if (create_directory( dst_path )) copy_directory( src_path, dst_path );
++        } while (FindNextFileW( find, &data ));
++        FindClose( find );
++    }
++    free( src_path );
++    free( dst_path );
++}
++
++static BOOL create_profile_directory( const WCHAR *path )
++{
++    static const WCHAR *const names[] = { L"\\AppData", L"\\AppData\\Local", L"\\AppData\\Local\\Microsoft", L"\\AppData\\Local\\Temp",
++                                          L"\\AppData\\LocalLow", L"\\AppData\\Roaming", L"\\AppData\\Roaming\\Microsoft", L"\\Contacts",
++                                          L"\\Desktop", L"\\Documents", L"\\Downloads", L"\\Favorites", L"\\Links", L"\\Music",
++                                          L"\\Pictures", L"\\Saved Games", L"\\Searches", L"\\Videos" };
++    WCHAR dir[MAX_PATH + 32];
++    unsigned int i;
++
++    if (!create_directory( path )) return FALSE;
++    if (get_list_directory( L"Default", dir )) copy_directory( dir, path );
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++    {
++        wcscpy( dir, path );
++        wcscat( dir, names[i] );
++        create_directory( dir );
++    }
++    return TRUE;
++}
++
++/* A directory with the name of the user, or something like it if it's already used */
++static BOOL choose_profile_path( const WCHAR *user, WCHAR path[MAX_PATH] )
++{
++    WCHAR profiles[MAX_PATH], computer[MAX_COMPUTERNAME_LENGTH + 1], suffix[8] = L"";
++    DWORD i, size = ARRAY_SIZE(computer);
++
++    if (!user[0] || wcspbrk( user, L"\\/:*?\"<>|" ) || !wcscmp( user, L"." ) || !wcscmp( user, L".." ))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!get_list_directory( L"ProfilesDirectory", profiles )) return FALSE;
++    if (!GetComputerNameW( computer, &size )) computer[0] = 0;
++    if (wcslen( profiles ) + wcslen( user ) + wcslen( computer ) + 8 >= MAX_PATH)
++    {
++        SetLastError( ERROR_FILENAME_EXCED_RANGE );
++        return FALSE;
++    }
++    swprintf( path, MAX_PATH, L"%s\\%s", profiles, user );
++    for (i = 0; i < 1000; i++)
++    {
++        if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) return TRUE;
++        swprintf( path, MAX_PATH, L"%s\\%s.%s%s", profiles, user, computer, suffix );
++        swprintf( suffix, ARRAY_SIZE(suffix), L".%03u", i );
++    }
++    SetLastError( ERROR_ALREADY_EXISTS );
++    return FALSE;
++}
++
++/* the lock is held */
++static BOOL create_profile( const WCHAR *sid, const WCHAR *user, WCHAR path[MAX_PATH] )
++{
++    DWORD zero = 0;
++    LSTATUS status;
++    HKEY key;
++    PSID bin;
++
++    if (!ConvertStringSidToSidW( sid, &bin )) return FALSE;
++    if (!choose_profile_path( user, path ) || !create_profile_directory( path ))
++    {
++        LocalFree( bin );
++        return FALSE;
++    }
++    if (!(status = open_profile_key( sid, TRUE, &key )))
++    {
++        status = RegSetValueExW( key, L"ProfileImagePath", 0, REG_EXPAND_SZ, (BYTE *)path, (wcslen( path ) + 1) * sizeof(WCHAR) );
++        RegSetValueExW( key, L"Flags", 0, REG_DWORD, (BYTE *)&zero, sizeof(zero) );
++        RegSetValueExW( key, L"State", 0, REG_DWORD, (BYTE *)&zero, sizeof(zero) );
++        RegSetValueExW( key, L"Sid", 0, REG_BINARY, bin, GetLengthSid( bin ) );
++        RegCloseKey( key );
++    }
++    LocalFree( bin );
++    if (status) SetLastError( status );
++    else TRACE( "created %s for %s\n", debugstr_w(path), debugstr_w(sid) );
++    return !status;
++}
++
++static void set_string( HKEY key, const WCHAR *name, const WCHAR *value, DWORD type )
++{
++    RegSetValueExW( key, name, 0, type, (const BYTE *)value, (wcslen( value ) + 1) * sizeof(WCHAR) );
++}
++
++static void copy_key( HKEY src, HKEY dst, const WCHAR *name )
++{
++    HKEY src_key, dst_key;
++
++    if (RegOpenKeyExW( src, name, 0, KEY_READ, &src_key )) return;
++    if (!RegCreateKeyExW( dst, name, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &dst_key, NULL ))
++    {
++        RegCopyTreeW( src_key, NULL, dst_key );
++        RegCloseKey( dst_key );
++    }
++    RegCloseKey( src_key );
++}
++
++/* the settings of LSW are those of the user who started it */
++static HKEY open_host_user( const WCHAR *sid )
++{
++    WCHAR name[SECURITY_MAX_SID_STRING_CHARACTERS + 1], *p;
++    HKEY key;
++
++    lstrcpynW( name, sid, ARRAY_SIZE(name) );
++    if (!(p = wcsrchr( name, '-' )) || p + 5 >= name + ARRAY_SIZE(name)) return NULL;
++    swprintf( p + 1, name + ARRAY_SIZE(name) - p - 1, L"%u", HOST_USER_RID );
++    if (RegOpenKeyExW( HKEY_USERS, name, 0, KEY_READ, &key )) return NULL;
++    return key;
++}
++
++static void fill_user_key( HKEY key, const WCHAR *sid )
++{
++    static const WCHAR *const names[] = { L"Console", L"Control Panel", L"Keyboard Layout",
++                                          L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders" };
++    HKEY src, env;
++    unsigned int i;
++
++    if (!RegOpenKeyExW( HKEY_USERS, L".Default", 0, KEY_READ, &src ))
++    {
++        for (i = 0; i < ARRAY_SIZE(names); i++) copy_key( src, key, names[i] );
++        RegCloseKey( src );
++    }
++    if ((src = open_host_user( sid )))
++    {
++        copy_key( src, key, L"Software\\Wine" );
++        RegCloseKey( src );
++    }
++    if (!RegCreateKeyExW( key, L"Environment", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &env, NULL ))
++    {
++        set_string( env, L"Path", L"%USERPROFILE%\\AppData\\Local\\Microsoft\\WindowsApps;", REG_EXPAND_SZ );
++        set_string( env, L"TEMP", L"%USERPROFILE%\\AppData\\Local\\Temp", REG_EXPAND_SZ );
++        set_string( env, L"TMP", L"%USERPROFILE%\\AppData\\Local\\Temp", REG_EXPAND_SZ );
++        RegCloseKey( env );
++    }
++}
++
++/* the variables that programs of the user get in addition, for as long as the key is loaded */
++static void fill_volatile_environment( HKEY key, const WCHAR *user, const WCHAR *path )
++{
++    WCHAR buffer[MAX_PATH + 32];
++    DWORD size;
++    HKEY env;
++
++    if (RegCreateKeyExW( key, L"Volatile Environment", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &env, NULL )) return;
++    set_string( env, L"USERNAME", user, REG_SZ );
++    set_string( env, L"USERPROFILE", path, REG_SZ );
++    if (path[0] && path[1] == ':')
++    {
++        set_string( env, L"HOMEPATH", path + 2, REG_SZ );
++        lstrcpynW( buffer, path, 3 );
++        set_string( env, L"HOMEDRIVE", buffer, REG_SZ );
++    }
++    swprintf( buffer, ARRAY_SIZE(buffer), L"%s\\AppData\\Roaming", path );
++    set_string( env, L"APPDATA", buffer, REG_SZ );
++    swprintf( buffer, ARRAY_SIZE(buffer), L"%s\\AppData\\Local", path );
++    set_string( env, L"LOCALAPPDATA", buffer, REG_SZ );
++    size = ARRAY_SIZE(buffer) - 2;
++    if (GetComputerNameW( buffer + 2, &size ))
++    {
++        set_string( env, L"USERDOMAIN", buffer + 2, REG_SZ );
++        set_string( env, L"USERDOMAIN_ROAMINGPROFILE", buffer + 2, REG_SZ );
++        buffer[0] = buffer[1] = '\\';
++        set_string( env, L"LOGONSERVER", buffer, REG_SZ );
++    }
++    RegCloseKey( env );
++}
++
++/* everything in the key belongs to the user, and other users have no access */
++static LSTATUS set_user_security( HKEY key, const WCHAR *sid )
++{
++    WCHAR sddl[SECURITY_MAX_SID_STRING_CHARACTERS + 128];
++    SECURITY_DESCRIPTOR *sd;
++    LSTATUS status;
++
++    swprintf( sddl, ARRAY_SIZE(sddl), L"O:BAG:SYD:P(A;CI;KA;;;%s)(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;RC)", sid );
++    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW( sddl, SDDL_REVISION_1, (void **)&sd, NULL )) return GetLastError();
++    status = RegSetKeySecurity( key, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
++                                PROTECTED_DACL_SECURITY_INFORMATION, sd );
++    LocalFree( sd );
++    return status;
++}
++
++/* Windows has the classes of a user in a file of their own. */
++static void create_classes_link( const WCHAR *sid )
++{
++    WCHAR name[SECURITY_MAX_SID_STRING_CHARACTERS + 16], target[SECURITY_MAX_SID_STRING_CHARACTERS + 64];
++    HKEY key;
++
++    swprintf( name, ARRAY_SIZE(name), L"%s_Classes", sid );
++    swprintf( target, ARRAY_SIZE(target), L"\\Registry\\User\\%s\\Software\\Classes", sid );
++    if (RegCreateKeyExW( HKEY_USERS, name, 0, NULL, REG_OPTION_CREATE_LINK | REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &key, NULL ))
++        return;
++    RegSetValueExW( key, L"SymbolicLinkValue", 0, REG_LINK, (const BYTE *)target, wcslen( target ) * sizeof(WCHAR) );
++    RegCloseKey( key );
++}
++
++static void delete_classes_link( const WCHAR *sid )
++{
++    WCHAR name[SECURITY_MAX_SID_STRING_CHARACTERS + 16];
++    HKEY key;
++
++    swprintf( name, ARRAY_SIZE(name), L"%s_Classes", sid );
++    if (RegOpenKeyExW( HKEY_USERS, name, REG_OPTION_OPEN_LINK, DELETE, &key )) return;
++    NtDeleteKey( key );
++    RegCloseKey( key );
++}
++
++static LSTATUS load_user_key( const WCHAR *sid, const WCHAR *user, const WCHAR *path )
++{
++    WCHAR file[MAX_PATH + 16];
++    DWORD count = 1;
++    LSTATUS status;
++    BOOL is_new;
++    HKEY key;
++
++    swprintf( file, ARRAY_SIZE(file), L"%s\\NTUSER.DAT", path );
++    is_new = GetFileAttributesW( file ) == INVALID_FILE_ATTRIBUTES;
++    if ((status = RegLoadKeyW( HKEY_USERS, sid, file ))) return status;
++    if (is_new) SetFileAttributesW( file, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE );
++
++    if (!(status = RegOpenKeyExW( HKEY_USERS, sid, 0, KEY_ALL_ACCESS, &key )))
++    {
++        RegQueryInfoKeyW( key, NULL, NULL, NULL, &count, NULL, NULL, NULL, NULL, NULL, NULL, NULL );
++        is_new = !count;
++        if (is_new && !(status = set_user_security( key, sid ))) fill_user_key( key, sid );
++        if (!status)
++        {
++            fill_volatile_environment( key, user, path );
++            if (is_new) RegFlushKey( key );
++        }
++        RegCloseKey( key );
++    }
++    if (status) RegUnLoadKeyW( HKEY_USERS, sid );
++    else create_classes_link( sid );
++    return status;
++}
++
++/* returns the new number */
++static DWORD change_use_count( const WCHAR *sid, int diff )
++{
++    DWORD count = 0, size = sizeof(count);
++    HKEY key;
++
++    if (open_profile_key( sid, TRUE, &key )) return 0;
++    if (diff) RegGetValueW( key, NULL, L"RefCount", RRF_RT_REG_DWORD, NULL, &count, &size );
++    if (diff > 0 || count) count += diff;
++    RegSetValueExW( key, L"RefCount", 0, REG_DWORD, (BYTE *)&count, sizeof(count) );
++    RegCloseKey( key );
++    return count;
++}
++
++/******************************************************************************
++ *              LoadUserProfileW   (USERENV.@)
++ */
++BOOL WINAPI LoadUserProfileW( HANDLE token, PROFILEINFOW *info )
++{
++    WCHAR path[MAX_PATH];
++    struct state state;
++    LSTATUS status = 0;
++    BOOL ret = FALSE;
++    WCHAR *sid;
++
++    TRACE( "%p %p\n", token, info );
++
++    if (!info || info->dwSize != sizeof(*info) || !info->lpUserName || !info->lpUserName[0])
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (info->lpProfilePath && info->lpProfilePath[0]) FIXME( "ignoring the roaming profile %s\n", debugstr_w(info->lpProfilePath) );
++    info->hProfile = NULL;
++    if (!(sid = get_token_sid( token ))) return FALSE;
++
++    if (begin_change( &state ))
++    {
++        if (is_loaded( sid )) change_use_count( sid, 1 );
++        else
++        {
++            const WCHAR *user = wcsrchr( info->lpUserName, '\\' );
++
++            user = user ? user + 1 : info->lpUserName;
++            if (get_profile_path( sid, path ))
++            {
++                if (!create_profile( sid, user, path )) status = GetLastError();
++            }
++            else if (!create_profile_directory( path )) status = GetLastError();
++            if (!status && !(status = load_user_key( sid, user, path )))
++            {
++                change_use_count( sid, 0 );
++                change_use_count( sid, 1 );
++            }
++        }
++        if (!status) status = RegOpenKeyExW( HKEY_USERS, sid, 0, KEY_ALL_ACCESS, (HKEY *)&info->hProfile );
++        if (!status) ret = TRUE;
++        else SetLastError( status );
++        end_change( &state );
++    }
++    LocalFree( sid );
++    return ret;
++}
++
++/******************************************************************************
++ *              LoadUserProfileA   (USERENV.@)
++ */
++BOOL WINAPI LoadUserProfileA( HANDLE token, PROFILEINFOA *info )
++{
++    PROFILEINFOW infoW = { sizeof(infoW) };
++    BOOL ret;
++
++    if (!info || info->dwSize != sizeof(*info))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    infoW.dwFlags = info->dwFlags;
++    infoW.lpUserName = strdupAW( info->lpUserName );
++    infoW.lpProfilePath = strdupAW( info->lpProfilePath );
++    ret = LoadUserProfileW( token, &infoW );
++    info->hProfile = infoW.hProfile;
++    free( infoW.lpUserName );
++    free( infoW.lpProfilePath );
++    return ret;
++}
++
++/******************************************************************************
++ *              UnloadUserProfile   (USERENV.@)
++ */
++BOOL WINAPI UnloadUserProfile( HANDLE token, HANDLE profile )
++{
++    struct state state;
++    LSTATUS status = 0;
++    BOOL ret = FALSE;
++    WCHAR *sid;
++
++    TRACE( "%p %p\n", token, profile );
++
++    if (!profile)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!(sid = get_token_sid( token ))) return FALSE;
++    if (begin_change( &state ))
++    {
++        if (profile != HKEY_CURRENT_USER) RegCloseKey( profile );
++        /* wineserver has loaded those of the user who started everything and of the services */
++        if (!change_use_count( sid, -1 ) && !wcsncmp( sid, L"S-1-5-21-", 9 ) && !is_host_user( sid ))
++        {
++            delete_classes_link( sid );
++            /* programs that still run keep it */
++            if ((status = RegUnLoadKeyW( HKEY_USERS, sid )))
++            {
++                WARN( "%s is still used, error %lu\n", debugstr_w(sid), status );
++                create_classes_link( sid );
++            }
++        }
++        ret = TRUE;
++        end_change( &state );
++    }
++    LocalFree( sid );
++    return ret;
++}
++
++/******************************************************************************
++ *              CreateProfile   (USERENV.@)
++ */
++HRESULT WINAPI CreateProfile( const WCHAR *sid, const WCHAR *user, WCHAR *ret_path, DWORD size )
++{
++    WCHAR path[MAX_PATH];
++    struct state state;
++    HRESULT hr = S_OK;
++
++    TRACE( "%s %s %p %lu\n", debugstr_w(sid), debugstr_w(user), ret_path, size );
++
++    if (!sid || !user || !ret_path || !size) return E_INVALIDARG;
++    if (!begin_change( &state )) return HRESULT_FROM_WIN32( GetLastError() );
++    if (!get_profile_path( sid, path )) hr = HRESULT_FROM_WIN32( ERROR_ALREADY_EXISTS );
++    else if (!create_profile( sid, user, path )) hr = HRESULT_FROM_WIN32( GetLastError() );
++    else if (wcslen( path ) >= size) hr = HRESULT_FROM_WIN32( ERROR_INSUFFICIENT_BUFFER );
++    else wcscpy( ret_path, path );
++    end_change( &state );
++    return hr;
++}
++
++/* Links are deleted, not what they point to. */
++static BOOL delete_directory( const WCHAR *path )
++{
++    size_t len = wcslen( path );
++    WIN32_FIND_DATAW data;
++    WCHAR *file;
++    HANDLE find;
++    BOOL ret = TRUE;
++
++    if (!(file = malloc( (len + ARRAY_SIZE(data.cFileName) + 2) * sizeof(WCHAR) ))) return FALSE;
++    wcscpy( file, path );
++    wcscpy( file + len++, L"\\*" );
++    if ((find = FindFirstFileW( file, &data )) != INVALID_HANDLE_VALUE)
++    {
++        do
++        {
++            BOOL is_link = !!(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
++
++            if (!wcscmp( data.cFileName, L"." ) || !wcscmp( data.cFileName, L".." )) continue;
++            wcscpy( file + len, data.cFileName );
++            if (data.dwFileAttributes & FILE_ATTRIBUTE_READONLY)
++                SetFileAttributesW( file, data.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY );
++            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) ret &= DeleteFileW( file );
++            else if (is_link) ret &= RemoveDirectoryW( file );
++            else ret &= delete_directory( file );
++        } while (FindNextFileW( find, &data ));
++        FindClose( find );
++    }
++    free( file );
++    return RemoveDirectoryW( path ) && ret;
++}
++
++/* only something directly below the directory of the profiles can be a profile */
++static BOOL is_profile_directory( const WCHAR *path )
++{
++    WCHAR profiles[MAX_PATH], full[MAX_PATH], *name;
++    DWORD attrs, len = GetFullPathNameW( path, ARRAY_SIZE(full), full, NULL );
++
++    if (!len || len >= ARRAY_SIZE(full) || !get_list_directory( L"ProfilesDirectory", profiles )) return FALSE;
++    if (!(name = wcsrchr( full, '\\' )) || !name[1]) return FALSE;
++    *name++ = 0;
++    if (wcsicmp( full, profiles ) || !wcsicmp( name, L"Default" ) || !wcsicmp( name, L"Public" )) return FALSE;
++    attrs = GetFileAttributesW( path );
++    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT);
++}
++
++/******************************************************************************
++ *              DeleteProfileW   (USERENV.@)
++ */
++BOOL WINAPI DeleteProfileW( const WCHAR *sid, const WCHAR *path, const WCHAR *computer )
++{
++    WCHAR own_path[MAX_PATH];
++    struct state state;
++    LSTATUS status;
++    HKEY key;
++
++    TRACE( "%s %s %s\n", debugstr_w(sid), debugstr_w(path), debugstr_w(computer) );
++
++    if (!sid || !sid[0] || (computer && computer[0]))
++    {
++        if (computer) FIXME( "computer %s\n", debugstr_w(computer) );
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!begin_change( &state )) return FALSE;
++    if (!(status = get_profile_path( sid, own_path )))
++    {
++        if (!path) path = own_path;
++        if (is_loaded( sid ) || is_host_user( sid )) status = ERROR_SHARING_VIOLATION;
++        else if (is_profile_directory( path ) && !delete_directory( path )) status = GetLastError();
++        else if (!(status = RegOpenKeyExW( HKEY_LOCAL_MACHINE, profile_listW, 0, KEY_ALL_ACCESS, &key )))
++        {
++            status = RegDeleteTreeW( key, sid );
++            RegCloseKey( key );
++        }
++    }
++    if (status) SetLastError( status );
++    end_change( &state );
++    return !status;
++}
++
++/******************************************************************************
++ *              DeleteProfileA   (USERENV.@)
++ */
++BOOL WINAPI DeleteProfileA( const char *sid, const char *path, const char *computer )
++{
++    WCHAR *sidW = strdupAW( sid ), *pathW = strdupAW( path ), *computerW = strdupAW( computer );
++    BOOL ret = DeleteProfileW( sidW, pathW, computerW );
++
++    free( sidW );
++    free( pathW );
++    free( computerW );
++    return ret;
++}
++
++static BOOL return_path( const WCHAR *path, WCHAR *ret, DWORD *size )
++{
++    DWORD len = wcslen( path ) + 1;
++
++    if (!ret || *size < len)
++    {
++        *size = len;
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    wcscpy( ret, path );
++    *size = len;
++    return TRUE;
++}
++
++static BOOL return_path_ansi( BOOL (WINAPI *func)( WCHAR *, DWORD * ), char *ret, DWORD *size )
++{
++    WCHAR path[MAX_PATH];
++    DWORD len = ARRAY_SIZE(path);
++
++    if (!size)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!func( path, &len )) return FALSE;
++    len = WideCharToMultiByte( CP_ACP, 0, path, -1, NULL, 0, NULL, NULL );
++    if (!ret || *size < len)
++    {
++        *size = len;
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    *size = len;
++    return !!WideCharToMultiByte( CP_ACP, 0, path, -1, ret, len, NULL, NULL );
++}
++
++/******************************************************************************
++ *              GetUserProfileDirectoryW   (USERENV.@)
++ */
++BOOL WINAPI GetUserProfileDirectoryW( HANDLE token, WCHAR *dir, DWORD *size )
++{
++    WCHAR path[MAX_PATH], *sid;
++    LSTATUS status;
++
++    TRACE( "%p %p %p\n", token, dir, size );
++
++    if (!size)
++    {
++        SetLastError( token ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE );
++        return FALSE;
++    }
++    if (!(sid = get_token_sid( token ))) return FALSE;
++    if ((status = get_profile_path( sid, path )))
++    {
++        /* wineboot hasn't made the list yet */
++        WCHAR name[UNLEN + 1];
++        DWORD len = ARRAY_SIZE(name);
++
++        if (is_host_user( sid ) && GetUserNameW( name, &len ) && get_list_directory( L"ProfilesDirectory", path ) && wcslen( path ) + len < MAX_PATH)
++        {
++            wcscat( path, L"\\" );
++            wcscat( path, name );
++            status = 0;
++        }
++    }
++    LocalFree( sid );
++    if (!status) return return_path( path, dir, size );
++    SetLastError( status );
++    return FALSE;
++}
++
++/******************************************************************************
++ *              GetUserProfileDirectoryA   (USERENV.@)
++ */
++BOOL WINAPI GetUserProfileDirectoryA( HANDLE token, char *dir, DWORD *size )
++{
++    WCHAR path[MAX_PATH];
++    DWORD len = ARRAY_SIZE(path);
++
++    TRACE( "%p %p %p\n", token, dir, size );
++
++    if (!dir || !size)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!GetUserProfileDirectoryW( token, path, &len )) return FALSE;
++    len = WideCharToMultiByte( CP_ACP, 0, path, -1, NULL, 0, NULL, NULL );
++    if (*size < len)
++    {
++        *size = len;
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    *size = len;
++    return !!WideCharToMultiByte( CP_ACP, 0, path, -1, dir, len, NULL, NULL );
++}
++
++/******************************************************************************
++ *              GetDefaultUserProfileDirectoryW   (USERENV.@)
++ */
++BOOL WINAPI GetDefaultUserProfileDirectoryW( WCHAR *dir, DWORD *size )
++{
++    WCHAR path[MAX_PATH];
++
++    TRACE( "%p %p\n", dir, size );
++
++    if (!size)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    return get_list_directory( L"Default", path ) && return_path( path, dir, size );
++}
++
++/******************************************************************************
++ *              GetDefaultUserProfileDirectoryA   (USERENV.@)
++ */
++BOOL WINAPI GetDefaultUserProfileDirectoryA( char *dir, DWORD *size )
++{
++    return return_path_ansi( GetDefaultUserProfileDirectoryW, dir, size );
++}
++
++/******************************************************************************
++ *              GetAllUsersProfileDirectoryW   (USERENV.@)
++ */
++BOOL WINAPI GetAllUsersProfileDirectoryW( WCHAR *dir, DWORD *size )
++{
++    WCHAR path[MAX_PATH];
++
++    TRACE( "%p %p\n", dir, size );
++
++    if (!size)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    return get_list_directory( L"ProgramData", path ) && return_path( path, dir, size );
++}
++
++/******************************************************************************
++ *              GetAllUsersProfileDirectoryA   (USERENV.@)
++ */
++BOOL WINAPI GetAllUsersProfileDirectoryA( char *dir, DWORD *size )
++{
++    return return_path_ansi( GetAllUsersProfileDirectoryW, dir, size );
++}
+diff --git a/dlls/userenv/tests/userenv.c b/dlls/userenv/tests/userenv.c
+index 9ffaef4d..16e9aac7 100644
+--- a/dlls/userenv/tests/userenv.c
++++ b/dlls/userenv/tests/userenv.c
+@@ -26,6 +26,10 @@
+ #include "winbase.h"
+ #include "winnls.h"
+ #include "winreg.h"
++#include "winioctl.h"
++#include "winternl.h"
++#include "sddl.h"
++#include "ddk/ntifs.h"
+ 
+ #include "userenv.h"
+ 
+@@ -401,7 +405,7 @@ static void test_get_user_profile_dir(void)
+     ret = GetUserProfileDirectoryW( NULL, NULL, NULL );
+     error = GetLastError();
+     ok(!ret, "expected failure\n");
+-    todo_wine ok(error == ERROR_INVALID_HANDLE, "expected ERROR_INVALID_HANDLE, got %lu\n", error);
++    ok(error == ERROR_INVALID_HANDLE, "expected ERROR_INVALID_HANDLE, got %lu\n", error);
+ 
+     SetLastError( 0xdeadbeef );
+     ret = GetUserProfileDirectoryW( token, NULL, NULL );
+@@ -457,6 +461,208 @@ static void test_get_user_profile_dir(void)
+     CloseHandle( token );
+ }
+ 
++static void test_directories(void)
++{
++    WCHAR path[MAX_PATH], var[MAX_PATH];
++    char pathA[MAX_PATH];
++    DWORD len, lenA;
++    BOOL ret;
++
++    SetLastError( 0xdeadbeef );
++    ret = GetDefaultUserProfileDirectoryW( path, NULL );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
++    len = 0;
++    SetLastError( 0xdeadbeef );
++    ret = GetDefaultUserProfileDirectoryW( NULL, &len );
++    ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, error %lu\n", ret, GetLastError() );
++    ok( len > 10 && len < MAX_PATH, "got %lu\n", len );
++    ret = GetDefaultUserProfileDirectoryW( path, &len );
++    ok( ret, "error %lu\n", GetLastError() );
++    ok( len == wcslen( path ) + 1 && len > 8 && !wcsicmp( path + len - 9, L"\\Default" ), "got %lu %s\n", len, debugstr_w(path) );
++    ok( GetFileAttributesW( path ) & FILE_ATTRIBUTE_DIRECTORY, "%s isn't there\n", debugstr_w(path) );
++    lenA = ARRAY_SIZE(pathA);
++    ret = GetDefaultUserProfileDirectoryA( pathA, &lenA );
++    ok( ret && len == lenA && strlen( pathA ) == lenA - 1, "got %d, %lu\n", ret, lenA );
++
++    len = 0;
++    SetLastError( 0xdeadbeef );
++    ret = GetAllUsersProfileDirectoryW( NULL, &len );
++    ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, error %lu\n", ret, GetLastError() );
++    ret = GetAllUsersProfileDirectoryW( path, &len );
++    ok( ret, "error %lu\n", GetLastError() );
++    GetEnvironmentVariableW( L"ALLUSERSPROFILE", var, ARRAY_SIZE(var) );
++    ok( !wcsicmp( path, var ), "got %s, expected %s\n", debugstr_w(path), debugstr_w(var) );
++}
++
++static void write_file( const WCHAR *dir, const WCHAR *name )
++{
++    WCHAR path[MAX_PATH];
++    HANDLE file;
++
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%s", dir, name );
++    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0 );
++    ok( file != INVALID_HANDLE_VALUE, "%s: error %lu\n", debugstr_w(path), GetLastError() );
++    CloseHandle( file );
++}
++
++static BOOL create_junction( const WCHAR *path, const WCHAR *target )
++{
++    BYTE buffer[1024] = { 0 };
++    REPARSE_DATA_BUFFER *data = (REPARSE_DATA_BUFFER *)buffer;
++    WCHAR *p = data->MountPointReparseBuffer.PathBuffer;
++    USHORT len = (wcslen( target ) + 4) * sizeof(WCHAR);
++    HANDLE dir;
++    DWORD size;
++    BOOL ret;
++
++    if (!CreateDirectoryW( path, NULL )) return FALSE;
++    data->ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
++    data->MountPointReparseBuffer.SubstituteNameLength = len;
++    data->MountPointReparseBuffer.PrintNameOffset = len + sizeof(WCHAR);
++    wcscpy( p, L"\\??\\" );
++    wcscat( p, target );
++    data->ReparseDataLength = offsetof( REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer[len / sizeof(WCHAR) + 2] )
++                              - offsetof( REPARSE_DATA_BUFFER, MountPointReparseBuffer );
++    dir = CreateFileW( path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, 0 );
++    ret = DeviceIoControl( dir, FSCTL_SET_REPARSE_POINT, data,
++                           data->ReparseDataLength + offsetof( REPARSE_DATA_BUFFER, MountPointReparseBuffer ), NULL, 0, &size, NULL );
++    CloseHandle( dir );
++    return ret;
++}
++
++/* a profile for a user who doesn't exist */
++static void test_profiles(void)
++{
++    static const WCHAR key_name[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\";
++    static const WCHAR sid[] = L"S-1-5-21-11-22-33-4444", user[] = L"wine_profile_test";
++    WCHAR path[MAX_PATH], path2[MAX_PATH], other[MAX_PATH], name[MAX_PATH], profiles[MAX_PATH], *str;
++    DWORD ret, size, type;
++    TOKEN_USER *token_user;
++    BYTE buffer[256];
++    PROFILEINFOW info;
++    HANDLE token;
++    HRESULT hr;
++    HKEY key;
++
++    hr = CreateProfile( sid, user, path, ARRAY_SIZE(path) );
++    if (hr == E_ACCESSDENIED || hr == HRESULT_FROM_WIN32( ERROR_PRIVILEGE_NOT_HELD ))
++    {
++        skip( "no rights to create profiles\n" );
++        return;
++    }
++    ok( hr == S_OK, "got %#lx\n", hr );
++    if (FAILED( hr )) return;
++    size = ARRAY_SIZE(profiles);
++    ret = GetProfilesDirectoryW( profiles, &size );
++    ok( ret, "error %lu\n", GetLastError() );
++    ok( !wcsnicmp( path, profiles, wcslen( profiles ) ) && !wcscmp( wcsrchr( path, '\\' ) + 1, user ), "got %s\n", debugstr_w(path) );
++    ret = GetFileAttributesW( path );
++    ok( ret != INVALID_FILE_ATTRIBUTES && (ret & FILE_ATTRIBUTE_DIRECTORY), "got %#lx\n", ret );
++    swprintf( name, ARRAY_SIZE(name), L"%s\\AppData\\Roaming", path );
++    ret = GetFileAttributesW( name );
++    ok( ret != INVALID_FILE_ATTRIBUTES && (ret & FILE_ATTRIBUTE_DIRECTORY), "got %#lx\n", ret );
++
++    swprintf( name, ARRAY_SIZE(name), L"%s%s", key_name, sid );
++    ret = RegOpenKeyExW( HKEY_LOCAL_MACHINE, name, 0, KEY_READ | KEY_WOW64_64KEY, &key );
++    ok( !ret, "got %lu\n", ret );
++    size = sizeof(path2);
++    ret = RegQueryValueExW( key, L"ProfileImagePath", NULL, &type, (BYTE *)path2, &size );
++    ok( !ret && type == REG_EXPAND_SZ, "got %lu, type %lu\n", ret, type );
++    ExpandEnvironmentStringsW( path2, name, ARRAY_SIZE(name) );
++    ok( !wcsicmp( name, path ), "got %s\n", debugstr_w(name) );
++    size = sizeof(buffer);
++    ret = RegQueryValueExW( key, L"Sid", NULL, &type, buffer, &size );
++    ok( !ret && type == REG_BINARY && size == GetLengthSid( (SID *)buffer ), "got %lu, type %lu, size %lu\n", ret, type, size );
++    RegCloseKey( key );
++
++    hr = CreateProfile( sid, user, path2, ARRAY_SIZE(path2) );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_ALREADY_EXISTS ), "got %#lx\n", hr );
++
++    /* another user with the same name */
++    hr = CreateProfile( L"S-1-5-21-11-22-33-4445", user, path2, ARRAY_SIZE(path2) );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( wcsicmp( path, path2 ) && !wcsnicmp( path2, path, wcslen( path ) ), "got %s\n", debugstr_w(path2) );
++    ret = DeleteProfileW( L"S-1-5-21-11-22-33-4445", NULL, NULL );
++    ok( ret, "error %lu\n", GetLastError() );
++    ret = GetFileAttributesW( path2 );
++    ok( ret == INVALID_FILE_ATTRIBUTES, "got %#lx\n", ret );
++
++    /* what a link points to isn't deleted */
++    GetTempPathW( ARRAY_SIZE(other), other );
++    wcscat( other, L"wine_profile_other" );
++    ret = CreateDirectoryW( other, NULL );
++    ok( ret, "error %lu\n", GetLastError() );
++    write_file( other, L"keep.txt" );
++    write_file( path, L"file.txt" );
++    swprintf( name, ARRAY_SIZE(name), L"%s\\file.txt", path );
++    SetFileAttributesW( name, FILE_ATTRIBUTE_READONLY );
++    swprintf( name, ARRAY_SIZE(name), L"%s\\Documents\\link", path );
++    ret = create_junction( name, other );
++    ok( ret, "error %lu\n", GetLastError() );
++    swprintf( name, ARRAY_SIZE(name), L"%s\\Documents\\link\\keep.txt", path );
++    ret = GetFileAttributesW( name );
++    ok( ret != INVALID_FILE_ATTRIBUTES, "the link doesn't work\n" );
++
++    ret = DeleteProfileW( sid, NULL, NULL );
++    ok( ret, "error %lu\n", GetLastError() );
++    ret = GetFileAttributesW( path );
++    ok( ret == INVALID_FILE_ATTRIBUTES, "got %#lx\n", ret );
++    swprintf( name, ARRAY_SIZE(name), L"%s%s", key_name, sid );
++    ret = RegOpenKeyExW( HKEY_LOCAL_MACHINE, name, 0, KEY_READ | KEY_WOW64_64KEY, &key );
++    ok( ret == ERROR_FILE_NOT_FOUND, "got %lu\n", ret );
++    swprintf( name, ARRAY_SIZE(name), L"%s\\keep.txt", other );
++    ret = DeleteFileW( name );
++    ok( ret, "the file is gone, error %lu\n", GetLastError() );
++    ret = RemoveDirectoryW( other );
++    ok( ret, "error %lu\n", GetLastError() );
++
++    ret = DeleteProfileW( sid, NULL, NULL );
++    ok( !ret && GetLastError() == ERROR_FILE_NOT_FOUND, "got %lu, error %lu\n", ret, GetLastError() );
++    ret = DeleteProfileW( NULL, NULL, NULL );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %lu, error %lu\n", ret, GetLastError() );
++
++    /* the own profile is always loaded, and nobody can delete it */
++    ret = OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE, &token );
++    ok( ret, "error %lu\n", GetLastError() );
++    memset( &info, 0, sizeof(info) );
++    ret = LoadUserProfileW( token, &info );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %lu, error %lu\n", ret, GetLastError() );
++    info.dwSize = sizeof(info);
++    ret = LoadUserProfileW( token, &info );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %lu, error %lu\n", ret, GetLastError() );
++    size = ARRAY_SIZE(name);
++    GetUserNameW( name, &size );
++    info.lpUserName = name;
++    info.dwFlags = PI_NOUI;
++    ret = LoadUserProfileW( token, &info );
++    ok( ret, "error %lu\n", GetLastError() );
++    ok( info.hProfile && info.hProfile != HKEY_CURRENT_USER, "got %p\n", info.hProfile );
++    ret = RegOpenKeyExW( info.hProfile, L"Environment", 0, KEY_READ, &key );
++    ok( !ret, "got %lu\n", ret );
++    RegCloseKey( key );
++    ret = UnloadUserProfile( token, NULL );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %lu, error %lu\n", ret, GetLastError() );
++    ret = UnloadUserProfile( token, info.hProfile );
++    ok( ret, "error %lu\n", GetLastError() );
++    ret = RegOpenKeyExW( HKEY_CURRENT_USER, L"Environment", 0, KEY_READ, &key );
++    ok( !ret, "got %lu\n", ret );
++    RegCloseKey( key );
++
++    if (!strcmp( winetest_platform, "wine" ))
++    {
++        token_user = (TOKEN_USER *)buffer;
++        GetTokenInformation( token, TokenUser, token_user, sizeof(buffer), &size );
++        ConvertSidToStringSidW( token_user->User.Sid, &str );
++        size = ARRAY_SIZE(path);
++        GetUserProfileDirectoryW( token, path, &size );
++        ret = DeleteProfileW( str, NULL, NULL );
++        ok( !ret, "deleted the own profile\n" );
++        ok( GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES, "%s is gone\n", debugstr_w(path) );
++        LocalFree( str );
++    }
++    CloseHandle( token );
++}
++
+ START_TEST(userenv)
+ {
+     pIsWow64Process = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "IsWow64Process");
+@@ -464,4 +670,6 @@ START_TEST(userenv)
+     test_create_env();
+     test_get_profiles_dir();
+     test_get_user_profile_dir();
++    test_directories();
++    test_profiles();
+ }
+diff --git a/dlls/userenv/userenv.spec b/dlls/userenv/userenv.spec
+index 17c4feaa..ab6e5a12 100644
+--- a/dlls/userenv/userenv.spec
++++ b/dlls/userenv/userenv.spec
+@@ -2,7 +2,10 @@
+ 
+ @ stdcall CreateAppContainerProfile(wstr wstr wstr ptr long ptr)
+ @ stdcall CreateEnvironmentBlock(ptr ptr long)
++@ stdcall CreateProfile(wstr wstr ptr long)
+ @ stdcall DeleteAppContainerProfile(wstr)
++@ stdcall DeleteProfileA(str str str)
++@ stdcall DeleteProfileW(wstr wstr wstr)
+ @ stdcall DeriveAppContainerSidFromAppContainerName(wstr ptr)
+ @ stdcall DestroyEnvironmentBlock(ptr)
+ @ stdcall EnterCriticalPolicySection(long)
+diff --git a/dlls/userenv/userenv_main.c b/dlls/userenv/userenv_main.c
+index ab233c96..1a4fcd52 100644
+--- a/dlls/userenv/userenv_main.c
++++ b/dlls/userenv/userenv_main.c
+@@ -325,11 +325,26 @@ BOOL WINAPI CreateEnvironmentBlock( LPVOID* lpEnvironment,
+                 wcscat(buf, L"\\AppData\\Local");
+                 set_env_var(&env, L"LOCALAPPDATA", buf);
+             }
+-            else if (profiles_dir[0])
++            else
+             {
+-                wcscpy(buf, profiles_dir);
+-                wcscat(buf, username);
+-                set_env_var(&env, L"USERPROFILE", buf);
++                DWORD path_size = ARRAY_SIZE(buf);
++
++                set_env_var(&env, L"USERDOMAIN", domain);
++                if (GetUserProfileDirectoryW(hToken, buf, &path_size))
++                {
++                    set_env_var(&env, L"USERPROFILE", buf);
++                    len = wcslen(buf);
++                    wcscpy(buf + len, L"\\AppData\\Roaming");
++                    set_env_var(&env, L"APPDATA", buf);
++                    wcscpy(buf + len, L"\\AppData\\Local");
++                    set_env_var(&env, L"LOCALAPPDATA", buf);
++                }
++                else if (profiles_dir[0])
++                {
++                    wcscpy(buf, profiles_dir);
++                    wcscat(buf, L"Default");
++                    set_env_var(&env, L"USERPROFILE", buf);
++                }
+             }
+         }
+ 
+@@ -395,98 +410,6 @@ BOOL WINAPI ExpandEnvironmentStringsForUserW( HANDLE hToken, LPCWSTR lpSrc,
+     return ret;
+ }
+ 
+-BOOL WINAPI GetDefaultUserProfileDirectoryA( LPSTR lpProfileDir, LPDWORD lpcchSize )
+-{
+-    FIXME("%p %p\n", lpProfileDir, lpcchSize );
+-    return FALSE;
+-}
+-
+-BOOL WINAPI GetDefaultUserProfileDirectoryW( LPWSTR lpProfileDir, LPDWORD lpcchSize )
+-{
+-    FIXME("%p %p\n", lpProfileDir, lpcchSize );
+-    return FALSE;
+-}
+-
+-BOOL WINAPI GetUserProfileDirectoryA( HANDLE hToken, LPSTR lpProfileDir,
+-                     LPDWORD lpcchSize )
+-{
+-    BOOL ret;
+-    WCHAR *dirW = NULL;
+-
+-    TRACE( "%p %p %p\n", hToken, lpProfileDir, lpcchSize );
+-
+-    if (!lpProfileDir || !lpcchSize)
+-    {
+-        SetLastError( ERROR_INVALID_PARAMETER );
+-        return FALSE;
+-    }
+-    if (!(dirW = HeapAlloc( GetProcessHeap(), 0, *lpcchSize * sizeof(WCHAR) )))
+-        return FALSE;
+-
+-    if ((ret = GetUserProfileDirectoryW( hToken, dirW, lpcchSize )))
+-        WideCharToMultiByte( CP_ACP, 0, dirW, *lpcchSize, lpProfileDir, *lpcchSize, NULL, NULL );
+-
+-    HeapFree( GetProcessHeap(), 0, dirW );
+-    return ret;
+-}
+-
+-BOOL WINAPI GetUserProfileDirectoryW( HANDLE hToken, LPWSTR lpProfileDir,
+-                     LPDWORD lpcchSize )
+-{
+-    TOKEN_USER *t;
+-    WCHAR *userW = NULL, *dirW = NULL, *domainW = NULL;
+-    DWORD len, dir_len, domain_len;
+-    SID_NAME_USE use;
+-    BOOL ret = FALSE;
+-
+-    TRACE( "%p %p %p\n", hToken, lpProfileDir, lpcchSize );
+-
+-    if (!lpcchSize)
+-    {
+-        SetLastError( ERROR_INVALID_PARAMETER );
+-        return FALSE;
+-    }
+-
+-    len = 0;
+-    GetTokenInformation( hToken, TokenUser, NULL, 0, &len );
+-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return FALSE;
+-    if (!(t = HeapAlloc( GetProcessHeap(), 0, len ))) return FALSE;
+-    if (!GetTokenInformation( hToken, TokenUser, t, len, &len )) goto done;
+-
+-    len = domain_len = 0;
+-    LookupAccountSidW( NULL, t->User.Sid, NULL, &len, NULL, &domain_len, NULL );
+-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) goto done;
+-    if (!(userW = HeapAlloc( GetProcessHeap(), 0, len * sizeof(WCHAR) ))) goto done;
+-    if (!(domainW = HeapAlloc( GetProcessHeap(), 0, domain_len * sizeof(WCHAR) ))) goto done;
+-    if (!LookupAccountSidW( NULL, t->User.Sid, userW, &len, domainW, &domain_len, &use )) goto done;
+-
+-    dir_len = 0;
+-    GetProfilesDirectoryW( NULL, &dir_len );
+-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) goto done;
+-    if (!(dirW = HeapAlloc( GetProcessHeap(), 0, (dir_len + 1) * sizeof(WCHAR) ))) goto done;
+-    if (!GetProfilesDirectoryW( dirW, &dir_len )) goto done;
+-
+-    len += dir_len + 2;
+-    if (*lpcchSize < len || !lpProfileDir)
+-    {
+-        SetLastError( ERROR_INSUFFICIENT_BUFFER );
+-        *lpcchSize = len;
+-        goto done;
+-    }
+-    lstrcpyW( lpProfileDir, dirW );
+-    lstrcatW( lpProfileDir, L"\\" );
+-    lstrcatW( lpProfileDir, userW );
+-    *lpcchSize = len;
+-    ret = TRUE;
+-
+-done:
+-    HeapFree( GetProcessHeap(), 0, t );
+-    HeapFree( GetProcessHeap(), 0, domainW );
+-    HeapFree( GetProcessHeap(), 0, userW );
+-    HeapFree( GetProcessHeap(), 0, dirW );
+-    return ret;
+-}
+-
+ static const char ProfileListA[] = "Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
+ 
+ BOOL WINAPI GetProfilesDirectoryA( LPSTR lpProfilesDir, LPDWORD lpcchSize )
+@@ -609,18 +532,6 @@ end:
+     return ret;
+ }
+ 
+-BOOL WINAPI GetAllUsersProfileDirectoryA( LPSTR lpProfileDir, LPDWORD lpcchSize )
+-{
+-    FIXME("%p %p\n", lpProfileDir, lpcchSize);
+-    return FALSE;
+-}
+-
+-BOOL WINAPI GetAllUsersProfileDirectoryW( LPWSTR lpProfileDir, LPDWORD lpcchSize )
+-{
+-    FIXME("%p %p\n", lpProfileDir, lpcchSize);
+-    return FALSE;
+-}
+-
+ BOOL WINAPI GetProfileType( DWORD *pdwFlags )
+ {
+     FIXME("%p\n", pdwFlags );
+@@ -628,20 +539,6 @@ BOOL WINAPI GetProfileType( DWORD *pdwFlags )
+     return TRUE;
+ }
+ 
+-BOOL WINAPI LoadUserProfileA( HANDLE hToken, LPPROFILEINFOA lpProfileInfo )
+-{
+-    FIXME("%p %p\n", hToken, lpProfileInfo );
+-    lpProfileInfo->hProfile = HKEY_CURRENT_USER;
+-    return TRUE;
+-}
+-
+-BOOL WINAPI LoadUserProfileW( HANDLE hToken, LPPROFILEINFOW lpProfileInfo )
+-{
+-    FIXME("%p %p\n", hToken, lpProfileInfo );
+-    lpProfileInfo->hProfile = HKEY_CURRENT_USER;
+-    return TRUE;
+-}
+-
+ BOOL WINAPI RegisterGPNotification( HANDLE event, BOOL machine )
+ {
+     FIXME("%p %d\n", event, machine );
+@@ -654,12 +551,6 @@ BOOL WINAPI UnregisterGPNotification( HANDLE event )
+     return TRUE;
+ }
+ 
+-BOOL WINAPI UnloadUserProfile( HANDLE hToken, HANDLE hProfile )
+-{
+-    FIXME("(%p, %p): stub\n", hToken, hProfile);
+-    return FALSE;
+-}
+-
+ HANDLE WINAPI EnterCriticalPolicySection(BOOL bMachine)
+ {
+     FIXME("(%x)\n", bMachine);
+diff --git a/include/userenv.h b/include/userenv.h
+index 98059ed0..284ad490 100644
+--- a/include/userenv.h
++++ b/include/userenv.h
+@@ -40,6 +40,9 @@ typedef enum _GPO_LINK {
+     GPLinkOrganizationalUnit
+ } GPO_LINK, *PGPO_LINK;
+ 
++#define PI_NOUI         0x00000001
++#define PI_APPLYPOLICY  0x00000002
++
+ typedef struct _GROUP_POLICY_OBJECTA {
+     DWORD dwOptions;
+     DWORD dwVersion;
+@@ -80,7 +83,11 @@ extern "C" {
+ #endif
+ 
+ USERENVAPI HRESULT WINAPI CreateAppContainerProfile(PCWSTR,PCWSTR,PCWSTR,PSID_AND_ATTRIBUTES,DWORD,PSID*);
++USERENVAPI HRESULT WINAPI CreateProfile(LPCWSTR,LPCWSTR,LPWSTR,DWORD);
+ USERENVAPI HRESULT WINAPI DeleteAppContainerProfile(PCWSTR);
++USERENVAPI BOOL WINAPI DeleteProfileA(LPCSTR,LPCSTR,LPCSTR);
++USERENVAPI BOOL WINAPI DeleteProfileW(LPCWSTR,LPCWSTR,LPCWSTR);
++#define                DeleteProfile WINELIB_NAME_AW(DeleteProfile)
+ USERENVAPI HRESULT WINAPI DeriveAppContainerSidFromAppContainerName(PCWSTR,PSID*);
+ USERENVAPI HRESULT WINAPI GetAppContainerFolderPath(PCWSTR,PWSTR*);
+ USERENVAPI HRESULT WINAPI GetAppContainerRegistryLocation(REGSAM,PHKEY);
+@@ -102,6 +109,9 @@ USERENVAPI BOOL WINAPI GetProfilesDirectoryW(LPWSTR,LPDWORD);
+ USERENVAPI BOOL WINAPI GetAllUsersProfileDirectoryA(LPSTR,LPDWORD);
+ USERENVAPI BOOL WINAPI GetAllUsersProfileDirectoryW(LPWSTR,LPDWORD);
+ #define                GetAllUsersProfileDirectory WINELIB_NAME_AW(GetAllUsersProfileDirectory)
++USERENVAPI BOOL WINAPI GetDefaultUserProfileDirectoryA(LPSTR,LPDWORD);
++USERENVAPI BOOL WINAPI GetDefaultUserProfileDirectoryW(LPWSTR,LPDWORD);
++#define                GetDefaultUserProfileDirectory WINELIB_NAME_AW(GetDefaultUserProfileDirectory)
+ USERENVAPI BOOL WINAPI GetProfileType(DWORD*);
+ USERENVAPI BOOL WINAPI LeaveCriticalPolicySection(HANDLE);
+ USERENVAPI BOOL WINAPI LoadUserProfileA(HANDLE,LPPROFILEINFOA);
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index 04945c5d..ac6b9549 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -530,6 +530,16 @@ HKLM,%CurrentVersionNT%\Perflib,,16
+ HKLM,%CurrentVersionNT%\Ports,,16
+ HKLM,%CurrentVersionNT%\Print,,16
+ HKLM,%CurrentVersionNT%\ProfileList,,16
++HKLM,%CurrentVersionNT%\ProfileList,"Default",0x20000,"%24%\users\Default"
++HKLM,%CurrentVersionNT%\ProfileList\S-1-5-18,"ProfileImagePath",0x20000,"%11%\config\systemprofile"
++HKLM,%CurrentVersionNT%\ProfileList\S-1-5-18,"Flags",0x10001,0xc
++HKLM,%CurrentVersionNT%\ProfileList\S-1-5-18,"State",0x10001,0
++HKLM,%CurrentVersionNT%\ProfileList\S-1-5-19,"ProfileImagePath",0x20000,"%10%\ServiceProfiles\LocalService"
++HKLM,%CurrentVersionNT%\ProfileList\S-1-5-19,"Flags",0x10001,0
++HKLM,%CurrentVersionNT%\ProfileList\S-1-5-19,"State",0x10001,0
++HKLM,%CurrentVersionNT%\ProfileList\S-1-5-20,"ProfileImagePath",0x20000,"%10%\ServiceProfiles\NetworkService"
++HKLM,%CurrentVersionNT%\ProfileList\S-1-5-20,"Flags",0x10001,0
++HKLM,%CurrentVersionNT%\ProfileList\S-1-5-20,"State",0x10001,0
+ HKLM,%CurrentVersionNT%\Winlogon,"Shell",,"explorer.exe"
+ ;; App specific heap debug flags
+ HKLM,%CurrentVersionNT%\Image File Execution Options\ChaosCode.exe,GlobalFlag,0x00040002,0x00000020
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+index 50857a15..d38094af 100644
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -1664,6 +1664,9 @@ static void update_user_profile(void)
+             if (SHGetSpecialFolderPathW(NULL, profile, CSIDL_PROFILE, TRUE))
+                 set_reg_value(profile_hkey, L"ProfileImagePath", profile);
+             RegSetValueExW( profile_hkey, L"Flags", 0, REG_DWORD, (const BYTE *)&flags, sizeof(flags) );
++            RegSetValueExW( profile_hkey, L"State", 0, REG_DWORD, (const BYTE *)&flags, sizeof(flags) );
++            RegSetValueExW( profile_hkey, L"Sid", 0, REG_BINARY, ((TOKEN_USER *)token_buf)->User.Sid,
++                            GetLengthSid( ((TOKEN_USER *)token_buf)->User.Sid ));
+             RegCloseKey(profile_hkey);
+         }
+ 
+-- 
+2.43.0
+
