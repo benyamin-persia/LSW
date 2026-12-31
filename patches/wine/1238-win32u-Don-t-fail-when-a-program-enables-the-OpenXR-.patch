@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 02:37:08 +0000
+Subject: [PATCH] win32u: Don't fail when a program enables the OpenXR
+ extensions of Vulkan.
+
+There are no names of extensions to add if wineopenxr wasn't loaded. Skia
+enables everything that a device has: LibreOffice ended when it started.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/vulkan-1/tests/vulkan.c | 34 ++++++++++++++++++++++++++++++++++
+ dlls/win32u/vulkan.c         |  6 ++++--
+ 2 files changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/vulkan-1/tests/vulkan.c b/dlls/vulkan-1/tests/vulkan.c
+index 79a85086..708ef683 100644
+--- a/dlls/vulkan-1/tests/vulkan.c
++++ b/dlls/vulkan-1/tests/vulkan.c
+@@ -429,6 +429,39 @@ static void test_unsupported_device_extensions(VkPhysicalDevice vk_physical_devi
+     }
+ }
+ 
++/* Skia (LibreOffice) uses all extensions that a device has, also those that exist for one kind of programs only. */
++static void test_internal_device_extensions(VkPhysicalDevice vk_physical_device)
++{
++    static const char * const names[] =
++    {
++        "VK_WINE_openvr_device_extensions",
++        "VK_WINE_openxr_device_extensions",
++    };
++    VkExtensionProperties *extensions;
++    uint32_t count = 0, i, j;
++    VkDevice vk_device;
++    VkResult vr;
++
++    vr = vkEnumerateDeviceExtensionProperties(vk_physical_device, NULL, &count, NULL);
++    ok(vr == VK_SUCCESS, "Got unexpected VkResult %d.\n", vr);
++    if (!(extensions = malloc(count * sizeof(*extensions)))) return;
++    vr = vkEnumerateDeviceExtensionProperties(vk_physical_device, NULL, &count, extensions);
++    ok(vr == VK_SUCCESS, "Got unexpected VkResult %d.\n", vr);
++
++    for (i = 0; i < count; i++)
++    {
++        for (j = 0; j < ARRAY_SIZE(names); j++)
++        {
++            if (strcmp(extensions[i].extensionName, names[j])) continue;
++            vr = create_device(vk_physical_device, 1, &names[j], NULL, &vk_device);
++            ok(vr == VK_SUCCESS, "Got unexpected VkResult %d for %s.\n", vr, names[j]);
++            if (vr == VK_SUCCESS) vkDestroyDevice(vk_device, NULL);
++        }
++    }
++    free(extensions);
++}
++
++
+ static void test_private_data(VkPhysicalDevice vk_physical_device)
+ {
+     PFN_vkDestroyPrivateDataSlotEXT pfn_vkDestroyPrivateDataSlotEXT;
+@@ -1851,6 +1884,7 @@ START_TEST(vulkan)
+     for_each_device(test_destroy_command_pool);
+     test_unsupported_instance_extensions();
+     for_each_device(test_unsupported_device_extensions);
++    for_each_device(test_internal_device_extensions);
+     for_each_device(test_private_data);
+     for_each_device_instance(ARRAY_SIZE(test_win32_surface_extensions), test_win32_surface_extensions, test_win32_surface, NULL);
+     for_each_device_instance(ARRAY_SIZE(test_external_memory_extensions), test_external_memory_extensions, test_external_memory, NULL);
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 551232d8..94317d57 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -1210,7 +1210,8 @@ static VkResult win32u_vkCreateInstance( const VkInstanceCreateInfo *client_crea
+ 
+     if (instance->obj.extensions.has_VK_WINE_openxr_instance_extensions)
+     {
+-        parse_instance_extensions( &instance->obj.extensions, getenv( "__WINE_OPENXR_VK_INSTANCE_EXTENSIONS" ) );
++        const char *xr_exts = getenv( "__WINE_OPENXR_VK_INSTANCE_EXTENSIONS" );
++        if (xr_exts) parse_instance_extensions( &instance->obj.extensions, xr_exts );
+         instance->obj.extensions.has_VK_WINE_openxr_instance_extensions = 0;
+     }
+ 
+@@ -1470,7 +1471,8 @@ static VkResult win32u_vkCreateDevice( VkPhysicalDevice client_physical_device,
+     }
+     if (device->extensions.has_VK_WINE_openxr_device_extensions)
+     {
+-        parse_device_extensions( &device->extensions, getenv( "__WINE_OPENXR_VK_DEVICE_EXTENSIONS" ) );
++        const char *xr_exts = getenv( "__WINE_OPENXR_VK_DEVICE_EXTENSIONS" );
++        if (xr_exts) parse_device_extensions( &device->extensions, xr_exts );
+         device->extensions.has_VK_WINE_openxr_device_extensions = 0;
+     }
+ 
+-- 
+2.43.0
+

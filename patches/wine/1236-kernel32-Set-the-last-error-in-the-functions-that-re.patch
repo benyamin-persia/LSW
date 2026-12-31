@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 02:30:48 +0000
+Subject: [PATCH] kernel32: Set the last error in the functions that read
+ profile files.
+
+Programs tell a value that is missing (ERROR_FILE_NOT_FOUND) from an empty one
+(ERROR_SUCCESS) with it; Windhawk stopped with "invalid stol argument". Values
+from a default mapping to the registry no longer overwrite those that were found
+before them, and a section that is read from the registry ends with two nulls.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/kernel32/profile.c       | 28 +++++++++++++++++++++------
+ dlls/kernel32/tests/profile.c | 36 +++++++++++++++++++++++++++++------
+ 2 files changed, 52 insertions(+), 12 deletions(-)
+
+diff --git a/dlls/kernel32/profile.c b/dlls/kernel32/profile.c
+index 15663b2c..23ae87d4 100644
+--- a/dlls/kernel32/profile.c
++++ b/dlls/kernel32/profile.c
+@@ -95,19 +95,22 @@ static const char hex[16] = "0123456789ABCDEF";
+  * Copy the content of an entry into a buffer, removing quotes, and possibly
+  * translating environment variables.
+  */
+-static void PROFILE_CopyEntry( LPWSTR buffer, LPCWSTR value, int len )
++static BOOL PROFILE_CopyEntry( LPWSTR buffer, LPCWSTR value, int len )
+ {
+     WCHAR quote = '\0';
++    int count;
+ 
+-    if(!buffer) return;
++    if(!buffer) return FALSE;
+ 
+     if (*value == '\'' || *value == '\"')
+     {
+         if (value[1] && (value[lstrlenW(value)-1] == *value)) quote = *value++;
+     }
+ 
+-    lstrcpynW( buffer, value, len );
+-    if (quote && (len >= lstrlenW(value))) buffer[lstrlenW(buffer)-1] = '\0';
++    count = lstrlenW( value );
++    if (quote) count--;
++    lstrcpynW( buffer, value, min( len, count + 1 ));
++    return count < len;
+ }
+ 
+ /* byte-swaps shorts in-place in a buffer. len is in WCHARs */
+@@ -892,6 +895,7 @@ static INT PROFILE_GetSection( const WCHAR *filename, LPCWSTR section_name,
+ 
+             LeaveCriticalSection( &PROFILE_CritSect );
+ 
++            SetLastError( len <= 1 ? ERROR_MORE_DATA : ERROR_SUCCESS );
+             if (len <= 1)
+                 /*If either lpszSection or lpszKey is NULL and the supplied
+                   destination buffer is too small to hold all the strings,
+@@ -909,6 +913,7 @@ static INT PROFILE_GetSection( const WCHAR *filename, LPCWSTR section_name,
+ 
+     LeaveCriticalSection( &PROFILE_CritSect );
+ 
++    SetLastError( ERROR_FILE_NOT_FOUND );
+     return 0;
+ }
+ 
+@@ -1243,7 +1248,7 @@ static DWORD get_section( const WCHAR *filename, const WCHAR *section,
+                 }
+                 else
+                 {
+-                    ret = get_mapped_section( entry_key, buffer, size, return_values );
++                    ret += get_mapped_section( entry_key, buffer + ret, size - ret, return_values );
+                     use_ini = FALSE;
+                 }
+ 
+@@ -1265,6 +1270,11 @@ static DWORD get_section( const WCHAR *filename, const WCHAR *section,
+ 
+     if (use_ini)
+         ret += PROFILE_GetSection( filename, section, buffer + ret, size - ret, return_values );
++    else
++    {
++        if (ret < size) buffer[ret] = 0;
++        SetLastError( ret ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND );
++    }
+ 
+     return ret;
+ }
+@@ -1359,6 +1369,8 @@ INT WINAPI GetPrivateProfileStringW( LPCWSTR section, LPCWSTR entry,
+ {
+     int		ret;
+     LPWSTR	defval_tmp = NULL;
++    /* programs look at the error to tell a value that is missing from an empty one */
++    DWORD error = ERROR_FILE_NOT_FOUND;
+     const WCHAR *p;
+     HKEY key;
+ 
+@@ -1403,6 +1415,7 @@ INT WINAPI GetPrivateProfileStringW( LPCWSTR section, LPCWSTR entry,
+             if ((value = get_key_value( key, entry )))
+             {
+                 lstrcpynW( buffer, value, len );
++                error = lstrlenW( value ) >= len ? ERROR_MORE_DATA : ERROR_SUCCESS;
+                 HeapFree( GetProcessHeap(), 0, value );
+             }
+             else
+@@ -1422,12 +1435,14 @@ INT WINAPI GetPrivateProfileStringW( LPCWSTR section, LPCWSTR entry,
+         if (PROFILE_Open( filename, FALSE ))
+         {
+             PROFILEKEY *key = PROFILE_Find( &CurProfile->section, section, entry, FALSE, FALSE );
+-            PROFILE_CopyEntry( buffer, (key && key->value) ? key->value : def_val, len );
++            BOOL fits = PROFILE_CopyEntry( buffer, (key && key->value) ? key->value : def_val, len );
+             TRACE("-> %s\n", debugstr_w( buffer ));
+             ret = lstrlenW( buffer );
++            if (key && key->value) error = fits ? ERROR_SUCCESS : ERROR_MORE_DATA;
+         }
+         else
+         {
++           error = GetLastError();
+            lstrcpynW( buffer, def_val, len );
+            ret = lstrlenW( buffer );
+         }
+@@ -1439,6 +1454,7 @@ INT WINAPI GetPrivateProfileStringW( LPCWSTR section, LPCWSTR entry,
+ 
+     TRACE("returning %s, %d\n", debugstr_w(buffer), ret);
+ 
++    SetLastError( error );
+     return ret;
+ }
+ 
+diff --git a/dlls/kernel32/tests/profile.c b/dlls/kernel32/tests/profile.c
+index b98b6819..a9682470 100644
+--- a/dlls/kernel32/tests/profile.c
++++ b/dlls/kernel32/tests/profile.c
+@@ -225,7 +225,6 @@ static void test_profile_sections(void)
+     SetLastError(0xdeadbeef);
+     ret = GetPrivateProfileSectionA( "section1", buf, sizeof(buf), NULL );
+     ok( ret == 0, "expected return size 0, got %d\n", ret );
+-    todo_wine
+     ok( GetLastError() == ERROR_FILE_NOT_FOUND,
+         "expected ERROR_FILE_NOT_FOUND, got %ld\n", GetLastError());
+ 
+@@ -879,10 +878,35 @@ static void test_GetPrivateProfileString(const char *content, const char *descri
+                                  buf, MAX_PATH, filename);
+     ok( ret == 0, "expected return size 0, got %ld\n", ret );
+     ok(!lstrcmpA(buf, ""), "Expected \"\", got \"%s\"\n", buf);
+-    todo_wine
+-   ok( GetLastError() == 0xdeadbeef ||
+-       GetLastError() == ERROR_FILE_NOT_FOUND /* Win 7 */,
+-       "expected 0xdeadbeef or ERROR_FILE_NOT_FOUND, got %ld\n", GetLastError());
++    ok( GetLastError() == 0xdeadbeef ||
++        GetLastError() == ERROR_FILE_NOT_FOUND /* Win 7 */,
++        "expected 0xdeadbeef or ERROR_FILE_NOT_FOUND, got %ld\n", GetLastError());
++
++    /* programs tell missing values from empty ones this way */
++    WritePrivateProfileStringA( "section1", "empty", "", filename );
++    SetLastError( 0xdeadbeef );
++    ret = GetPrivateProfileStringA( "missing", "name1", NULL, buf, MAX_PATH, filename );
++    ok( !ret && GetLastError() == ERROR_FILE_NOT_FOUND, "got %ld, error %ld\n", ret, GetLastError() );
++    SetLastError( 0xdeadbeef );
++    ret = GetPrivateProfileStringA( "section1", "name1", NULL, buf, MAX_PATH, ".\\winetest_missing.ini" );
++    ok( !ret && GetLastError() == ERROR_FILE_NOT_FOUND, "got %ld, error %ld\n", ret, GetLastError() );
++    SetLastError( 0xdeadbeef );
++    ret = GetPrivateProfileStringA( "section1", "empty", "x", buf, MAX_PATH, filename );
++    ok( !ret && !GetLastError(), "got %ld, error %ld\n", ret, GetLastError() );
++    SetLastError( 0xdeadbeef );
++    ret = GetPrivateProfileStringA( "section1", "name1", "x", buf, 5, filename );
++    ok( ret == 4 && !strcmp( buf, "val1" ) && !GetLastError(), "got %ld %s, error %ld\n", ret, buf, GetLastError() );
++    SetLastError( 0xdeadbeef );
++    ret = GetPrivateProfileStringA( "section1", "name1", "x", buf, 4, filename );
++    ok( ret == 3 && !strcmp( buf, "val" ) && GetLastError() == ERROR_MORE_DATA, "got %ld %s, error %ld\n",
++        ret, buf, GetLastError() );
++    WritePrivateProfileStringA( "quoted", "name", "\"text\"", filename );
++    SetLastError( 0xdeadbeef );
++    ret = GetPrivateProfileStringA( "quoted", "name", "x", buf, 5, filename );
++    ok( ret == 4 && !strcmp( buf, "text" ) && !GetLastError(), "got %ld %s, error %ld\n", ret, buf, GetLastError() );
++    ret = GetPrivateProfileStringA( "quoted", "name", "x", buf, 3, filename );
++    ok( ret == 2 && !strcmp( buf, "te" ) && GetLastError() == ERROR_MORE_DATA, "got %ld %s, error %ld\n",
++        ret, buf, GetLastError() );
+ 
+ 
+     DeleteFileA(path);
+@@ -1567,7 +1591,7 @@ static void test_registry_mapping(void)
+     memset(buffer, 0xcc, sizeof(buffer));
+     ret = GetPrivateProfileSectionA("section6", buffer, sizeof(buffer), "winetest_map.ini");
+     ok(ret == 25, "got %lu\n", ret);
+-    todo_wine ok(!memcmp(buffer, "name2=value2\0name3=three\0", 26), "got %s\n", debugstr_an(buffer, ret));
++    ok(!memcmp(buffer, "name2=value2\0name3=three\0", 26), "got %s\n", debugstr_an(buffer, ret));
+ 
+     ret = WritePrivateProfileSectionA("section6", "name2=duo\0name3=treis\0", "winetest_map.ini");
+     ok(ret, "got error %lu\n", GetLastError());
+-- 
+2.43.0
+

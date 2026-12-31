@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 02:30:49 +0000
+Subject: [PATCH] server: Ignore access rights that a type doesn't have when
+ duplicating a handle.
+
+Windhawk asks for a right of processes when it gives a mutex to a new process;
+it got an access denied error, and programs started by others weren't modified.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/tests/om.c | 13 +++++++++++++
+ server/handle.c       |  4 ++--
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/tests/om.c b/dlls/ntdll/tests/om.c
+index 7f16584d..62a7f451 100644
+--- a/dlls/ntdll/tests/om.c
++++ b/dlls/ntdll/tests/om.c
+@@ -3483,6 +3483,19 @@ static void test_zero_access(void)
+     status = pNtDuplicateObject( GetCurrentProcess(), h1, GetCurrentProcess(), &h2, EVENT_ALL_ACCESS, 0, 0 );
+     ok( !status, "got %#lx.\n", status );
+     CloseHandle( h2 );
++    /* rights that events don't have */
++    status = pNtDuplicateObject( GetCurrentProcess(), h1, GetCurrentProcess(), &h2,
++                                 PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, 0 );
++    ok( !status, "got %#lx.\n", status );
++    if (!status)
++    {
++        OBJECT_BASIC_INFORMATION info;
++
++        status = pNtQueryObject( h2, ObjectBasicInformation, &info, sizeof(info), NULL );
++        ok( !status, "got %#lx.\n", status );
++        ok( info.GrantedAccess == SYNCHRONIZE, "got access %#lx.\n", info.GrantedAccess );
++        CloseHandle( h2 );
++    }
+     CloseHandle( h1 );
+ 
+     InitializeObjectAttributes( &attr, &str, OBJ_OPENIF, 0, NULL );
+diff --git a/server/handle.c b/server/handle.c
+index 18f3d864..48a5f754 100644
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -861,8 +861,8 @@ obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, str
+ 
+     if (options & DUPLICATE_SAME_ACCESS)
+         access = src_access;
+-    else
+-        access = obj->ops->map_access( obj, access ) & ~RESERVED_ALL;
++    else  /* rights that the type doesn't have are ignored */
++        access = obj->ops->map_access( obj, access ) & (obj->ops->type->valid_access | ACCESS_SYSTEM_SECURITY);
+ 
+     /* asking for the more access rights than src_access? */
+     if (access & ~src_access)
+-- 
+2.43.0
+

@@ -191,7 +191,9 @@ been run on the machine that LSW is developed on:
   Microsoft's OpenSSH 9.8 (`ssh`, `scp`, `sftp`, and `sshd` as a service: with keys and with passwords, commands, terminals, files, tunnels, other users with
   their own profile; its install script), ReShade 6.3 (its overlay and effects with Direct3D 9 and 11 and OpenGL, 32-bit; its setup window), R 4.4.2 (calculates, draws, starts other processes; its window), Thunderbird 128 (its first pages), Luanti 5.10 (its menu), the editor Helix 25.01, PHP 8.3.14 (with its web server, extensions and JIT), Ruby 3.3.6, Nim 2.2.0 (its compiler), rclone 1.68, restic 0.17, Caddy 2.8 (each with files and local
   connections), Syncthing 1.28 (two devices, new and moved files within seconds), Julia 1.11.2 (calculates, with threads, and catches stack overflows), RPCS3 0.0.44 (its first window; it needs the firmware
-  of a PlayStation 3 for more).
+  of a PlayStation 3 for more), LibreOffice 24.8 (Writer, Calc, Impress, conversions, Python scripts that control it), Scribus 1.6.2 (a document and a PDF file made by a script), Emacs 29.4, RawTherapee 5.11,
+  Bitwarden 2024.12 (up to its login), Windhawk 1.5.1 (a mod, compiled in its editor, changes other programs), Erlang/OTP 27.2 (its compiler, shell, 20000 processes, sockets and ports; nodes that talk to each
+  other weren't tried), the game YARG 0.12.6 (its menu).
 * Extensions of the Explorer: 7-Zip 24.09, Notepad++ 8.7 and TortoiseGit 2.17 with their entries in context menus. TortoiseGit shows
   its page in a file's properties, the log, and commits, with a portable Git; its program for differences needs
   `HKCU\Software\TortoiseGitMerge`, `UseRibbons` = 0, because the ribbon of Windows is missing. Marks on icons aren't shown.
