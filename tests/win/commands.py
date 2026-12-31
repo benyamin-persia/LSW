@@ -2542,7 +2542,7 @@ def wait_for(path, text):
 def test_whoami():
     code, name = run('whoami')
     name = name.strip()
-    check(code == 0 and re.fullmatch(r'[^\\]+\\[^\\]+', name), 'whoami: %r' % name)
+    check(code == 0 and re.fullmatch(r'[^\\]+\\[^\\]+', name) and name == name.lower(), 'whoami: %r' % name)
     expect(0, rx(r'^\nUSER INFORMATION\n-+\n\nUser Name +SID +\n=+ =+\n%s +S-1-5-21-[-\d]+ *\n$' % re.escape(name)), 'whoami', '/user')
     expect(0, rx(r'^"%s","S-1-5-21-[-\d]+"\n$' % re.escape(name)), 'whoami', '/user', '/fo', 'csv', '/nh')
     expect(0, rx(r'^\nGROUP INFORMATION\n-+\n\nGroup Name +Type +SID +Attributes +\n[= ]+\n'
@@ -2597,7 +2597,7 @@ def test_runas(d):
 
     # the own user with all rights; without /env in the system directory and with a new environment
     for i, own in enumerate((user, name, '.\\' + user, user.upper() + '@' + domain, 'localhost\\' + user)):
-        batch(0, rx(r'^Enter the password for %s: \nAttempting to start .* as user "%s" \.\.\.\n$' % (re.escape(own), re.escape(name))),
+        batch(0, rx(r'^Enter the password for %s: \nAttempting to start .* as user "(?i:%s)" \.\.\.\n$' % (re.escape(own), re.escape(name))),
               d, '@set MARK=marked\n@runas /user:%s "cmd /c %s %s"' % (own, windows(d + '/who.cmd'), windows(d + '/own%d.txt' % i)))
         text = wait_for(d + '/own%d.txt' % i, ' end')
         check('S-1-16-12288' in text and 'SeDebugPrivilege' in text, 'groups of the own user: %s' % text)
@@ -2616,7 +2616,7 @@ def test_runas(d):
     expect(1, rx(r'RUNAS ERROR: Unable to run - cmd /c echo > other.txt\n13(26|27|31): '),
            'runas', '/user:Administrator', 'cmd /c echo > other.txt', cwd=d, stdin=b'\n')
     for i, other in enumerate(('lsw_runas', domain + '\\lsw_runas', 'LSW_RUNAS@' + domain)):
-        batch(0, rx(r'^Enter the password for %s: \nAttempting to start .* as user "%s\\lsw_runas" \.\.\.\n$'
+        batch(0, rx(r'^Enter the password for %s: \nAttempting to start .* as user "(?i:%s)\\lsw_runas" \.\.\.\n$'
                     % (re.escape(other), re.escape(domain)), re.I),
               d, '@set MARK=marked\n@runas %s/user:%s "cmd /c %s %s"' % ('/env ' if i == 1 else '', other, windows(d + '/who.cmd'),
                                                                        windows(d + '/user%d.txt' % i)), stdin=b'Right 1 pw\r\n')

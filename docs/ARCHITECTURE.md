@@ -431,7 +431,7 @@ in the memory of the process, and nobody else ever saw the user. LSW has a datab
   user, the database, and names that programs have given to SIDs below `S-1-5-80` to `S-1-5-111`. Those are gone with the last
   program, as they are gone on Windows after a restart.
 
-### Logons and profiles (`advapi32/logon.c`, `userenv/profile.c`, `msv1_0/local.c`)
+### Logons and profiles (`advapi32/logon.c`, `userenv/profile.c`, `msv1_0`, `secur32/logon.c`)
 
 `LogonUser()` of Wine returned success for each name and password, with a token that is good for nothing. A program that
 checks passwords with it let everybody in, and one that needs the token couldn't go on. Now:
@@ -452,6 +452,15 @@ checks passwords with it let everybody in, and one that needs the token couldn't
   Wine itself from the user who started LSW, because the display wouldn't work without them. `DeleteProfile()`
   removes only directories that are directly below `C:\users`, and doesn't follow links.
 * `CreateProcessWithLogonW()` puts all of this together. It leaves the profile loaded until the last program ends.
+* Servers don't get a password from their clients with NTLM, but an answer that depends on it. `msv1_0.dll` calculates the same from
+  the stored hash (`check_response()`, versions 1 and 2 of NTLM) and creates the token. Administrators of this computer that log on
+  through the network get one without their rights, unless `LocalAccountTokenFilterPolicy` is set. Accounts that aren't
+  local go to Samba's `ntlm_auth`, if it's there.
+* `LsaLogonUser()` (`secur32/logon.c`) takes the same three ways: a password, an answer to a challenge, or nothing at all for programs
+  that have checked the user themselves (`MSV1_0_S4U_LOGON`, which `sshd` uses after it has checked a key). A program
+  that doesn't act as part of the system gets a token without password that is only good to look at; wineserver refuses to start
+  programs with it.
+* wineserver has a list of all tokens, and so knows the logon sessions (`get_logon_session`). A session ends with its last token.
 * The password of a service's account is a private datum of the policy, `_SC_<name of the service>`, like on Windows. If the logon
   fails, `StartService()` returns 1069.
 

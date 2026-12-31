@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 01:19:45 +0000
+Subject: [PATCH] kernelbase: Keep files and pipes as standard handles when a
+ console is allocated.
+
+Programs without a console, such as services, pass them on to console
+programs that they start. Their output went to a hidden console instead.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/kernel32/tests/console.c | 81 +++++++++++++++++++++++++++++++++++
+ dlls/kernelbase/console.c     | 25 ++++++++++-
+ 2 files changed, 105 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/kernel32/tests/console.c b/dlls/kernel32/tests/console.c
+index caba105f..9d2ac5df 100644
+--- a/dlls/kernel32/tests/console.c
++++ b/dlls/kernel32/tests/console.c
+@@ -5497,6 +5497,80 @@ static void test_AllocConsole(void)
+     CloseHandle(pipe_write);
+ }
+ 
++static void test_std_handles_child(const char *type)
++{
++    char **argv, buf[MAX_PATH + 50];
++    HANDLE handle, handle2, input;
++    PROCESS_INFORMATION info;
++    STARTUPINFOA si;
++    DWORD mode, size;
++    BOOL ret;
++
++    if (!strcmp(type, "grandchild"))
++    {
++        /* it has a console of its own, but the files of its parent */
++        ok(GetConsoleCP() != 0, "expected a console\n");
++        ok(GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_DISK, "got type %lu\n",
++           GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)));
++        ok(GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode), "got error %lu\n", GetLastError());
++        ret = WriteFile(GetStdHandle(STD_ERROR_HANDLE), "grandchild", 10, &size, NULL);
++        ok(ret, "got error %lu\n", GetLastError());
++        handle = CreateFileA("CONOUT$", GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, 0);
++        ok(handle != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError());
++        CloseHandle(handle);
++        return;
++    }
++
++    /* a program without a console */
++    ok(!GetConsoleCP(), "expected no console\n");
++    handle = CreateFileA("std_handles.txt", GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, 0);
++    ok(handle != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError());
++    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
++    ret = DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &handle2, 0, TRUE, DUPLICATE_SAME_ACCESS);
++    ok(ret, "got error %lu\n", GetLastError());
++    /* a handle that isn't valid any longer */
++    ret = DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &input, 0, FALSE, DUPLICATE_SAME_ACCESS);
++    ok(ret, "got error %lu\n", GetLastError());
++    CloseHandle(input);
++    SetStdHandle(STD_INPUT_HANDLE, input);
++    SetStdHandle(STD_OUTPUT_HANDLE, handle);
++    SetStdHandle(STD_ERROR_HANDLE, handle2);
++
++    winetest_get_mainargs(&argv);
++    memset(&si, 0, sizeof(si));
++    si.cb = sizeof(si);
++    sprintf(buf, "\"%s\" console std_handles grandchild", argv[0]);
++    ret = CreateProcessA(NULL, buf, NULL, NULL, TRUE, 0, NULL, NULL, &si, &info);
++    ok(ret, "got error %lu\n", GetLastError());
++    wait_child_process(&info);
++}
++
++static void test_std_handles(void)
++{
++    STARTUPINFOA si = { sizeof(si) };
++    PROCESS_INFORMATION info;
++    char **argv, buf[MAX_PATH + 50];
++    HANDLE file;
++    DWORD size;
++    BOOL ret;
++
++    winetest_get_mainargs(&argv);
++    sprintf(buf, "\"%s\" console std_handles child", argv[0]);
++    ret = CreateProcessA(NULL, buf, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &info);
++    ok(ret, "got error %lu\n", GetLastError());
++    wait_child_process(&info);
++
++    file = CreateFileA("std_handles.txt", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0);
++    ok(file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError());
++    memset(buf, 0, sizeof(buf));
++    ret = ReadFile(file, buf, sizeof(buf) - 1, &size, NULL);
++    ok(ret, "got error %lu\n", GetLastError());
++    /* messages of the tests go there, too */
++    ok(strstr(buf, "grandchild") != NULL, "got %s\n", debugstr_a(buf));
++    CloseHandle(file);
++    DeleteFileA("std_handles.txt");
++}
++
+ static void test_pseudo_console_child(HANDLE input, HANDLE output)
+ {
+     CONSOLE_SCREEN_BUFFER_INFO sb_info;
+@@ -6233,6 +6307,12 @@ START_TEST(console)
+         return;
+     }
+ 
++    if (argc == 4 && !strcmp(argv[2], "std_handles"))
++    {
++        test_std_handles_child(argv[3]);
++        return;
++    }
++
+     if (argc == 4 && !strcmp(argv[2], "ctrl_handler"))
+     {
+         HANDLE event;
+@@ -6512,6 +6592,7 @@ START_TEST(console)
+         test_pseudo_console();
+         test_AttachConsole(hConOut);
+         test_AllocConsole();
++        test_std_handles();
+         test_FreeConsole(hConIn, hConOut);
+         test_condrv_server_as_root_directory();
+         test_CreateProcessCUI();
+diff --git a/dlls/kernelbase/console.c b/dlls/kernelbase/console.c
+index 24b85bf3..f5a72a12 100644
+--- a/dlls/kernelbase/console.c
++++ b/dlls/kernelbase/console.c
+@@ -2707,6 +2707,26 @@ static BOOL is_tty_handle( HANDLE handle )
+     return ((UINT_PTR)handle & 3) == 1;
+ }
+ 
++/* A program without a console, such as a service, passes on files and pipes to the programs it starts.
++ * They keep them although they get a console of their own.
++ */
++static void remove_console_std_handles( RTL_USER_PROCESS_PARAMETERS *params )
++{
++    HANDLE *handles[] = { &params->hStdInput, &params->hStdOutput, &params->hStdError };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(handles); i++)
++    {
++        IO_STATUS_BLOCK io;
++        FILE_FS_DEVICE_INFORMATION info;
++
++        /* it may still have the numbers of handles from a console that it doesn't have any longer */
++        if (*handles[i] && (is_console_handle( *handles[i] ) ||
++                            NtQueryVolumeInformationFile( *handles[i], &io, &info, sizeof(info), FileFsDeviceInformation )))
++            *handles[i] = NULL;
++    }
++}
++
+ void init_console( void )
+ {
+     RTL_USER_PROCESS_PARAMETERS *params = RtlGetCurrentPeb()->ProcessParameters;
+@@ -2754,7 +2774,10 @@ void init_console( void )
+         HMODULE mod = GetModuleHandleW( NULL );
+         params->ConsoleHandle = NULL;
+         if (RtlImageNtHeader( mod )->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI)
+-            alloc_console( no_window, FALSE );
++        {
++            if (!no_window) remove_console_std_handles( params );
++            alloc_console( no_window, !no_window );
++        }
+     }
+     else if (params->ConsoleHandle && params->ConsoleHandle != CONSOLE_HANDLE_SHELL_NO_WINDOW)
+     {
+-- 
+2.43.0
+

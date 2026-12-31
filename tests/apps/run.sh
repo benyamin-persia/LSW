@@ -46,6 +46,7 @@ b9c29ae25b5af80fda0f67b54411d74bac686e84e9ac17f7b266ed9aa20f0e65 openvpn2010.exe
 77b20c83628280422ca04d8979ff61e5871592283231b258eec63afd1e8f3bc3 openvpn27.msi https://swupdate.openvpn.net/community/releases/OpenVPN-2.7.10-I001-amd64.msi
 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
 772c0b1463d8d2212716f43f06f4594d880dea4f735165bd68e388fc41b81605 wireguard.zip https://download.wireguard.com/wireguard-nt/wireguard-nt-0.10.1.zip
+c7a1369cd73c8165be00c66e90291c4dd67784de7c3aa3af18c68ebedffa6ea9 openssh.zip https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.8.1.0p1-Preview/OpenSSH-Win64.zip
 7bfed60ad61b785c914b38b61555a975488e1d3ec472dbfb2fcdf498fca75242 wireguard.msi https://download.wireguard.com/windows-client/wireguard-amd64-1.1.1.msi
 6e5d4359865277430d4ae88c73fb7e648a0ed8e81aea5002478179cfcb0bb0e1 com0com.zip https://downloads.sourceforge.net/project/com0com/com0com/3.0.0.0/com0com-3.0.0.0-i386-and-x64-signed.zip
 fa33e25f9a46c61e4e0cd83362c51c3d2a45c6fe4091aad7507e240e40f1a520 scream.zip https://github.com/duncanthrax/scream/releases/download/4.0/Scream4.0.zip
@@ -129,7 +130,7 @@ screenshot() {	# name window-title seconds
 	status=1
 }
 
-for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap openvpn openvpnmsi vlan wintun wireguard wireguardmsi com0com scream winbtrfs ext2fsd}; do
+for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 pawnio vigem vcredist hidhide winfsp dokan tap openvpn openvpnmsi vlan wintun wireguard wireguardmsi openssh com0com scream winbtrfs ext2fsd}; do
 	case $t in
 	7z)
 		for a in 64 32; do
@@ -426,6 +427,11 @@ for t in ${*:-7z sqlite rg python node go git dotnet pwsh gui electron winring0 
 		check "WireGuard removal" "" "$top/build/tools/lsw" msiexec /x "$msi" /qn
 		check "WireGuard is gone" "gone" sh -c '[ -e "$1" ] || "$0" sc query WireGuardManager > /dev/null || echo gone' \
 			"$top/build/tools/lsw" "${LSW_PREFIX:-$HOME/.local/share/lsw/prefix}/drive_c/Program Files/WireGuard/wireguard.exe"
+		;;
+	openssh)
+		# Microsoft's OpenSSH: its server as a service, to which its clients log on
+		unpack openssh
+		check "OpenSSH" ", 0 failures" python3 "$top/tests/apps/openssh.py" "$top/build/tools/lsw" "$work/openssh/OpenSSH-Win64"
 		;;
 	com0com)
 		# pairs of serial ports that are connected with each other

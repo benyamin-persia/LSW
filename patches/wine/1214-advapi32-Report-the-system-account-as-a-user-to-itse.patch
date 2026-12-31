@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 01:19:45 +0000
+Subject: [PATCH] advapi32: Report the system account as a user to itself.
+
+ssh-keygen.exe, which sshd.exe runs to make the keys of the computer when it
+starts for the first time, depends on it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/advapi32/security.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/dlls/advapi32/security.c b/dlls/advapi32/security.c
+index 9f931d72..ae0f4bb3 100644
+--- a/dlls/advapi32/security.c
++++ b/dlls/advapi32/security.c
+@@ -1017,6 +1017,16 @@ static BOOL is_builtin_account( PSID sid )
+            *GetSidSubAuthority( sid, 0 ) == SECURITY_BUILTIN_DOMAIN_RID;
+ }
+ 
++static BOOL is_local_system(void)
++{
++    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
++    TOKEN_USER *user = (TOKEN_USER *)buffer;
++    DWORD size;
++
++    return GetTokenInformation( GetCurrentThreadEffectiveToken(), TokenUser, buffer, sizeof(buffer), &size ) &&
++           IsWellKnownSid( user->User.Sid, WinLocalSystemSid );
++}
++
+ /******************************************************************************
+  * LookupAccountSidW [ADVAPI32.@]
+  *
+@@ -1070,6 +1080,8 @@ LookupAccountSidW(
+                     use = ACCOUNT_SIDS[j].name_use;
+                 }
+             }
++            /* for itself it's a user like any other */
++            if (i == WinLocalSystemSid && is_local_system()) use = SidTypeUser;
+             break;
+         }
+     }
+-- 
+2.43.0
+

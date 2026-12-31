@@ -1,0 +1,1381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 01:05:30 +0000
+Subject: [PATCH] secur32: Implement LsaLogonUser() and the functions for logon
+ sessions.
+
+It returned success without a token.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/secur32/Makefile.in       |   3 +-
+ dlls/secur32/logon.c           | 569 ++++++++++++++++++++++++++++++++
+ dlls/secur32/lsa.c             | 110 +------
+ dlls/secur32/secur32_priv.h    |   1 +
+ dlls/secur32/tests/Makefile.in |   3 +-
+ dlls/secur32/tests/logon.c     | 572 +++++++++++++++++++++++++++++++++
+ 6 files changed, 1162 insertions(+), 96 deletions(-)
+ create mode 100644 dlls/secur32/logon.c
+ create mode 100644 dlls/secur32/tests/logon.c
+
+diff --git a/dlls/secur32/Makefile.in b/dlls/secur32/Makefile.in
+index 2891e923..ba131371 100644
+--- a/dlls/secur32/Makefile.in
++++ b/dlls/secur32/Makefile.in
+@@ -2,10 +2,11 @@ MODULE    = secur32.dll
+ IMPORTLIB = secur32
+ UNIXLIB   = secur32.so
+ IMPORTS   = advapi32
+-DELAYIMPORTS = crypt32 ncrypt shell32 sspicli
++DELAYIMPORTS = crypt32 ncrypt netapi32 shell32 sspicli
+ UNIX_CFLAGS  = $(GNUTLS_CFLAGS)
+ 
+ SOURCES = \
++	logon.c \
+ 	lsa.c \
+ 	negotiate.c \
+ 	schannel.c \
+diff --git a/dlls/secur32/logon.c b/dlls/secur32/logon.c
+new file mode 100644
+index 00000000..155e2d51
+--- /dev/null
++++ b/dlls/secur32/logon.c
+@@ -0,0 +1,569 @@
++/*
++ * Logons through the local security authority, and what it knows about them
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winternl.h"
++#include "sspi.h"
++#include "ntsecapi.h"
++#include "lm.h"
++#include "secur32_priv.h"
++
++#include "wine/debug.h"
++#include "wine/logon.h"
++#include "wine/server.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(secur32);
++
++#define CONNECTION_MAGIC  ('L' << 24 | 'S' << 16 | 'A' << 8 | '0')
++#define FOREVER           0x7fffffffffffffff
++
++struct connection
++{
++    DWORD magic;
++    BOOL  trusted;  /* of a program that acts for the system */
++};
++
++static struct connection *get_connection( HANDLE handle )
++{
++    struct connection *connection = handle;
++
++    if (!connection || connection->magic != CONNECTION_MAGIC) return NULL;
++    return connection;
++}
++
++static NTSTATUS create_connection( BOOL trusted, HANDLE *handle )
++{
++    struct connection *connection;
++
++    if (!handle) return STATUS_INVALID_PARAMETER;
++    if (!(connection = calloc( 1, sizeof(*connection) ))) return STATUS_NO_MEMORY;
++    connection->magic = CONNECTION_MAGIC;
++    connection->trusted = trusted;
++    *handle = connection;
++    return STATUS_SUCCESS;
++}
++
++static BOOL has_tcb_privilege(void)
++{
++    BYTE buffer[1024];
++    TOKEN_PRIVILEGES *privileges = (TOKEN_PRIVILEGES *)buffer;
++    DWORD i, size;
++
++    if (!GetTokenInformation( GetCurrentThreadEffectiveToken(), TokenPrivileges, buffer, sizeof(buffer), &size )) return FALSE;
++    for (i = 0; i < privileges->PrivilegeCount; i++)
++        if (privileges->Privileges[i].Luid.LowPart == SE_TCB_PRIVILEGE && !privileges->Privileges[i].Luid.HighPart) return TRUE;
++    return FALSE;
++}
++
++/***********************************************************************
++ *           LsaConnectUntrusted   (SECUR32.@)
++ */
++NTSTATUS WINAPI LsaConnectUntrusted( HANDLE *handle )
++{
++    TRACE( "%p\n", handle );
++    return create_connection( FALSE, handle );
++}
++
++/***********************************************************************
++ *           LsaRegisterLogonProcess   (SECUR32.@)
++ */
++NTSTATUS WINAPI LsaRegisterLogonProcess( LSA_STRING *name, HANDLE *handle, LSA_OPERATIONAL_MODE *mode )
++{
++    TRACE( "%s %p %p\n", name ? debugstr_an( name->Buffer, name->Length ) : "(null)", handle, mode );
++
++    if (!name || name->Length > 127) return STATUS_NAME_TOO_LONG;
++    if (!has_tcb_privilege()) return STATUS_PORT_CONNECTION_REFUSED;
++    if (mode) *mode = 0;
++    return create_connection( TRUE, handle );
++}
++
++/***********************************************************************
++ *           LsaDeregisterLogonProcess   (SECUR32.@)
++ */
++NTSTATUS WINAPI LsaDeregisterLogonProcess( HANDLE handle )
++{
++    struct connection *connection = get_connection( handle );
++
++    TRACE( "%p\n", handle );
++
++    if (!connection) return STATUS_INVALID_HANDLE;
++    SecureZeroMemory( connection, sizeof(*connection) );
++    free( connection );
++    return STATUS_SUCCESS;
++}
++
++/* a string in the structure of a program; providers of credentials put offsets there in place of pointers */
++static NTSTATUS get_string( const void *info, ULONG info_size, const UNICODE_STRING *str, WCHAR **ret )
++{
++    const char *data = (const char *)str->Buffer;
++
++    if (str->Length & 1) return STATUS_INVALID_PARAMETER;
++    if (str->Length && (ULONG_PTR)data < info_size)
++    {
++        if (str->Length > info_size - (ULONG_PTR)data) return STATUS_INVALID_PARAMETER;
++        data = (const char *)info + (ULONG_PTR)data;
++    }
++    if (str->Length && !data) return STATUS_INVALID_PARAMETER;
++    if (!(*ret = malloc( str->Length + sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
++    memcpy( *ret, data, str->Length );
++    (*ret)[str->Length / sizeof(WCHAR)] = 0;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS get_blob( const void *info, ULONG info_size, const STRING *str, const BYTE **data, ULONG *size )
++{
++    *data = (const BYTE *)str->Buffer;
++    *size = str->Length;
++    if (*size && (ULONG_PTR)*data < info_size)
++    {
++        if (*size > info_size - (ULONG_PTR)*data) return STATUS_INVALID_PARAMETER;
++        *data = (const BYTE *)info + (ULONG_PTR)*data;
++    }
++    return *size && !*data ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
++}
++
++static void free_password( WCHAR *str )
++{
++    if (!str) return;
++    SecureZeroMemory( str, wcslen( str ) * sizeof(WCHAR) );
++    free( str );
++}
++
++/* the user's data for the structures of the functions here; only users of this computer have some */
++static USER_INFO_4 *get_user_info( const WCHAR *name, const WCHAR *domain )
++{
++    WCHAR computer[MAX_COMPUTERNAME_LENGTH + 1];
++    DWORD size = ARRAY_SIZE(computer);
++    USER_INFO_4 *info = NULL;
++
++    if (!GetComputerNameW( computer, &size ) || wcsicmp( domain, computer )) return NULL;
++    if (NetUserGetInfo( NULL, name, 4, (BYTE **)&info )) return NULL;
++    return info;
++}
++
++static void put_string( UNICODE_STRING *dst, WCHAR **pos, const WCHAR *str )
++{
++    if (!str) str = L"";
++    dst->Length = wcslen( str ) * sizeof(WCHAR);
++    dst->MaximumLength = dst->Length + sizeof(WCHAR);
++    dst->Buffer = *pos;
++    memcpy( *pos, str, dst->MaximumLength );
++    *pos += dst->MaximumLength / sizeof(WCHAR);
++}
++
++static SIZE_T string_size( const WCHAR *str )
++{
++    return ((str ? wcslen( str ) : 0) + 1) * sizeof(WCHAR);
++}
++
++static LONGLONG seconds_ago( DWORD seconds )
++{
++    FILETIME now;
++
++    GetSystemTimeAsFileTime( &now );
++    return (((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime) - (LONGLONG)seconds * 10000000;
++}
++
++/* when the password has to be changed */
++static LONGLONG get_password_end( const USER_INFO_4 *info, LONGLONG last_set )
++{
++    USER_MODALS_INFO_0 *modals;
++    LONGLONG ret = FOREVER;
++
++    if (info->usri4_flags & UF_DONT_EXPIRE_PASSWD) return FOREVER;
++    if (NetUserModalsGet( NULL, 0, (BYTE **)&modals )) return FOREVER;
++    if (modals->usrmod0_max_passwd_age != TIMEQ_FOREVER) ret = last_set + (LONGLONG)modals->usrmod0_max_passwd_age * 10000000;
++    NetApiBufferFree( modals );
++    return ret;
++}
++
++static NTSTATUS create_interactive_profile( const struct logon_result *result, void **buffer, ULONG *size )
++{
++    USER_INFO_4 empty = { 0 }, *info = get_user_info( result->name, result->domain ), *user = info ? info : &empty;
++    MSV1_0_INTERACTIVE_PROFILE *profile;
++    WCHAR *pos;
++
++    *size = sizeof(*profile) + string_size( user->usri4_script_path ) + string_size( user->usri4_home_dir ) +
++            string_size( user->usri4_full_name ) + string_size( user->usri4_profile ) + string_size( user->usri4_home_dir_drive ) +
++            string_size( result->domain );
++    if ((profile = calloc( 1, *size )))
++    {
++        pos = (WCHAR *)(profile + 1);
++        profile->MessageType = MsV1_0InteractiveProfile;
++        profile->LogonCount = user->usri4_num_logons;
++        profile->BadPasswordCount = user->usri4_bad_pw_count;
++        profile->LogonTime.QuadPart = seconds_ago( 0 );
++        profile->LogoffTime.QuadPart = FOREVER;
++        profile->KickOffTime.QuadPart = FOREVER;
++        profile->PasswordLastSet.QuadPart = info ? seconds_ago( user->usri4_password_age ) : 0;
++        profile->PasswordCanChange = profile->PasswordLastSet;
++        profile->PasswordMustChange.QuadPart = info ? get_password_end( info, profile->PasswordLastSet.QuadPart ) : FOREVER;
++        put_string( &profile->LogonScript, &pos, user->usri4_script_path );
++        put_string( &profile->HomeDirectory, &pos, user->usri4_home_dir );
++        put_string( &profile->FullName, &pos, user->usri4_full_name );
++        put_string( &profile->ProfilePath, &pos, user->usri4_profile );
++        put_string( &profile->HomeDirectoryDrive, &pos, user->usri4_home_dir_drive );
++        put_string( &profile->LogonServer, &pos, result->domain );
++        *buffer = profile;
++    }
++    if (info) NetApiBufferFree( info );
++    return profile ? STATUS_SUCCESS : STATUS_NO_MEMORY;
++}
++
++static NTSTATUS create_network_profile( const struct logon_result *result, const BYTE key[16], void **buffer, ULONG *size )
++{
++    MSV1_0_LM20_LOGON_PROFILE *profile;
++    WCHAR *pos;
++
++    *size = sizeof(*profile) + 2 * string_size( result->domain ) + sizeof(WCHAR);
++    if (!(profile = calloc( 1, *size ))) return STATUS_NO_MEMORY;
++    pos = (WCHAR *)(profile + 1);
++    profile->MessageType = MsV1_0Lm20LogonProfile;
++    profile->LogoffTime.QuadPart = FOREVER;
++    profile->KickOffTime.QuadPart = FOREVER;
++    if (key) memcpy( profile->UserSessionKey, key, sizeof(profile->UserSessionKey) );
++    put_string( &profile->LogonDomainName, &pos, result->domain );
++    put_string( &profile->LogonServer, &pos, result->domain );
++    put_string( &profile->UserParameters, &pos, NULL );
++    *buffer = profile;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS ntlm_logon( struct ntlm_logon *logon, struct logon_result *result )
++{
++    NTSTATUS (WINAPI *func)( struct ntlm_logon *, struct logon_result * );
++    NTSTATUS status = STATUS_LOGON_FAILURE;
++    HMODULE module;
++
++    if (!(module = LoadLibraryExW( L"msv1_0.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32 ))) return status;
++    if ((func = (void *)GetProcAddress( module, "__wine_ntlm_logon" ))) status = func( logon, result );
++    FreeLibrary( module );
++    return status;
++}
++
++/* what a program may know about why a logon has failed */
++static NTSTATUS get_public_status( NTSTATUS status, NTSTATUS *substatus )
++{
++    switch (status)
++    {
++    case STATUS_NO_SUCH_USER:
++    case STATUS_WRONG_PASSWORD:
++        *substatus = status;
++        return STATUS_LOGON_FAILURE;
++    case STATUS_ACCOUNT_DISABLED:
++    case STATUS_INVALID_LOGON_HOURS:
++    case STATUS_INVALID_WORKSTATION:
++    case STATUS_PASSWORD_EXPIRED:
++        *substatus = status;
++        return STATUS_ACCOUNT_RESTRICTION;
++    }
++    return status;
++}
++
++/***********************************************************************
++ *           LsaLogonUser   (SECUR32.@)
++ */
++NTSTATUS WINAPI LsaLogonUser( HANDLE handle, LSA_STRING *origin, SECURITY_LOGON_TYPE type, ULONG package,
++                              void *info, ULONG info_size, TOKEN_GROUPS *groups, TOKEN_SOURCE *source,
++                              void **profile, ULONG *profile_size, LUID *id, HANDLE *token,
++                              QUOTA_LIMITS *quotas, NTSTATUS *substatus )
++{
++    struct connection *connection = get_connection( handle );
++    WCHAR *name = NULL, *domain = NULL, *password = NULL;
++    struct logon_request request = { 0 };
++    struct logon_result result = { 0 };
++    struct ntlm_logon ntlm = { 0 };
++    NTSTATUS status, dummy;
++    const char *package_name;
++    BOOL network = FALSE;
++
++    TRACE( "%p %s %d %lu %p %lu %p %p %p %p %p %p %p %p\n", handle, origin ? debugstr_an( origin->Buffer, origin->Length ) : "(null)",
++           type, package, info, info_size, groups, source, profile, profile_size, id, token, quotas, substatus );
++
++    if (!substatus) substatus = &dummy;
++    *substatus = STATUS_SUCCESS;
++    if (profile) *profile = NULL;
++    if (profile_size) *profile_size = 0;
++    if (token) *token = 0;
++    if (id) memset( id, 0, sizeof(*id) );
++    if (quotas) memset( quotas, 0, sizeof(*quotas) );
++
++    if (!connection) return STATUS_INVALID_HANDLE;
++    if (!(package_name = get_auth_package_name( package ))) return STATUS_NO_SUCH_PACKAGE;
++    if (!stricmp( package_name, "Kerberos" )) return STATUS_NO_LOGON_SERVERS;  /* there's no domain */
++    if (stricmp( package_name, "NTLM" ) && stricmp( package_name, "Negotiate" )) return STATUS_NOT_SUPPORTED;
++    if (!origin || !token || !profile || !profile_size || !info || info_size < sizeof(ULONG)) return STATUS_INVALID_PARAMETER;
++    if (groups && !connection->trusted) return STATUS_PRIVILEGE_NOT_HELD;
++
++    switch (type)
++    {
++    case Interactive:
++    case Network:
++    case Batch:
++    case Service:
++    case Unlock:
++    case NetworkCleartext:
++    case NewCredentials:
++    case RemoteInteractive:
++        break;
++    case CachedInteractive:
++        type = Interactive;
++        break;
++    case CachedRemoteInteractive:
++        type = RemoteInteractive;
++        break;
++    case CachedUnlock:
++        type = Unlock;
++        break;
++    default:
++        return STATUS_INVALID_LOGON_TYPE;
++    }
++
++    switch (*(const MSV1_0_LOGON_SUBMIT_TYPE *)info)
++    {
++    case MsV1_0VirtualLogon:
++        request.flags |= WINE_LOGON_VIRTUAL;
++        /* fall through */
++    case MsV1_0InteractiveLogon:
++    case MsV1_0WorkstationUnlockLogon:
++    case MsV1_0NoElevationLogon:
++    {
++        const MSV1_0_INTERACTIVE_LOGON *logon = info;
++
++        if (info_size < sizeof(*logon)) return STATUS_INVALID_PARAMETER;
++        if (logon->MessageType == MsV1_0NoElevationLogon) request.flags |= WINE_LOGON_REMOTE;
++        if ((status = get_string( info, info_size, &logon->UserName, &name )) ||
++            (status = get_string( info, info_size, &logon->LogonDomainName, &domain )) ||
++            (status = get_string( info, info_size, &logon->Password, &password ))) goto done;
++        break;
++    }
++    case MsV1_0S4ULogon:
++    {
++        const MSV1_0_S4U_LOGON *logon = info;
++
++        if (info_size < sizeof(*logon)) return STATUS_INVALID_PARAMETER;
++        if (type != Network && type != Batch) return STATUS_INVALID_LOGON_TYPE;
++        request.flags |= WINE_LOGON_NO_PASSWORD;
++        if (!connection->trusted) request.flags |= WINE_LOGON_IDENTIFY;
++        if ((status = get_string( info, info_size, &logon->UserPrincipalName, &name )) ||
++            (status = get_string( info, info_size, &logon->DomainName, &domain ))) goto done;
++        network = TRUE;
++        break;
++    }
++    case MsV1_0Lm20Logon:
++    case MsV1_0NetworkLogon:
++    {
++        const MSV1_0_LM20_LOGON *logon = info;
++
++        if (info_size < offsetof( MSV1_0_LM20_LOGON, ParameterControl )) return STATUS_INVALID_PARAMETER;
++        if (type != Network) return STATUS_INVALID_LOGON_TYPE;
++        if ((status = get_string( info, info_size, &logon->UserName, &name )) ||
++            (status = get_string( info, info_size, &logon->LogonDomainName, &domain )) ||
++            (status = get_blob( info, info_size, &logon->CaseSensitiveChallengeResponse, &ntlm.nt, &ntlm.nt_len )) ||
++            (status = get_blob( info, info_size, &logon->CaseInsensitiveChallengeResponse, &ntlm.lm, &ntlm.lm_len ))) goto done;
++        memcpy( ntlm.challenge, logon->ChallengeToClient, sizeof(ntlm.challenge) );
++        ntlm.name = name;
++        ntlm.domain = domain;
++        ntlm.workstation = L"";
++        ntlm.flags = WINE_LOGON_REMOTE;
++        network = TRUE;
++        break;
++    }
++    default:
++        FIXME( "type %d not supported\n", *(const MSV1_0_LOGON_SUBMIT_TYPE *)info );
++        return STATUS_INVALID_INFO_CLASS;
++    }
++
++    if (ntlm.name) status = ntlm_logon( &ntlm, &result );
++    else
++    {
++        request.name = name;
++        request.domain = domain[0] ? domain : NULL;
++        request.password = password;
++        request.type = type;
++        request.groups = groups;
++        request.source = source;
++        status = __wine_logon_user( &request, &result );
++    }
++    if (status)
++    {
++        TRACE( "%s\\%s: %#lx\n", debugstr_w(domain), debugstr_w(name), status );
++        status = get_public_status( status, substatus );
++        goto done;
++    }
++    if (network) status = create_network_profile( &result, ntlm.name ? ntlm.session_key : NULL, profile, profile_size );
++    else status = create_interactive_profile( &result, profile, profile_size );
++    if (status)
++    {
++        NtClose( result.token );
++        goto done;
++    }
++    if (quotas) NtQueryInformationProcess( GetCurrentProcess(), ProcessQuotaLimits, quotas, sizeof(*quotas), NULL );
++    if (id) *id = result.id;
++    *token = result.token;
++
++done:
++    SecureZeroMemory( &ntlm, sizeof(ntlm) );
++    free_password( password );
++    free( domain );
++    free( name );
++    return status;
++}
++
++/***********************************************************************
++ *           LsaEnumerateLogonSessions   (SECUR32.@)
++ */
++NTSTATUS WINAPI LsaEnumerateLogonSessions( ULONG *count, LUID **list )
++{
++    ULONG i, size = 32;
++    NTSTATUS status;
++    LUID *ids, *new;
++
++    TRACE( "%p %p\n", count, list );
++
++    if (!count || !list) return STATUS_INVALID_PARAMETER;
++    *count = 0;
++    *list = NULL;
++    if (!(ids = malloc( size * sizeof(*ids) ))) return STATUS_NO_MEMORY;
++    for (i = 0; ; i++)
++    {
++        if (i == size)
++        {
++            size *= 2;
++            if (!(new = realloc( ids, size * sizeof(*ids) )))
++            {
++                free( ids );
++                return STATUS_NO_MEMORY;
++            }
++            ids = new;
++        }
++        SERVER_START_REQ( get_logon_session )
++        {
++            req->index = i;
++            status = wine_server_call( req );
++            ids[i].LowPart = reply->id.low_part;
++            ids[i].HighPart = reply->id.high_part;
++        }
++        SERVER_END_REQ;
++        if (status) break;
++    }
++    if (status != STATUS_NO_MORE_ENTRIES)
++    {
++        free( ids );
++        return status;
++    }
++    *count = i;
++    *list = ids;
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           LsaGetLogonSessionData   (SECUR32.@)
++ */
++NTSTATUS WINAPI LsaGetLogonSessionData( LUID *id, SECURITY_LOGON_SESSION_DATA **ret )
++{
++    static const LUID system_id = { 0x3e7 }, network_service_id = { 0x3e4 }, local_service_id = { 0x3e5 };
++    WCHAR name[256] = L"", domain[256] = L"", computer[MAX_COMPUTERNAME_LENGTH + 2];
++    DWORD name_size = ARRAY_SIZE(name), domain_size = ARRAY_SIZE(domain), computer_size = ARRAY_SIZE(computer) - 1;
++    BYTE sid[SECURITY_MAX_SID_SIZE] = { 0 };
++    ULONG size, session = 0, type = 0;
++    USER_INFO_4 empty = { 0 }, *info = NULL, *user = &empty;
++    SECURITY_LOGON_SESSION_DATA *data;
++    const WCHAR *package;
++    LONGLONG time = 0;
++    NTSTATUS status;
++    SID_NAME_USE use;
++    BOOL is_service;
++    WCHAR *pos;
++
++    TRACE( "%p %p\n", id, ret );
++
++    if (!id || !ret) return STATUS_INVALID_PARAMETER;
++    *ret = NULL;
++
++    SERVER_START_REQ( get_logon_session )
++    {
++        req->id.low_part = id->LowPart;
++        req->id.high_part = id->HighPart;
++        wine_server_set_reply( req, sid, sizeof(sid) );
++        if (!(status = wine_server_call( req )))
++        {
++            time = reply->time;
++            session = reply->session_id;
++            type = reply->type;
++        }
++    }
++    SERVER_END_REQ;
++    if (status) return id->LowPart || id->HighPart ? status : STATUS_NO_SUCH_LOGON_SESSION;
++
++    is_service = RtlEqualLuid( id, &network_service_id ) || RtlEqualLuid( id, &local_service_id );
++    if (!GetComputerNameW( computer, &computer_size )) computer[0] = 0;
++    if (RtlEqualLuid( id, &system_id ) || RtlEqualLuid( id, &network_service_id ))
++    {
++        /* in the network, this is the computer */
++        lstrcpynW( name, computer, ARRAY_SIZE(name) );
++        wcscat( name, L"$" );
++        wcscpy( domain, L"WORKGROUP" );
++    }
++    else LookupAccountSidW( NULL, sid, name, &name_size, domain, &domain_size, &use );
++    if (type == Service || is_service || RtlEqualLuid( id, &system_id )) session = 0;
++    if (is_service) type = Service;
++    package = is_service ? L"Negotiate" : L"NTLM";
++    if ((info = get_user_info( name, domain ))) user = info;
++
++    size = sizeof(*data) + GetLengthSid( sid ) + string_size( name ) + string_size( domain ) + string_size( package ) +
++           string_size( computer ) + 2 * string_size( NULL ) + string_size( user->usri4_script_path ) +
++           string_size( user->usri4_profile ) + string_size( user->usri4_home_dir ) + string_size( user->usri4_home_dir_drive );
++    if ((data = calloc( 1, size )))
++    {
++        data->Size = sizeof(*data);
++        data->LogonId = *id;
++        data->LogonType = type;
++        data->Session = session;
++        data->LogonTime.QuadPart = time;
++        data->LogoffTime.QuadPart = FOREVER;
++        data->KickOffTime.QuadPart = FOREVER;
++        data->PasswordLastSet.QuadPart = info ? seconds_ago( user->usri4_password_age ) : 0;
++        data->PasswordCanChange = data->PasswordLastSet;
++        data->PasswordMustChange.QuadPart = info ? get_password_end( info, data->PasswordLastSet.QuadPart ) : FOREVER;
++        data->LastLogonInfo.LastSuccessfulLogon.QuadPart = time;
++        data->Sid = data + 1;
++        CopySid( GetLengthSid( sid ), data->Sid, sid );
++        pos = (WCHAR *)((char *)(data + 1) + GetLengthSid( sid ));
++        put_string( &data->UserName, &pos, name );
++        put_string( &data->LogonDomain, &pos, domain );
++        put_string( &data->AuthenticationPackage, &pos, package );
++        put_string( &data->LogonServer, &pos, info ? computer : NULL );
++        put_string( &data->DnsDomainName, &pos, NULL );
++        put_string( &data->Upn, &pos, NULL );
++        put_string( &data->LogonScript, &pos, user->usri4_script_path );
++        put_string( &data->ProfilePath, &pos, user->usri4_profile );
++        put_string( &data->HomeDirectory, &pos, user->usri4_home_dir );
++        put_string( &data->HomeDirectoryDrive, &pos, user->usri4_home_dir_drive );
++        *ret = data;
++    }
++    if (info) NetApiBufferFree( info );
++    return data ? STATUS_SUCCESS : STATUS_NO_MEMORY;
++}
+diff --git a/dlls/secur32/lsa.c b/dlls/secur32/lsa.c
+index c97091d9..c09bf0a3 100644
+--- a/dlls/secur32/lsa.c
++++ b/dlls/secur32/lsa.c
+@@ -40,11 +40,9 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(secur32);
+ 
+-#define LSA_MAGIC_CONNECTION  ('L' << 24 | 'S' << 16 | 'A' << 8 | '0')
+ #define LSA_MAGIC_CREDENTIALS ('L' << 24 | 'S' << 16 | 'A' << 8 | '1')
+ #define LSA_MAGIC_CONTEXT     ('L' << 24 | 'S' << 16 | 'A' << 8 | '2')
+ 
+-static const WCHAR *default_authentication_package = L"Negotiate";
+ 
+ struct lsa_package
+ {
+@@ -90,6 +88,16 @@ SECPKG_FUNCTION_TABLE *lsa_find_package(const char *name, SECPKG_USER_FUNCTION_T
+     return NULL;
+ }
+ 
++/* the name of a package that is loaded */
++const char *get_auth_package_name(ULONG package_id)
++{
++    ULONG i;
++
++    for (i = 0; i < loaded_packages_count; i++)
++        if (loaded_packages[i].package_id == package_id) return loaded_packages[i].name->Buffer;
++    return NULL;
++}
++
+ NTSTATUS WINAPI LsaCallAuthenticationPackage(HANDLE lsa_handle, ULONG package_id,
+         PVOID in_buffer, ULONG in_buffer_length,
+         PVOID *out_buffer, PULONG out_buffer_length, PNTSTATUS status)
+@@ -126,53 +134,6 @@ static struct lsa_handle *alloc_lsa_handle(ULONG magic)
+     return ret;
+ }
+ 
+-NTSTATUS WINAPI LsaConnectUntrusted(PHANDLE LsaHandle)
+-{
+-    struct lsa_handle *lsa_conn;
+-
+-    TRACE("%p\n", LsaHandle);
+-
+-    if (!(lsa_conn = alloc_lsa_handle(LSA_MAGIC_CONNECTION))) return STATUS_NO_MEMORY;
+-    *LsaHandle = lsa_conn;
+-    return STATUS_SUCCESS;
+-}
+-
+-NTSTATUS WINAPI LsaRegisterLogonProcess(PLSA_STRING LogonProcessName,
+-        PHANDLE LsaHandle, PLSA_OPERATIONAL_MODE SecurityMode)
+-{
+-    struct lsa_handle *lsa_conn;
+-
+-    FIXME("%s %p %p stub\n", debugstr_as(LogonProcessName), LsaHandle, SecurityMode);
+-
+-    if (!(lsa_conn = alloc_lsa_handle(LSA_MAGIC_CONNECTION))) return STATUS_NO_MEMORY;
+-    *LsaHandle = lsa_conn;
+-    return STATUS_SUCCESS;
+-}
+-
+-NTSTATUS WINAPI LsaDeregisterLogonProcess(HANDLE LsaHandle)
+-{
+-    struct lsa_handle *lsa_conn = (struct lsa_handle *)LsaHandle;
+-
+-    TRACE("%p\n", LsaHandle);
+-
+-    if (!lsa_conn || lsa_conn->magic != LSA_MAGIC_CONNECTION) return STATUS_INVALID_HANDLE;
+-    /* Ensure compiler doesn't optimize out the assignment with 0. */
+-    SecureZeroMemory(&lsa_conn->magic, sizeof(lsa_conn->magic));
+-    free(lsa_conn);
+-
+-    return STATUS_SUCCESS;
+-}
+-
+-NTSTATUS WINAPI LsaEnumerateLogonSessions(PULONG LogonSessionCount,
+-        PLUID* LogonSessionList)
+-{
+-    FIXME("%p %p stub\n", LogonSessionCount, LogonSessionList);
+-    *LogonSessionCount = 0;
+-    *LogonSessionList = NULL;
+-
+-    return STATUS_SUCCESS;
+-}
+-
+ NTSTATUS WINAPI LsaFreeReturnBuffer(PVOID buffer)
+ {
+     TRACE("%p\n", buffer);
+@@ -180,50 +141,6 @@ NTSTATUS WINAPI LsaFreeReturnBuffer(PVOID buffer)
+     return STATUS_SUCCESS;
+ }
+ 
+-NTSTATUS WINAPI LsaGetLogonSessionData(PLUID LogonId,
+-        PSECURITY_LOGON_SESSION_DATA* ppLogonSessionData)
+-{
+-    SECURITY_LOGON_SESSION_DATA *data;
+-    int authpkg_len;
+-    WCHAR *end;
+-
+-    FIXME("%p %p semi-stub\n", LogonId, ppLogonSessionData);
+-
+-    authpkg_len = wcslen(default_authentication_package) * sizeof(WCHAR);
+-
+-    data = calloc(1, sizeof(*data) + authpkg_len + sizeof(WCHAR));
+-    if (!data) return STATUS_NO_MEMORY;
+-
+-    data->Size = sizeof(*data);
+-    data->LogonId = *LogonId;
+-
+-    end = (WCHAR *)(data + 1);
+-    wcscpy(end, default_authentication_package);
+-
+-    data->AuthenticationPackage.Length = authpkg_len;
+-    data->AuthenticationPackage.MaximumLength = authpkg_len + sizeof(WCHAR);
+-    data->AuthenticationPackage.Buffer = end;
+-
+-    *ppLogonSessionData = data;
+-
+-    return STATUS_SUCCESS;
+-}
+-
+-NTSTATUS WINAPI LsaLogonUser(HANDLE LsaHandle, PLSA_STRING OriginName,
+-        SECURITY_LOGON_TYPE LogonType, ULONG AuthenticationPackage,
+-        PVOID AuthenticationInformation, ULONG AuthenticationInformationLength,
+-        PTOKEN_GROUPS LocalGroups, PTOKEN_SOURCE SourceContext,
+-        PVOID* ProfileBuffer, PULONG ProfileBufferLength, PLUID LogonId,
+-        PHANDLE Token, PQUOTA_LIMITS Quotas, PNTSTATUS SubStatus)
+-{
+-    FIXME("%p %s %d %ld %p %ld %p %p %p %p %p %p %p %p stub\n", LsaHandle,
+-            debugstr_as(OriginName), LogonType, AuthenticationPackage,
+-            AuthenticationInformation, AuthenticationInformationLength,
+-            LocalGroups, SourceContext, ProfileBuffer, ProfileBufferLength,
+-            LogonId, Token, Quotas, SubStatus);
+-    return STATUS_SUCCESS;
+-}
+-
+ static NTSTATUS NTAPI lsa_CreateLogonSession(LUID *logon_id)
+ {
+     FIXME("%p: stub\n", logon_id);
+@@ -1212,10 +1129,15 @@ void load_auth_packages(void)
+ NTSTATUS WINAPI LsaLookupAuthenticationPackage(HANDLE lsa_handle,
+         PLSA_STRING package_name, PULONG package_id)
+ {
++    static const char msv1_0_name[] = MSV1_0_PACKAGE_NAME;
++    static const STRING ntlm = { 4, 5, (char *)"NTLM" };
+     ULONG i;
+ 
+     TRACE("%p %s %p\n", lsa_handle, debugstr_as(package_name), package_id);
+ 
++    if (package_name->Length == sizeof(msv1_0_name) - 1 && !_strnicmp(package_name->Buffer, msv1_0_name, sizeof(msv1_0_name) - 1))
++        package_name = (STRING *)&ntlm;
++
+     for (i = 0; i < loaded_packages_count; i++)
+     {
+         if (!RtlCompareString(loaded_packages[i].name, package_name, FALSE))
+@@ -1225,5 +1147,5 @@ NTSTATUS WINAPI LsaLookupAuthenticationPackage(HANDLE lsa_handle,
+         }
+     }
+ 
+-    return STATUS_UNSUCCESSFUL; /* FIXME */
++    return STATUS_NO_SUCH_PACKAGE;
+ }
+diff --git a/dlls/secur32/secur32_priv.h b/dlls/secur32/secur32_priv.h
+index fc2e19ad..97ff177c 100644
+--- a/dlls/secur32/secur32_priv.h
++++ b/dlls/secur32/secur32_priv.h
+@@ -77,6 +77,7 @@ NTSTATUS NTAPI nego_SpLsaModeInitialize(ULONG, PULONG, PSECPKG_FUNCTION_TABLE *,
+ NTSTATUS NTAPI nego_SpUserModeInitialize(ULONG, PULONG, PSECPKG_USER_FUNCTION_TABLE *, PULONG);
+ struct _SEC_WINNT_AUTH_IDENTITY_W *nego_get_identity(const SEC_WINNT_AUTH_IDENTITY_EXW *,
+  struct _SEC_WINNT_AUTH_IDENTITY_W *);
++const char *get_auth_package_name(ULONG package_id);
+ SECPKG_FUNCTION_TABLE *lsa_find_package(const char *name, SECPKG_USER_FUNCTION_TABLE **user_api);
+ 
+ /* Cleanup functions for built-in providers */
+diff --git a/dlls/secur32/tests/Makefile.in b/dlls/secur32/tests/Makefile.in
+index 06518618..0b206e94 100644
+--- a/dlls/secur32/tests/Makefile.in
++++ b/dlls/secur32/tests/Makefile.in
+@@ -1,7 +1,8 @@
+ TESTDLL   = secur32.dll
+-IMPORTS   = secur32 crypt32 ncrypt advapi32 ws2_32
++IMPORTS   = secur32 crypt32 ncrypt advapi32 netapi32 ws2_32
+ 
+ SOURCES = \
++	logon.c \
+ 	main.c \
+ 	negotiate.c \
+ 	ntlm.c \
+diff --git a/dlls/secur32/tests/logon.c b/dlls/secur32/tests/logon.c
+new file mode 100644
+index 00000000..672e20c3
+--- /dev/null
++++ b/dlls/secur32/tests/logon.c
+@@ -0,0 +1,572 @@
++/*
++ * Tests for logons with the local security authority
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winsvc.h"
++#define SECURITY_WIN32
++#include "rpc.h"
++#include "rpcdce.h"
++#include "sspi.h"
++#include "ntsecapi.h"
++#include "lm.h"
++#include "sddl.h"
++
++#include "wine/test.h"
++
++static const WCHAR user_name[] = L"wine_lsa_user", admin_name[] = L"wine_lsa_admin", password[] = L"Pass w0rd!";
++static WCHAR computer[MAX_COMPUTERNAME_LENGTH + 1];
++static TOKEN_SOURCE source = { "WineTest" };
++static LSA_STRING origin = { 4, 5, (char *)"test" };
++
++NTSTATUS WINAPI SystemFunction007( const UNICODE_STRING *string, BYTE *hash );
++NTSTATUS WINAPI SystemFunction009( const BYTE *challenge, const BYTE *hash, BYTE *response );
++
++static DWORD add_user( const WCHAR *name )
++{
++    USER_INFO_1 info = { (WCHAR *)name, (WCHAR *)password, 0, USER_PRIV_USER, NULL, NULL, UF_SCRIPT, NULL };
++    return NetUserAdd( NULL, 1, (BYTE *)&info, NULL );
++}
++
++static void append( BYTE *buffer, ULONG *pos, UNICODE_STRING *str, const WCHAR *value )
++{
++    str->Length = wcslen( value ) * sizeof(WCHAR);
++    str->MaximumLength = str->Length;
++    str->Buffer = (WCHAR *)(buffer + *pos);
++    memcpy( str->Buffer, value, str->Length );
++    *pos += str->Length;
++}
++
++static ULONG get_package( HANDLE lsa, const char *name )
++{
++    LSA_STRING str = { strlen( name ), strlen( name ) + 1, (char *)name };
++    ULONG id = 0xdeadbeef;
++    NTSTATUS status = LsaLookupAuthenticationPackage( lsa, &str, &id );
++    ok( !status, "%s: got %#lx\n", name, status );
++    return id;
++}
++
++struct logon
++{
++    void *profile;
++    ULONG profile_size;
++    LUID id;
++    HANDLE token;
++    QUOTA_LIMITS quotas;
++    NTSTATUS substatus;
++};
++
++static NTSTATUS logon_user( HANDLE lsa, ULONG package, SECURITY_LOGON_TYPE type, void *info, ULONG size, struct logon *logon )
++{
++    memset( logon, 0xcc, sizeof(*logon) );
++    return LsaLogonUser( lsa, &origin, type, package, info, size, NULL, &source, &logon->profile, &logon->profile_size,
++                         &logon->id, &logon->token, &logon->quotas, &logon->substatus );
++}
++
++static NTSTATUS interactive_logon( HANDLE lsa, ULONG package, SECURITY_LOGON_TYPE type, const WCHAR *domain, const WCHAR *name,
++                                   const WCHAR *pass, BOOL offsets, struct logon *logon )
++{
++    ULONGLONG buffer[128];
++    MSV1_0_INTERACTIVE_LOGON *info = (MSV1_0_INTERACTIVE_LOGON *)buffer;
++    ULONG size = sizeof(*info);
++
++    memset( buffer, 0, sizeof(buffer) );
++    info->MessageType = MsV1_0InteractiveLogon;
++    append( (BYTE *)info, &size, &info->LogonDomainName, domain );
++    append( (BYTE *)info, &size, &info->UserName, name );
++    append( (BYTE *)info, &size, &info->Password, pass );
++    if (offsets)
++    {
++        info->LogonDomainName.Buffer = (WCHAR *)((char *)info->LogonDomainName.Buffer - (char *)info);
++        info->UserName.Buffer = (WCHAR *)((char *)info->UserName.Buffer - (char *)info);
++        info->Password.Buffer = (WCHAR *)((char *)info->Password.Buffer - (char *)info);
++    }
++    return logon_user( lsa, package, type, info, size, logon );
++}
++
++static NTSTATUS s4u_logon( HANDLE lsa, ULONG package, SECURITY_LOGON_TYPE type, const WCHAR *domain, const WCHAR *name,
++                           struct logon *logon )
++{
++    ULONGLONG buffer[128];
++    MSV1_0_S4U_LOGON *info = (MSV1_0_S4U_LOGON *)buffer;
++    ULONG size = sizeof(*info);
++
++    memset( buffer, 0, sizeof(buffer) );
++    info->MessageType = MsV1_0S4ULogon;
++    append( (BYTE *)info, &size, &info->UserPrincipalName, name );
++    append( (BYTE *)info, &size, &info->DomainName, domain );
++    return logon_user( lsa, package, type, info, size, logon );
++}
++
++static NTSTATUS lm20_logon( HANDLE lsa, ULONG package, const WCHAR *name, const WCHAR *pass, struct logon *logon )
++{
++    static const BYTE challenge[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
++    ULONGLONG buffer[128];
++    MSV1_0_LM20_LOGON *info = (MSV1_0_LM20_LOGON *)buffer;
++    ULONG size = sizeof(*info);
++    UNICODE_STRING str;
++    BYTE hash[16];
++
++    memset( buffer, 0, sizeof(buffer) );
++    info->MessageType = MsV1_0Lm20Logon;
++    append( (BYTE *)info, &size, &info->LogonDomainName, computer );
++    append( (BYTE *)info, &size, &info->UserName, name );
++    append( (BYTE *)info, &size, &info->Workstation, L"CLIENT" );
++    memcpy( info->ChallengeToClient, challenge, sizeof(challenge) );
++    RtlInitUnicodeString( &str, pass );
++    SystemFunction007( &str, hash );
++    SystemFunction009( challenge, hash, (BYTE *)info + size );
++    info->CaseSensitiveChallengeResponse.Length = info->CaseSensitiveChallengeResponse.MaximumLength = 24;
++    info->CaseSensitiveChallengeResponse.Buffer = (char *)info + size;
++    size += 24;
++    return logon_user( lsa, package, Network, info, size, logon );
++}
++
++static void free_logon( struct logon *logon )
++{
++    NTSTATUS status = LsaFreeReturnBuffer( logon->profile );
++    ok( !status, "got %#lx\n", status );
++    CloseHandle( logon->token );
++}
++
++static BOOL has_group( HANDLE token, const WCHAR *str, DWORD attrs )
++{
++    BYTE buffer[4096];
++    TOKEN_GROUPS *groups = (TOKEN_GROUPS *)buffer;
++    BOOL found = FALSE;
++    DWORD i, size;
++    PSID sid;
++
++    ConvertStringSidToSidW( str, &sid );
++    if (GetTokenInformation( token, TokenGroups, buffer, sizeof(buffer), &size ))
++        for (i = 0; i < groups->GroupCount; i++)
++            if (EqualSid( groups->Groups[i].Sid, sid ) && (groups->Groups[i].Attributes & attrs) == attrs) found = TRUE;
++    LocalFree( sid );
++    return found;
++}
++
++#define check_token( token, type, level, name, id ) check_token_( __LINE__, token, type, level, name, id )
++static void check_token_( unsigned int line, HANDLE token, TOKEN_TYPE type, SECURITY_IMPERSONATION_LEVEL level,
++                          const WCHAR *name, LUID id )
++{
++    WCHAR user[256], domain[256];
++    DWORD size, user_size = ARRAY_SIZE(user), domain_size = ARRAY_SIZE(domain);
++    TOKEN_STATISTICS statistics;
++    BYTE buffer[256];
++    SID_NAME_USE use;
++    BOOL ret;
++
++    ret = GetTokenInformation( token, TokenStatistics, &statistics, sizeof(statistics), &size );
++    ok_(__FILE__,line)( ret, "error %lu\n", GetLastError() );
++    ok_(__FILE__,line)( statistics.TokenType == type, "got type %d\n", statistics.TokenType );
++    if (type == TokenImpersonation)
++        ok_(__FILE__,line)( statistics.ImpersonationLevel == level, "got level %d\n", statistics.ImpersonationLevel );
++    ok_(__FILE__,line)( RtlEqualLuid( &statistics.AuthenticationId, &id ), "got id %#lx, not %#lx\n",
++                        statistics.AuthenticationId.LowPart, id.LowPart );
++    ret = GetTokenInformation( token, TokenUser, buffer, sizeof(buffer), &size );
++    ok_(__FILE__,line)( ret, "error %lu\n", GetLastError() );
++    ret = LookupAccountSidW( NULL, ((TOKEN_USER *)buffer)->User.Sid, user, &user_size, domain, &domain_size, &use );
++    ok_(__FILE__,line)( ret, "error %lu\n", GetLastError() );
++    ok_(__FILE__,line)( !wcscmp( user, name ), "got %s\n", debugstr_w(user) );
++}
++
++static BOOL is_string( const UNICODE_STRING *str, const WCHAR *value )
++{
++    return str->Length == wcslen( value ) * sizeof(WCHAR) && !wcsnicmp( str->Buffer, value, str->Length / sizeof(WCHAR) );
++}
++
++static void check_session( LUID id, SECURITY_LOGON_TYPE type, const WCHAR *name )
++{
++    SECURITY_LOGON_SESSION_DATA *data = NULL;
++    FILETIME now;
++    LUID *list = NULL;
++    ULONG i, count = 0;
++    NTSTATUS status;
++
++    status = LsaGetLogonSessionData( &id, &data );
++    ok( !status, "got %#lx\n", status );
++    if (status) return;
++    ok( data->Size == sizeof(*data), "got %lu\n", data->Size );
++    ok( RtlEqualLuid( &data->LogonId, &id ), "got %#lx\n", data->LogonId.LowPart );
++    ok( data->LogonType == type, "got type %lu\n", data->LogonType );
++    ok( is_string( &data->UserName, name ), "got %s\n", debugstr_wn(data->UserName.Buffer, data->UserName.Length / sizeof(WCHAR)) );
++    ok( is_string( &data->LogonDomain, computer ), "got %s\n",
++        debugstr_wn(data->LogonDomain.Buffer, data->LogonDomain.Length / sizeof(WCHAR)) );
++    ok( is_string( &data->AuthenticationPackage, L"NTLM" ), "got %s\n",
++        debugstr_wn(data->AuthenticationPackage.Buffer, data->AuthenticationPackage.Length / sizeof(WCHAR)) );
++    ok( IsValidSid( data->Sid ), "no sid\n" );
++    GetSystemTimeAsFileTime( &now );
++    ok( data->LogonTime.QuadPart <= *(LONGLONG *)&now && data->LogonTime.QuadPart > *(LONGLONG *)&now - 600000000,
++        "got %#I64x, now %#I64x\n", data->LogonTime.QuadPart, *(LONGLONG *)&now );
++    LsaFreeReturnBuffer( data );
++
++    status = LsaEnumerateLogonSessions( &count, &list );
++    ok( !status, "got %#lx\n", status );
++    for (i = 0; i < count; i++) if (RtlEqualLuid( &list[i], &id )) break;
++    ok( i < count, "session is missing, %lu others\n", count );
++    for (i++; i < count; i++) if (RtlEqualLuid( &list[i], &id )) break;
++    ok( i >= count, "session is there twice\n" );
++    LsaFreeReturnBuffer( list );
++}
++
++static void test_connection(void)
++{
++    LSA_STRING name = { 9, 10, (char *)"nonsense1" };
++    HANDLE lsa = (HANDLE)0xdeadbeef;
++    LSA_OPERATIONAL_MODE mode;
++    ULONG id, ntlm;
++    NTSTATUS status;
++
++    /* this needs a privilege that only the system has on Windows */
++    status = LsaRegisterLogonProcess( &name, &lsa, &mode );
++    ok( !status || status == STATUS_PORT_CONNECTION_REFUSED || status == STATUS_ACCESS_DENIED, "got %#lx\n", status );
++    if (!status) LsaDeregisterLogonProcess( lsa );
++
++    status = LsaConnectUntrusted( &lsa );
++    ok( !status, "got %#lx\n", status );
++    status = LsaLookupAuthenticationPackage( lsa, &name, &id );
++    ok( status == STATUS_NO_SUCH_PACKAGE, "got %#lx\n", status );
++    id = get_package( lsa, "Negotiate" );
++    ok( !id, "got %lu\n", id );
++    ntlm = get_package( lsa, "NTLM" );
++    ok( ntlm && ntlm != 0xdeadbeef, "got %lu\n", ntlm );
++    id = get_package( lsa, MSV1_0_PACKAGE_NAME );
++    ok( id == ntlm, "got %lu instead of %lu\n", id, ntlm );
++    status = LsaDeregisterLogonProcess( lsa );
++    ok( !status, "got %#lx\n", status );
++}
++
++static void test_logon(void)
++{
++    MSV1_0_INTERACTIVE_PROFILE *profile;
++    MSV1_0_LM20_LOGON_PROFILE *lm20;
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    TOKEN_ELEVATION_TYPE elevation;
++    ULONG packages[2], i;
++    struct logon logon;
++    USER_INFO_1008 flags;
++    NTSTATUS status;
++    HANDLE lsa;
++    WCHAR cmd[] = L"cmd.exe /c exit 7";
++    DWORD size, code;
++    LUID id;
++    BOOL ret;
++
++    LsaConnectUntrusted( &lsa );
++    packages[0] = get_package( lsa, MSV1_0_PACKAGE_NAME );
++    packages[1] = get_package( lsa, "Negotiate" );
++
++    for (i = 0; i < 4; i++)
++    {
++        winetest_push_context( "%lu", i );
++        status = interactive_logon( lsa, packages[i & 1], Interactive, i & 2 ? computer : L"", user_name, password, i & 2, &logon );
++        ok( !status, "got %#lx, %#lx\n", status, logon.substatus );
++        if (!status)
++        {
++            ok( !logon.substatus, "got %#lx\n", logon.substatus );
++            check_token( logon.token, TokenPrimary, 0, user_name, logon.id );
++            ok( has_group( logon.token, L"S-1-5-4", SE_GROUP_ENABLED ), "not interactive\n" );
++            ok( !has_group( logon.token, L"S-1-5-32-544", 0 ), "is an administrator\n" );
++            ok( logon.quotas.PagedPoolLimit, "no quotas\n" );
++            profile = logon.profile;
++            ok( logon.profile_size >= sizeof(*profile), "got %lu\n", logon.profile_size );
++            ok( profile->MessageType == MsV1_0InteractiveProfile, "got %d\n", profile->MessageType );
++            ok( is_string( &profile->LogonServer, computer ), "got %s\n", debugstr_w(profile->LogonServer.Buffer) );
++            ok( !profile->FullName.Length, "got %s\n", debugstr_w(profile->FullName.Buffer) );
++            check_session( logon.id, Interactive, user_name );
++            free_logon( &logon );
++        }
++        winetest_pop_context();
++    }
++    /* the session ends with the last token */
++    status = LsaGetLogonSessionData( &logon.id, (SECURITY_LOGON_SESSION_DATA **)&logon.profile );
++    ok( status == STATUS_NO_SUCH_LOGON_SESSION, "got %#lx\n", status );
++
++    status = interactive_logon( lsa, packages[0], Interactive, computer, user_name, L"wrong", FALSE, &logon );
++    ok( status == STATUS_LOGON_FAILURE, "got %#lx\n", status );
++    ok( logon.substatus == STATUS_WRONG_PASSWORD || !logon.substatus, "got %#lx\n", logon.substatus );
++    ok( !logon.token || broken( logon.token == (HANDLE)(ULONG_PTR)0xcccccccccccccccc ), "got token %p\n", logon.token );
++    status = interactive_logon( lsa, packages[0], Interactive, computer, L"wine_no_user", L"wrong", FALSE, &logon );
++    ok( status == STATUS_LOGON_FAILURE, "got %#lx\n", status );
++    status = interactive_logon( lsa, 0xdead, Interactive, computer, user_name, password, FALSE, &logon );
++    ok( status == STATUS_NO_SUCH_PACKAGE, "got %#lx\n", status );
++    status = interactive_logon( lsa, packages[0], 77, computer, user_name, password, FALSE, &logon );
++    ok( status == STATUS_INVALID_LOGON_TYPE || status == STATUS_INVALID_PARAMETER, "got %#lx\n", status );
++    status = interactive_logon( lsa, packages[0], Service, computer, user_name, password, FALSE, &logon );
++    ok( status == STATUS_LOGON_TYPE_NOT_GRANTED, "got %#lx\n", status );
++    i = 1;
++    status = logon_user( lsa, packages[0], Interactive, &i, sizeof(i), &logon );
++    ok( status == STATUS_INVALID_INFO_CLASS || status == STATUS_INVALID_PARAMETER, "got %#lx\n", status );
++    i = MsV1_0InteractiveLogon;
++    status = logon_user( lsa, packages[0], Interactive, &i, sizeof(i), &logon );
++    ok( status == STATUS_INVALID_PARAMETER, "got %#lx\n", status );
++
++    /* an administrator */
++    status = interactive_logon( lsa, packages[0], Interactive, computer, admin_name, password, FALSE, &logon );
++    ok( !status, "got %#lx, %#lx\n", status, logon.substatus );
++    ret = GetTokenInformation( logon.token, TokenElevationType, &elevation, sizeof(elevation), &size );
++    ok( ret, "error %lu\n", GetLastError() );
++    ok( elevation == TokenElevationTypeLimited, "got %d\n", elevation );
++    check_session( logon.id, Interactive, admin_name );
++    free_logon( &logon );
++
++    /* with a response to a challenge */
++    status = lm20_logon( lsa, packages[0], user_name, L"wrong", &logon );
++    ok( status == STATUS_LOGON_FAILURE, "got %#lx\n", status );
++    status = lm20_logon( lsa, packages[0], user_name, password, &logon );
++    ok( !status, "got %#lx, %#lx\n", status, logon.substatus );
++    if (!status)
++    {
++        check_token( logon.token, TokenImpersonation, SecurityImpersonation, user_name, logon.id );
++        ok( has_group( logon.token, L"S-1-5-2", SE_GROUP_ENABLED ), "not from the network\n" );
++        lm20 = logon.profile;
++        ok( lm20->MessageType == MsV1_0Lm20LogonProfile, "got %d\n", lm20->MessageType );
++        ok( is_string( &lm20->LogonDomainName, computer ), "got %s\n", debugstr_w(lm20->LogonDomainName.Buffer) );
++        check_session( logon.id, Network, user_name );
++
++        ret = CreateProcessAsUserW( logon.token, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
++        ok( ret || GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "error %lu\n", GetLastError() );
++        if (ret)
++        {
++            WaitForSingleObject( pi.hProcess, 20000 );
++            GetExitCodeProcess( pi.hProcess, &code );
++            ok( code == 7, "got %lu\n", code );
++            CloseHandle( pi.hProcess );
++            CloseHandle( pi.hThread );
++        }
++        free_logon( &logon );
++    }
++    status = lm20_logon( lsa, packages[0], admin_name, password, &logon );
++    ok( !status, "got %#lx, %#lx\n", status, logon.substatus );
++    if (!status)
++    {
++        ok( !has_group( logon.token, L"S-1-5-32-544", SE_GROUP_ENABLED ), "has the rights of an administrator\n" );
++        free_logon( &logon );
++    }
++
++    /* no password at all */
++    status = s4u_logon( lsa, packages[0], Network, computer, user_name, &logon );
++    ok( !status || broken( status == STATUS_PRIVILEGE_NOT_HELD || status == STATUS_ACCESS_DENIED ), "got %#lx\n", status );
++    if (!status)
++    {
++        check_token( logon.token, TokenImpersonation, SecurityIdentification, user_name, logon.id );
++        lm20 = logon.profile;
++        ok( lm20->MessageType == MsV1_0Lm20LogonProfile, "got %d\n", lm20->MessageType );
++        ret = CreateProcessAsUserW( logon.token, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
++        ok( !ret, "program can use the token\n" );
++        ok( GetLastError() == ERROR_BAD_IMPERSONATION_LEVEL || GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "error %lu\n", GetLastError() );
++        free_logon( &logon );
++    }
++    status = s4u_logon( lsa, packages[0], Network, computer, L"wine_no_user", &logon );
++    ok( status == STATUS_LOGON_FAILURE || status == STATUS_NO_SUCH_USER, "got %#lx\n", status );
++
++    /* an account that can't be used */
++    flags.usri1008_flags = UF_SCRIPT | UF_ACCOUNTDISABLE;
++    NetUserSetInfo( NULL, user_name, 1008, (BYTE *)&flags, NULL );
++    status = interactive_logon( lsa, packages[0], Interactive, computer, user_name, password, FALSE, &logon );
++    ok( status == STATUS_ACCOUNT_RESTRICTION, "got %#lx\n", status );
++    ok( logon.substatus == STATUS_ACCOUNT_DISABLED, "got %#lx\n", logon.substatus );
++    flags.usri1008_flags = UF_SCRIPT;
++    NetUserSetInfo( NULL, user_name, 1008, (BYTE *)&flags, NULL );
++    LsaDeregisterLogonProcess( lsa );
++
++    id.LowPart = 0x12345678;
++    id.HighPart = 0x7654321;
++    status = LsaGetLogonSessionData( &id, (SECURITY_LOGON_SESSION_DATA **)&logon.profile );
++    ok( status == STATUS_NO_SUCH_LOGON_SESSION, "got %#lx\n", status );
++}
++
++/* a server that gets a name and a password from the network */
++static void test_ntlm( const WCHAR *domain, const WCHAR *name, const WCHAR *pass, SECURITY_STATUS expect, ULONG req )
++{
++    SEC_WINNT_AUTH_IDENTITY_W identity = { (WCHAR *)name, wcslen( name ), (WCHAR *)domain, wcslen( domain ),
++                                           (WCHAR *)pass, wcslen( pass ), SEC_WINNT_AUTH_IDENTITY_UNICODE };
++    BYTE buffers[2][4096], message[16] = "hello", sig[64];
++    SecBuffer client_buf = { 0, SECBUFFER_TOKEN, buffers[0] }, server_buf = { 0, SECBUFFER_TOKEN, buffers[1] };
++    SecBufferDesc client_desc = { SECBUFFER_VERSION, 1, &client_buf }, server_desc = { SECBUFFER_VERSION, 1, &server_buf };
++    SecBuffer data[2] = { { sizeof(message), SECBUFFER_DATA, message }, { sizeof(sig), SECBUFFER_TOKEN, sig } };
++    SecBufferDesc data_desc = { SECBUFFER_VERSION, 2, data };
++    SecPkgContext_NamesW names = { NULL };
++    CredHandle client_cred, server_cred;
++    CtxtHandle client, server;
++    TOKEN_STATISTICS statistics;
++    SECURITY_STATUS status;
++    TimeStamp expiry;
++    WCHAR expected[256];
++    HANDLE token;
++    ULONG attrs, qop;
++    DWORD size;
++    BOOL ret;
++
++    status = AcquireCredentialsHandleW( NULL, (WCHAR *)L"NTLM", SECPKG_CRED_OUTBOUND, NULL, &identity, NULL, NULL, &client_cred, &expiry );
++    ok( !status, "got %#lx\n", status );
++    status = AcquireCredentialsHandleW( NULL, (WCHAR *)L"NTLM", SECPKG_CRED_INBOUND, NULL, NULL, NULL, NULL, &server_cred, &expiry );
++    ok( !status, "got %#lx\n", status );
++
++    client_buf.cbBuffer = sizeof(buffers[0]);
++    status = InitializeSecurityContextW( &client_cred, NULL, NULL, req, 0, SECURITY_NETWORK_DREP, NULL, 0, &client, &client_desc, &attrs, &expiry );
++    ok( status == SEC_I_CONTINUE_NEEDED, "got %#lx\n", status );
++    server_buf.cbBuffer = sizeof(buffers[1]);
++    status = AcceptSecurityContext( &server_cred, NULL, &client_desc, 0, SECURITY_NETWORK_DREP, &server, &server_desc, &attrs, &expiry );
++    ok( status == SEC_I_CONTINUE_NEEDED, "got %#lx\n", status );
++    client_buf.cbBuffer = sizeof(buffers[0]);
++    status = InitializeSecurityContextW( &client_cred, &client, NULL, req, 0, SECURITY_NETWORK_DREP, &server_desc, 0, &client, &client_desc, &attrs, &expiry );
++    ok( !status, "got %#lx\n", status );
++    server_buf.cbBuffer = sizeof(buffers[1]);
++    status = AcceptSecurityContext( &server_cred, &server, &client_desc, 0, SECURITY_NETWORK_DREP, &server, &server_desc, &attrs, &expiry );
++    ok( status == expect, "got %#lx\n", status );
++    if (!status)
++    {
++        status = QueryContextAttributesW( &server, SECPKG_ATTR_NAMES, &names );
++        ok( !status, "got %#lx\n", status );
++        swprintf( expected, ARRAY_SIZE(expected), L"%s\\%s", computer, name );
++        ok( !wcsicmp( names.sUserName, expected ), "got %s\n", debugstr_w(names.sUserName) );
++        FreeContextBuffer( names.sUserName );
++
++        /* both sides have the same key */
++        status = MakeSignature( &client, 0, &data_desc, 0 );
++        ok( !status, "got %#lx\n", status );
++        status = VerifySignature( &server, &data_desc, 0, &qop );
++        ok( !status, "got %#lx\n", status );
++
++        status = QuerySecurityContextToken( &server, &token );
++        ok( !status, "got %#lx\n", status );
++        ret = GetTokenInformation( token, TokenStatistics, &statistics, sizeof(statistics), &size );
++        ok( ret, "error %lu\n", GetLastError() );
++        check_token( token, TokenImpersonation, req & ISC_REQ_IDENTIFY ? SecurityIdentification : SecurityImpersonation,
++                     name, statistics.AuthenticationId );
++        CloseHandle( token );
++
++        status = ImpersonateSecurityContext( &server );
++        ok( !status, "got %#lx\n", status );
++        ret = OpenThreadToken( GetCurrentThread(), TOKEN_QUERY, TRUE, &token );
++        ok( ret, "error %lu\n", GetLastError() );
++        check_token( token, TokenImpersonation, req & ISC_REQ_IDENTIFY ? SecurityIdentification : SecurityImpersonation,
++                     name, statistics.AuthenticationId );
++        CloseHandle( token );
++        status = RevertSecurityContext( &server );
++        ok( !status, "got %#lx\n", status );
++    }
++    DeleteSecurityContext( &client );
++    DeleteSecurityContext( &server );
++    FreeCredentialsHandle( &client_cred );
++    FreeCredentialsHandle( &server_cred );
++}
++
++static void test_known_sessions(void)
++{
++    SECURITY_LOGON_SESSION_DATA *data;
++    TOKEN_STATISTICS statistics;
++    HANDLE token;
++    NTSTATUS status;
++    DWORD size;
++
++    OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token );
++    GetTokenInformation( token, TokenStatistics, &statistics, sizeof(statistics), &size );
++    CloseHandle( token );
++    status = LsaGetLogonSessionData( &statistics.AuthenticationId, &data );
++    ok( !status, "got %#lx\n", status );
++    ok( data->LogonType == Interactive || data->LogonType == RemoteInteractive, "got %lu\n", data->LogonType );
++    ok( data->UserName.Length && data->LogonDomain.Length, "no names\n" );
++    ok( data->LogonTime.QuadPart, "no time\n" );
++    LsaFreeReturnBuffer( data );
++}
++
++/* what a program without rights gets to see */
++static void test_limited_user(void)
++{
++    SECURITY_LOGON_SESSION_DATA *data;
++    TOKEN_STATISTICS own;
++    struct logon logon;
++    HANDLE lsa, token;
++    NTSTATUS status;
++    ULONG count;
++    LUID *list;
++    DWORD size;
++    BOOL ret;
++
++    LsaConnectUntrusted( &lsa );
++    status = interactive_logon( lsa, get_package( lsa, "NTLM" ), Interactive, computer, user_name, password, FALSE, &logon );
++    ok( !status, "got %#lx\n", status );
++    OpenProcessToken( GetCurrentProcess(), TOKEN_QUERY, &token );
++    GetTokenInformation( token, TokenStatistics, &own, sizeof(own), &size );
++    CloseHandle( token );
++
++    ret = ImpersonateLoggedOnUser( logon.token );
++    ok( ret, "error %lu\n", GetLastError() );
++    status = LsaGetLogonSessionData( &logon.id, &data );
++    ok( !status, "got %#lx\n", status );
++    if (!status) LsaFreeReturnBuffer( data );
++    status = LsaGetLogonSessionData( &own.AuthenticationId, &data );
++    ok( status == STATUS_ACCESS_DENIED, "got %#lx\n", status );
++    status = LsaEnumerateLogonSessions( &count, &list );
++    ok( !status, "got %#lx\n", status );
++    ok( count >= 2, "got %lu\n", count );
++    LsaFreeReturnBuffer( list );
++    RevertToSelf();
++    free_logon( &logon );
++    LsaDeregisterLogonProcess( lsa );
++}
++
++START_TEST(logon)
++{
++    LOCALGROUP_MEMBERS_INFO_3 member = { (WCHAR *)admin_name };
++    WCHAR group[256];
++    DWORD size = ARRAY_SIZE(computer), ret, group_size = ARRAY_SIZE(group);
++    BYTE sid[SECURITY_MAX_SID_SIZE];
++    WCHAR domain[256];
++    DWORD domain_size = ARRAY_SIZE(domain), sid_size = sizeof(sid);
++    SID_NAME_USE use;
++
++    GetComputerNameW( computer, &size );
++    test_connection();
++    test_known_sessions();
++
++    ret = add_user( user_name );
++    if (ret == ERROR_ACCESS_DENIED)
++    {
++        skip( "not enough rights\n" );
++        return;
++    }
++    ok( !ret || ret == NERR_UserExists, "got %lu\n", ret );
++    ret = add_user( admin_name );
++    ok( !ret || ret == NERR_UserExists, "got %lu\n", ret );
++    CreateWellKnownSid( WinBuiltinAdministratorsSid, NULL, sid, &sid_size );
++    LookupAccountSidW( NULL, sid, group, &group_size, domain, &domain_size, &use );
++    ret = NetLocalGroupAddMembers( NULL, group, 3, (BYTE *)&member, 1 );
++    ok( !ret || ret == ERROR_MEMBER_IN_ALIAS, "got %lu\n", ret );
++
++    test_logon();
++    test_limited_user();
++    test_ntlm( computer, user_name, password, SEC_E_OK, ISC_REQ_CONFIDENTIALITY | ISC_REQ_INTEGRITY );
++    test_ntlm( computer, user_name, password, SEC_E_OK, ISC_REQ_INTEGRITY | ISC_REQ_IDENTIFY );
++    test_ntlm( L"", user_name, password, SEC_E_OK, ISC_REQ_CONFIDENTIALITY );
++    test_ntlm( L"UNKNOWN", user_name, password, SEC_E_OK, ISC_REQ_INTEGRITY );
++    test_ntlm( computer, admin_name, password, SEC_E_OK, ISC_REQ_CONFIDENTIALITY );
++    test_ntlm( computer, user_name, L"wrong", SEC_E_LOGON_DENIED, 0 );
++    test_ntlm( computer, user_name, L"", SEC_E_LOGON_DENIED, 0 );
++    test_ntlm( computer, L"wine_no_user", password, SEC_E_LOGON_DENIED, 0 );
++
++    NetUserDel( NULL, user_name );
++    NetUserDel( NULL, admin_name );
++}
+-- 
+2.43.0
+

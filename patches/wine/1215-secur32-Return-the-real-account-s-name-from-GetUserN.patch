@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 01:19:46 +0000
+Subject: [PATCH] secur32: Return the real account's name from GetUserNameEx().
+
+And use lower case names in whoami, with those of the services' accounts.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/secur32/secur32.c      | 96 ++++++++++++++++++++++++++++---------
+ programs/whoami/Makefile.in |  2 +-
+ programs/whoami/main.c      | 23 ++++++++-
+ 3 files changed, 96 insertions(+), 25 deletions(-)
+
+diff --git a/dlls/secur32/secur32.c b/dlls/secur32/secur32.c
+index e9a9d5df..f2d0976c 100644
+--- a/dlls/secur32/secur32.c
++++ b/dlls/secur32/secur32.c
+@@ -33,6 +33,8 @@
+ #include "ntsecapi.h"
+ #include "thunks.h"
+ #include "lmcons.h"
++#include "lmaccess.h"
++#include "lmapibuf.h"
+ 
+ #include "wine/list.h"
+ #include "wine/debug.h"
+@@ -1164,47 +1166,97 @@ BOOLEAN WINAPI GetUserNameExA(
+     return rc;
+ }
+ 
++static BOOL get_account( WCHAR *domain, DWORD domain_size, WCHAR *name, DWORD name_size, DWORD *rid )
++{
++    BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
++    TOKEN_USER *user = (TOKEN_USER *)buffer;
++    SID_NAME_USE use;
++    DWORD size;
++
++    if (!GetTokenInformation( GetCurrentThreadEffectiveToken(), TokenUser, buffer, sizeof(buffer), &size )) return FALSE;
++    *rid = *GetSidSubAuthority( user->User.Sid, *GetSidSubAuthorityCount( user->User.Sid ) - 1 );
++    return LookupAccountSidW( NULL, user->User.Sid, name, &name_size, domain, &domain_size, &use );
++}
++
++static BOOLEAN return_name( const WCHAR *name, WCHAR *buffer, ULONG *size )
++{
++    ULONG len = lstrlenW( name );
++
++    if (len < *size)
++    {
++        lstrcpyW( buffer, name );
++        *size = len;
++        return TRUE;
++    }
++    SetLastError( ERROR_MORE_DATA );
++    *size = len + 1;
++    return FALSE;
++}
++
+ BOOLEAN WINAPI GetUserNameExW(
+   EXTENDED_NAME_FORMAT NameFormat, LPWSTR lpNameBuffer, PULONG nSize)
+ {
++    WCHAR domain[DNLEN + 1], name[UNLEN + 1];
++    DWORD rid;
++
+     TRACE("(%s %p %p)\n", debugstr_NameFormat(NameFormat), lpNameBuffer, nSize);
+ 
+     switch (NameFormat)
+     {
+     case NameSamCompatible:
+         {
+-            WCHAR samname[UNLEN + 1 + MAX_COMPUTERNAME_LENGTH + 1];
+-            LPWSTR out;
++            WCHAR samname[DNLEN + 1 + UNLEN + 1];
++            HANDLE token = GetCurrentThreadEffectiveToken();
++            TOKEN_STATISTICS stats;
+             DWORD len;
+ 
+-            /* This assumes the current user is always a local account */
+-            len = MAX_COMPUTERNAME_LENGTH + 1;
+-            if (GetComputerNameW(samname, &len))
++            if (GetTokenInformation(token, TokenStatistics, &stats, sizeof(stats), &len) && !stats.AuthenticationId.HighPart &&
++                (stats.AuthenticationId.LowPart == 0x3e7 || stats.AuthenticationId.LowPart == 0x3e4))
+             {
+-                out = samname + lstrlenW(samname);
+-                *out++ = '\\';
+-                len = UNLEN + 1;
+-                if (GetUserNameW(out, &len))
+-                {
+-                    if (lstrlenW(samname) < *nSize)
+-                    {
+-                        lstrcpyW(lpNameBuffer, samname);
+-                        *nSize = lstrlenW(samname);
+-                        return TRUE;
+-                    }
+-
+-                    SetLastError(ERROR_MORE_DATA);
+-                    *nSize = lstrlenW(samname) + 1;
+-                }
++                /* the system and the network service are the computer for others */
++                lstrcpyW(samname, L"WORKGROUP\\");
++                len = MAX_COMPUTERNAME_LENGTH + 1;
++                if (!GetComputerNameW(samname + lstrlenW(samname), &len)) return FALSE;
++                lstrcatW(samname, L"$");
+             }
+-            return FALSE;
++            else
++            {
++                if (!get_account(domain, ARRAY_SIZE(domain), name, ARRAY_SIZE(name), &rid)) return FALSE;
++                lstrcpyW(samname, domain);
++                if (domain[0]) lstrcatW(samname, L"\\");
++                lstrcatW(samname, name);
++            }
++            return return_name(samname, lpNameBuffer, nSize);
+         }
+ 
+     case NameDisplay:
+         {
+             static const WCHAR wineusernameW[] = {'W','I','N','E','U','S','E','R','N','A','M','E',0};
+ 
+-            DWORD needed = GetEnvironmentVariableW(wineusernameW, NULL, 0);
++            WCHAR computer[MAX_COMPUTERNAME_LENGTH + 1], full_name[256] = L"";
++            DWORD needed, len = ARRAY_SIZE(computer);
++            USER_INFO_10 *info;
++
++            if (!get_account(domain, ARRAY_SIZE(domain), name, ARRAY_SIZE(name), &rid)) return FALSE;
++            if (!GetComputerNameW(computer, &len) || lstrcmpiW(domain, computer))
++            {
++                SetLastError(ERROR_NONE_MAPPED);
++                return FALSE;
++            }
++            if (!NetUserGetInfo(NULL, name, 10, (BYTE **)&info))
++            {
++                if (info->usri10_full_name) lstrcpynW(full_name, info->usri10_full_name, ARRAY_SIZE(full_name));
++                NetApiBufferFree(info);
++            }
++            if (full_name[0]) return return_name(full_name, lpNameBuffer, nSize);
++
++            /* only the user of the host has another name there */
++            needed = GetEnvironmentVariableW(wineusernameW, NULL, 0);
++            if (!needed || rid != 1000)
++            {
++                SetLastError(ERROR_NONE_MAPPED);
++                return FALSE;
++            }
+             if (*nSize < needed) {
+                 *nSize = needed;
+                 SetLastError(ERROR_MORE_DATA);
+diff --git a/programs/whoami/Makefile.in b/programs/whoami/Makefile.in
+index 8ca8fd02..1a4ea0ca 100644
+--- a/programs/whoami/Makefile.in
++++ b/programs/whoami/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = whoami.exe
+-IMPORTS   = secur32 advapi32
++IMPORTS   = secur32 user32 advapi32
+ 
+ EXTRADLLFLAGS = -mconsole -municode
+ 
+diff --git a/programs/whoami/main.c b/programs/whoami/main.c
+index 53d019d5..7947649f 100644
+--- a/programs/whoami/main.c
++++ b/programs/whoami/main.c
+@@ -49,6 +49,25 @@ static WCHAR *get_user_name(EXTENDED_NAME_FORMAT name_format)
+     return ret;
+ }
+ 
++static SID *get_process_sid(void);
++
++/* unlike GetUserNameEx() this knows the names of the accounts of services */
++static WCHAR *get_account_name(void)
++{
++    WCHAR account[256], domain[256], *ret;
++    DWORD account_size = ARRAY_SIZE(account), domain_size = ARRAY_SIZE(domain);
++    SID_NAME_USE use;
++    SID *sid;
++    BOOL found;
++
++    if (!(sid = get_process_sid())) return NULL;
++    found = LookupAccountSidW(NULL, sid, account, &account_size, domain, &domain_size, &use);
++    free(sid);
++    if (!found || !(ret = malloc((wcslen(domain) + wcslen(account) + 2) * sizeof(WCHAR)))) return NULL;
++    swprintf(ret, wcslen(domain) + wcslen(account) + 2, L"%s\\%s", domain, account);
++    return CharLowerW(ret);
++}
++
+ static void *get_token(TOKEN_INFORMATION_CLASS token_type)
+ {
+     HANDLE token_handle;
+@@ -141,7 +160,7 @@ static int simple(EXTENDED_NAME_FORMAT name_format)
+ {
+     WCHAR *name;
+ 
+-    name = get_user_name(name_format);
++    name = name_format == NameSamCompatible ? get_account_name() : get_user_name(name_format);
+     if (!name)
+     {
+         if (name_format == NameSamCompatible)
+@@ -236,7 +255,7 @@ static int user(enum table_format format, BOOL no_header)
+     WCHAR *name, *sid_string;
+     PSID sid;
+ 
+-    name = get_user_name(NameSamCompatible);
++    name = get_account_name();
+     sid = get_process_sid();
+     if (!name || !sid || !ConvertSidToStringSidW(sid, &sid_string))
+     {
+-- 
+2.43.0
+

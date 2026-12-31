@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 01:05:30 +0000
+Subject: [PATCH] server: Keep a list of logon sessions.
+
+They exist as long as one of their tokens. A token that is only good for
+identification can't be used to start a process.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ server/process.c    |  6 ++++
+ server/protocol.def | 13 +++++++
+ server/security.h   |  1 +
+ server/token.c      | 84 +++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 104 insertions(+)
+
+diff --git a/server/process.c b/server/process.c
+index 88075915..09568a68 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -1429,6 +1429,12 @@ DECL_HANDLER(new_process)
+         close( socket_fd );
+         goto done;
+     }
++    if (token && !token_can_run_process( token ))
++    {
++        set_error( STATUS_BAD_IMPERSONATION_LEVEL );
++        close( socket_fd );
++        goto done;
++    }
+     if (req->debug && !(debug_obj = get_debug_obj( current->process, req->debug, DEBUG_PROCESS_ASSIGN )))
+     {
+         close( socket_fd );
+diff --git a/server/protocol.def b/server/protocol.def
+index 2ee7d9a6..e621a776 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -5456,3 +5456,16 @@ enum fsync_type
+     struct luid  auth_id;       /* id of the logon session */
+     int            restricted;    /* have groups or privileges been taken out? */
+ @END
++
++
++/* Get data about a logon session */
++@REQ(get_logon_session)
++    struct luid  id;            /* id of the session, or zero */
++    unsigned int index;         /* and its number, if there's no id */
++@REPLY
++    struct luid  id;
++    timeout_t    time;          /* time of the logon */
++    unsigned int session_id;    /* terminal session */
++    unsigned int type;          /* SECURITY_LOGON_TYPE */
++    VARARG(user,sid);           /* user, if it isn't secret */
++@END
+diff --git a/server/security.h b/server/security.h
+index 8839c371..77a8525e 100644
+--- a/server/security.h
++++ b/server/security.h
+@@ -70,6 +70,7 @@ extern struct token *get_token_obj( struct process *process, obj_handle_t handle
+ extern struct token *get_system_token(void);
+ extern int token_is_service_account( const struct token *token );
+ extern int token_is_system( const struct token *token );
++extern int token_can_run_process( const struct token *token );
+ extern struct token *token_create_admin( unsigned primary, int impersonation_level, int elevation, unsigned int session_id );
+ extern int token_assign_label( struct token *token, const struct sid *label );
+ extern struct token *token_duplicate( struct token *src_token, unsigned primary,
+diff --git a/server/token.c b/server/token.c
+index 4b2517ca..57e1b013 100644
+--- a/server/token.c
++++ b/server/token.c
+@@ -38,6 +38,7 @@
+ #include "windef.h"
+ #include "winternl.h"
+ 
++#include "file.h"
+ #include "handle.h"
+ #include "thread.h"
+ #include "process.h"
+@@ -117,9 +118,11 @@ struct type_descr token_type =
+ struct token
+ {
+     struct object  obj;             /* object header */
++    struct list    entry;           /* in the list of all tokens */
+     struct luid    token_id;        /* system-unique id of token */
+     struct luid    modified_id;     /* new id allocated every time token is modified */
+     struct luid    auth_id;         /* id of the logon session */
++    timeout_t      logon_time;      /* and its start */
+     struct list    privileges;      /* privileges available to the token */
+     struct list    groups;          /* groups that the user of this token belongs to (sid_and_attributes) */
+     struct sid    *user;            /* SID of user this token represents */
+@@ -147,6 +150,8 @@ struct token
+ /* the logon session of the user who started all this */
+ static const struct luid user_logon_id = { 0x10000, 0 };
+ 
++static struct list tokens = LIST_INIT( tokens );
++
+ struct privilege
+ {
+     struct list entry;
+@@ -592,6 +597,7 @@ static void token_destroy( struct object *obj )
+     assert( obj->ops == &token_ops );
+     token = (struct token *)obj;
+ 
++    list_remove( &token->entry );
+     free( token->user );
+     free( token->owner );
+     free( token->primary_group );
+@@ -644,6 +650,7 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
+     {
+         unsigned int i;
+ 
++        list_add_tail( &tokens, &token->entry );
+         allocate_luid( &token->token_id );
+         if (modified_id)
+             token->modified_id = *modified_id;
+@@ -657,6 +664,7 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
+         token->no_all_packages = 0;
+         token->container = NULL;
+         token->auth_id = user_logon_id;
++        token->logon_time = server_start_time;
+         token->linked = NULL;
+         token->restricted = 0;
+         token->objects = NULL;
+@@ -847,6 +855,7 @@ struct token *token_duplicate( struct token *src_token, unsigned primary,
+ 
+     token->integrity = src_token->integrity;
+     token->auth_id = src_token->auth_id;
++    token->logon_time = src_token->logon_time;
+     token->restricted = src_token->restricted;
+     if (src_token->linked) token->linked = (struct token *)grab_object( src_token->linked );
+     if ((src_token->container && !copy_container( token, src_token )) || !copy_package( token, src_token ))
+@@ -1615,6 +1624,7 @@ DECL_HANDLER(create_token)
+     if (token)
+     {
+         token->auth_id = req->token_id;
++        token->logon_time = current_time;
+         if (label)  /* that's a logon */
+         {
+             token->elevation = get_elevation_type( token );
+@@ -2299,3 +2309,77 @@ DECL_HANDLER(create_linked_token)
+         release_object( token );
+     }
+ }
++
++
++/* a token that a thread may only show can't get a process either */
++int token_can_run_process( const struct token *token )
++{
++    return token->primary || token->impersonation_level >= SecurityImpersonation;
++}
++
++static struct token *find_logon_session( struct luid id )
++{
++    struct token *token, *found = NULL;
++
++    LIST_FOR_EACH_ENTRY( token, &tokens, struct token, entry )
++    {
++        if (token->auth_id.low_part != id.low_part || token->auth_id.high_part != id.high_part) continue;
++        if (!token->restricted && !token->container) return token;
++        if (!found) found = token;
++    }
++    return found;
++}
++
++/* get what is known about a logon session, which exists as long as one of its tokens */
++DECL_HANDLER(get_logon_session)
++{
++    static const struct { struct sid sid; unsigned int type; } types[] =
++    {
++        { { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_TERMINAL_SERVER_RID } }, 10 /* RemoteInteractive */ },
++        { { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_INTERACTIVE_RID } }, 2 /* Interactive */ },
++        { { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_NETWORK_RID } }, 3 /* Network */ },
++        { { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_BATCH_RID } }, 4 /* Batch */ },
++        { { SID_REVISION, 1, SECURITY_NT_AUTHORITY, { SECURITY_SERVICE_RID } }, 5 /* Service */ },
++    };
++    struct token *token = NULL, *ptr, *own = thread_get_impersonation_token( current );
++    unsigned int i, index = req->index;
++
++    if (req->id.low_part || req->id.high_part) token = find_logon_session( req->id );
++    else
++    {
++        LIST_FOR_EACH_ENTRY( ptr, &tokens, struct token, entry )
++        {
++            if (find_logon_session( ptr->auth_id ) != ptr || index--) continue;
++            token = ptr;
++            break;
++        }
++        if (!token)
++        {
++            set_error( STATUS_NO_MORE_ENTRIES );
++            return;
++        }
++    }
++    if (!token)
++    {
++        set_error( STATUS_NO_SUCH_LOGON_SESSION );
++        return;
++    }
++    reply->id = token->auth_id;
++    if (!own || ((own->auth_id.low_part != token->auth_id.low_part || own->auth_id.high_part != token->auth_id.high_part) &&
++                 !token_sid_present( own, &builtin_admins_sid, FALSE ) && !token_sid_present( own, &local_system_sid, FALSE )))
++    {
++        /* the numbers of all are no secret */
++        if (req->id.low_part || req->id.high_part) set_error( STATUS_ACCESS_DENIED );
++        return;
++    }
++    reply->time = token->logon_time;
++    reply->session_id = token->session_id;
++    reply->type = 0;  /* UndefinedLogonType */
++    for (i = 0; i < ARRAY_SIZE(types); i++)
++    {
++        if (!token_sid_present( token, &types[i].sid, FALSE )) continue;
++        reply->type = types[i].type;
++        break;
++    }
++    set_reply_data( token->user, min( sid_len( token->user ), get_reply_max_size() ));
++}
+-- 
+2.43.0
+
