@@ -1,0 +1,1367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 23:59:54 +0000
+Subject: [PATCH] magnification: Implement the magnifier control.
+
+The control shows a part of the screen, magnified, rotated and with other
+colors, without itself and without the windows that the program excludes.
+Programs that only want the image (WebRTC's way to capture a screen without
+some windows) get it through their scaling callback.
+
+The whole screen can't be magnified: these functions fail for everything
+but the identity.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac                             |   1 +
+ dlls/magnification/Makefile.in           |   2 +
+ dlls/magnification/magnification.spec    |  36 +-
+ dlls/magnification/main.c                | 738 ++++++++++++++++++++++-
+ dlls/magnification/tests/Makefile.in     |   5 +
+ dlls/magnification/tests/magnification.c | 388 ++++++++++++
+ include/Makefile.in                      |   1 +
+ include/magnification.h                  |  85 +++
+ 8 files changed, 1237 insertions(+), 19 deletions(-)
+ create mode 100644 dlls/magnification/tests/Makefile.in
+ create mode 100644 dlls/magnification/tests/magnification.c
+ create mode 100644 include/magnification.h
+
+diff --git a/configure.ac b/configure.ac
+index 73fbf519..7bdfbf42 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2975,6 +2975,7 @@ WINE_CONFIG_MAKEFILE(dlls/lz32)
+ WINE_CONFIG_MAKEFILE(dlls/lz32/tests)
+ WINE_CONFIG_MAKEFILE(dlls/lzexpand.dll16)
+ WINE_CONFIG_MAKEFILE(dlls/magnification)
++WINE_CONFIG_MAKEFILE(dlls/magnification/tests)
+ WINE_CONFIG_MAKEFILE(dlls/mapi32)
+ WINE_CONFIG_MAKEFILE(dlls/mapi32/tests)
+ WINE_CONFIG_MAKEFILE(dlls/mapistub)
+diff --git a/dlls/magnification/Makefile.in b/dlls/magnification/Makefile.in
+index c557e688..7437aecc 100644
+--- a/dlls/magnification/Makefile.in
++++ b/dlls/magnification/Makefile.in
+@@ -1,4 +1,6 @@
+ MODULE    = magnification.dll
++IMPORTLIB = magnification
++IMPORTS   = user32 gdi32 advapi32
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+diff --git a/dlls/magnification/magnification.spec b/dlls/magnification/magnification.spec
+index 79fcc76a..28ac89c3 100644
+--- a/dlls/magnification/magnification.spec
++++ b/dlls/magnification/magnification.spec
+@@ -1,21 +1,21 @@
+ @ stub MagSetFullscreenUseBitmapSmoothing
+ @ stub MagSetLensUseBitmapSmoothing
+-@ stub MagGetColorEffect
+-@ stub MagGetFullscreenColorEffect
+-@ stub MagGetFullscreenTransform
+-@ stub MagGetImageScalingCallback
+-@ stub MagGetInputTransform
+-@ stub MagGetWindowFilterList
+-@ stub MagGetWindowSource
+-@ stub MagGetWindowTransform
+-@ stub MagInitialize
+-@ stub MagSetColorEffect
+-@ stub MagSetFullscreenColorEffect
+-@ stub MagSetFullscreenTransform
+-@ stub MagSetImageScalingCallback
+-@ stub MagSetInputTransform
+-@ stub MagSetWindowFilterList
+-@ stub MagSetWindowSource
+-@ stub MagSetWindowTransform
+-@ stub MagShowSystemCursor
++@ stdcall MagGetColorEffect(long ptr)
++@ stdcall MagGetFullscreenColorEffect(ptr)
++@ stdcall MagGetFullscreenTransform(ptr ptr ptr)
++@ stdcall MagGetImageScalingCallback(long)
++@ stdcall MagGetInputTransform(ptr ptr ptr)
++@ stdcall MagGetWindowFilterList(long ptr long ptr)
++@ stdcall MagGetWindowSource(long ptr)
++@ stdcall MagGetWindowTransform(long ptr)
++@ stdcall MagInitialize()
++@ stdcall MagSetColorEffect(long ptr)
++@ stdcall MagSetFullscreenColorEffect(ptr)
++@ stdcall MagSetFullscreenTransform(float long long)
++@ stdcall MagSetImageScalingCallback(long ptr)
++@ stdcall MagSetInputTransform(long ptr ptr)
++@ stdcall MagSetWindowFilterList(long long long ptr)
++@ stdcall MagSetWindowSource(long int128)
++@ stdcall MagSetWindowTransform(long ptr)
++@ stdcall MagShowSystemCursor(long)
+ @ stdcall MagUninitialize()
+diff --git a/dlls/magnification/main.c b/dlls/magnification/main.c
+index 2bd7c8eb..d9dd349b 100644
+--- a/dlls/magnification/main.c
++++ b/dlls/magnification/main.c
+@@ -1,5 +1,8 @@
+ /*
++ * Magnification API
++ *
+  * Copyright 2025 Louis Lenders
++ * Copyright 2026 the LSW authors
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -16,12 +19,745 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "winternl.h"
++#include "initguid.h"
++#include "magnification.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(magnification);
+ 
++/* state of a magnifier control */
++struct magnifier
++{
++    RECT                    source;
++    MAGTRANSFORM            transform;
++    MAGCOLOREFFECT          effect;
++    BOOL                    has_effect;
++    MagImageScalingCallback callback;
++    HWND                   *filter;
++    int                     filter_count;
++};
++
++/* a top-down bitmap with 32 bits per pixel that is selected into a memory DC */
++struct image
++{
++    HDC     hdc;
++    HBITMAP bitmap, old;
++    DWORD  *bits;
++    int     width, height;
++};
++
++static const MAGCOLOREFFECT identity_effect =
++{{
++    { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f },
++    { 0.0f, 1.0f, 0.0f, 0.0f, 0.0f },
++    { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f },
++    { 0.0f, 0.0f, 0.0f, 1.0f, 0.0f },
++    { 0.0f, 0.0f, 0.0f, 0.0f, 1.0f }
++}};
++
++static const MAGCOLOREFFECT invert_effect =
++{{
++    { -1.0f, 0.0f, 0.0f, 0.0f, 0.0f },
++    { 0.0f, -1.0f, 0.0f, 0.0f, 0.0f },
++    { 0.0f, 0.0f, -1.0f, 0.0f, 0.0f },
++    { 0.0f, 0.0f, 0.0f, 1.0f, 0.0f },
++    { 1.0f, 1.0f, 1.0f, 0.0f, 1.0f }
++}};
++
++static const MAGTRANSFORM identity_transform =
++{{
++    { 1.0f, 0.0f, 0.0f },
++    { 0.0f, 1.0f, 0.0f },
++    { 0.0f, 0.0f, 1.0f }
++}};
++
++static const WCHAR magnifier_prop[] = L"__wine_magnifier";
++
++static HINSTANCE instance;
++static LONG init_count;
++
++static CRITICAL_SECTION magnifier_cs;
++static CRITICAL_SECTION_DEBUG magnifier_cs_debug =
++{
++    0, 0, &magnifier_cs,
++    { &magnifier_cs_debug.ProcessLocksList, &magnifier_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": magnifier_cs") }
++};
++static CRITICAL_SECTION magnifier_cs = { &magnifier_cs_debug, -1, 0, 0, 0, 0 };
++
++/* returns the state with the lock held */
++static struct magnifier *get_magnifier( HWND hwnd )
++{
++    struct magnifier *mag;
++    DWORD pid;
++
++    if (!GetWindowThreadProcessId( hwnd, &pid )) return NULL;
++    EnterCriticalSection( &magnifier_cs );
++    if (pid == GetCurrentProcessId() && (mag = GetPropW( hwnd, magnifier_prop ))) return mag;
++    LeaveCriticalSection( &magnifier_cs );
++    SetLastError( ERROR_INVALID_WINDOW_HANDLE );
++    return NULL;
++}
++
++static void release_magnifier(void)
++{
++    LeaveCriticalSection( &magnifier_cs );
++}
++
++static BOOL check_ptr( const void *ptr )
++{
++    if (!ptr) SetLastError( ERROR_INVALID_PARAMETER );
++    return ptr != NULL;
++}
++
++static BOOL check_init(void)
++{
++    if (!init_count) SetLastError( ERROR_NOT_READY );
++    return init_count > 0;
++}
++
++static BOOL create_image( struct image *image, int width, int height )
++{
++    BITMAPINFO info = {{ sizeof(info.bmiHeader) }};
++
++    info.bmiHeader.biWidth = width;
++    info.bmiHeader.biHeight = -height;
++    info.bmiHeader.biPlanes = 1;
++    info.bmiHeader.biBitCount = 32;
++
++    image->width = width;
++    image->height = height;
++    if (!(image->hdc = CreateCompatibleDC( 0 ))) return FALSE;
++    if (!(image->bitmap = CreateDIBSection( 0, &info, DIB_RGB_COLORS, (void **)&image->bits, NULL, 0 )))
++    {
++        DeleteDC( image->hdc );
++        return FALSE;
++    }
++    image->old = SelectObject( image->hdc, image->bitmap );
++    return TRUE;
++}
++
++static void destroy_image( struct image *image )
++{
++    SelectObject( image->hdc, image->old );
++    DeleteObject( image->bitmap );
++    DeleteDC( image->hdc );
++}
++
++static BOOL is_excluded( HWND hwnd, const HWND *list, int count )
++{
++    while (count--) if (list[count] == hwnd) return TRUE;
++    return FALSE;
++}
++
++/* get the part of the screen that a window covers, or an empty region */
++static HRGN get_covered_region( HWND hwnd, const RECT *source )
++{
++    RECT rect, area;
++    HRGN rgn, area_rgn;
++
++    if (!IsWindowVisible( hwnd ) || IsIconic( hwnd ) || !GetWindowRect( hwnd, &rect ) ||
++        !IntersectRect( &area, &rect, source )) return 0;
++
++    rgn = CreateRectRgn( 0, 0, 0, 0 );
++    if (GetWindowRgn( hwnd, rgn ) == ERROR) SetRectRgn( rgn, 0, 0, rect.right - rect.left, rect.bottom - rect.top );
++    OffsetRgn( rgn, rect.left, rect.top );
++    area_rgn = CreateRectRgnIndirect( &area );
++    CombineRgn( rgn, rgn, area_rgn, RGN_AND );
++    DeleteObject( area_rgn );
++    OffsetRgn( rgn, -source->left, -source->top );
++    return rgn;
++}
++
++/* copy a part of the screen, but show what is behind the excluded windows */
++static BOOL capture_screen( struct image *image, const RECT *source, const HWND *excluded, int count )
++{
++    HRGN hidden, rgn;
++    HWND hwnd;
++    RECT rect;
++    HDC hdc;
++    BOOL ret;
++    int i;
++
++    if (!(hdc = GetDC( 0 ))) return FALSE;
++    ret = BitBlt( image->hdc, 0, 0, image->width, image->height, hdc, source->left, source->top, SRCCOPY );
++    ReleaseDC( 0, hdc );
++    if (!ret) return FALSE;
++
++    hidden = CreateRectRgn( 0, 0, 0, 0 );
++    for (i = 0; i < count; i++)
++    {
++        if (!(rgn = get_covered_region( excluded[i], source ))) continue;
++        CombineRgn( hidden, hidden, rgn, RGN_OR );
++        DeleteObject( rgn );
++    }
++
++    if (GetRgnBox( hidden, &rect ) != NULLREGION)
++    {
++        SelectClipRgn( image->hdc, hidden );
++        PatBlt( image->hdc, 0, 0, image->width, image->height, BLACKNESS );
++        SetWindowOrgEx( image->hdc, source->left, source->top, NULL );
++        PaintDesktop( image->hdc );
++        SetWindowOrgEx( image->hdc, 0, 0, NULL );
++
++        for (hwnd = GetWindow( GetTopWindow( 0 ), GW_HWNDLAST ); hwnd; hwnd = GetWindow( hwnd, GW_HWNDPREV ))
++        {
++            if (is_excluded( hwnd, excluded, count )) continue;
++            if (!(rgn = get_covered_region( hwnd, source ))) continue;
++            if (CombineRgn( rgn, rgn, hidden, RGN_AND ) != NULLREGION && GetWindowRect( hwnd, &rect ) &&
++                (hdc = GetWindowDC( hwnd )))
++            {
++                SelectClipRgn( image->hdc, rgn );
++                BitBlt( image->hdc, rect.left - source->left, rect.top - source->top,
++                        rect.right - rect.left, rect.bottom - rect.top, hdc, 0, 0, SRCCOPY );
++                ReleaseDC( hwnd, hdc );
++            }
++            DeleteObject( rgn );
++        }
++        SelectClipRgn( image->hdc, 0 );
++    }
++    DeleteObject( hidden );
++    GdiFlush();
++    return TRUE;
++}
++
++static void draw_cursor( struct image *image, const RECT *source )
++{
++    CURSORINFO cursor = { sizeof(cursor) };
++    ICONINFO info;
++
++    if (!GetCursorInfo( &cursor ) || !(cursor.flags & CURSOR_SHOWING)) return;
++    if (!PtInRect( source, cursor.ptScreenPos ) || !GetIconInfo( cursor.hCursor, &info )) return;
++    DrawIconEx( image->hdc, cursor.ptScreenPos.x - source->left - info.xHotspot,
++                cursor.ptScreenPos.y - source->top - info.yHotspot, cursor.hCursor, 0, 0, 0, NULL, DI_NORMAL );
++    GdiFlush();
++    if (info.hbmColor) DeleteObject( info.hbmColor );
++    DeleteObject( info.hbmMask );
++}
++
++/* vectors are rows, as in the color matrix */
++static void transform_image( struct image *dst, const struct image *src, const MAGTRANSFORM *transform )
++{
++    const float (*v)[3] = transform->v;
++    float det = v[0][0] * v[1][1] - v[0][1] * v[1][0];
++    int x, y;
++
++    if (!det) return;
++    for (y = 0; y < dst->height; y++)
++    {
++        DWORD *bits = dst->bits + y * dst->width;
++
++        for (x = 0; x < dst->width; x++)
++        {
++            float dx = x + 0.5f - v[2][0], dy = y + 0.5f - v[2][1];
++            float sx = (dx * v[1][1] - dy * v[1][0]) / det, sy = (dy * v[0][0] - dx * v[0][1]) / det;
++
++            if (sx >= 0 && sy >= 0 && sx < src->width && sy < src->height)
++                bits[x] = src->bits[(int)sy * src->width + (int)sx];
++        }
++    }
++}
++
++static BYTE clamp_color( float val )
++{
++    if (val <= 0.0f) return 0;
++    if (val >= 255.0f) return 255;
++    return val + 0.5f;
++}
++
++static void apply_effect( struct image *image, const MAGCOLOREFFECT *effect )
++{
++    const float (*m)[5] = effect->transform;
++    int i;
++
++    for (i = 0; i < image->width * image->height; i++)
++    {
++        float r = GetBValue( image->bits[i] ), g = GetGValue( image->bits[i] ), b = GetRValue( image->bits[i] );
++        BYTE c[3];
++        int j;
++
++        for (j = 0; j < 3; j++)
++            c[j] = clamp_color( r * m[0][j] + g * m[1][j] + b * m[2][j] + 255.0f * (m[3][j] + m[4][j]) );
++        image->bits[i] = RGB( c[2], c[1], c[0] );
++    }
++}
++
++/* let the application filter the image */
++static void call_callback( HWND hwnd, MagImageScalingCallback callback, struct image *image, const RECT *source )
++{
++    MAGIMAGEHEADER header;
++    DWORD *copy;
++    RECT rect;
++    HRGN rgn;
++
++    header.width  = image->width;
++    header.height = image->height;
++    header.format = GUID_WICPixelFormat32bppRGBA;
++    header.stride = image->width * 4;
++    header.offset = 0;
++    header.cbSize = (SIZE_T)header.stride * header.height;
++
++    if (!(copy = malloc( header.cbSize ))) return;
++    memcpy( copy, image->bits, header.cbSize );
++    SetRect( &rect, 0, 0, image->width, image->height );
++    rgn = CreateRectRgnIndirect( &rect );
++    if (!callback( hwnd, copy, header, image->bits, header, rect, rect, rgn ))
++        memcpy( image->bits, copy, header.cbSize );
++    DeleteObject( rgn );
++    free( copy );
++}
++
++/* get the unmagnified contents of a magnifier */
++static BOOL get_source_image( HWND hwnd, struct image *image, struct magnifier *state )
++{
++    struct magnifier *mag;
++    HWND *excluded;
++    int count;
++    BOOL ret;
++
++    if (!(mag = get_magnifier( hwnd ))) return FALSE;
++    *state = *mag;
++    count = mag->filter_count + 1;
++    if ((excluded = malloc( count * sizeof(*excluded) )))
++        memcpy( excluded + 1, mag->filter, mag->filter_count * sizeof(*excluded) );
++    release_magnifier();
++    state->filter = NULL;
++    state->filter_count = 0;
++
++    if (!excluded) return FALSE;
++    excluded[0] = GetAncestor( hwnd, GA_ROOT );
++
++    if ((ret = !IsRectEmpty( &state->source ) &&
++         create_image( image, state->source.right - state->source.left, state->source.bottom - state->source.top )))
++    {
++        if (capture_screen( image, &state->source, excluded, count ))
++        {
++            if (state->callback) call_callback( hwnd, state->callback, image, &state->source );
++        }
++        else
++        {
++            destroy_image( image );
++            ret = FALSE;
++        }
++    }
++    free( excluded );
++    return ret;
++}
++
++static void paint_magnifier( HWND hwnd, HDC hdc )
++{
++    DWORD style = GetWindowLongW( hwnd, GWL_STYLE );
++    struct magnifier state;
++    struct image src, dst;
++    RECT rect;
++
++    GetClientRect( hwnd, &rect );
++    if (IsRectEmpty( &rect ) || !create_image( &dst, rect.right, rect.bottom )) return;
++    PatBlt( dst.hdc, 0, 0, dst.width, dst.height, BLACKNESS );
++    GdiFlush();
++
++    if (get_source_image( hwnd, &src, &state ))
++    {
++        if (style & MS_SHOWMAGNIFIEDCURSOR) draw_cursor( &src, &state.source );
++        transform_image( &dst, &src, &state.transform );
++        destroy_image( &src );
++        if (state.has_effect) apply_effect( &dst, &state.effect );
++        else if (style & MS_INVERTCOLORS) apply_effect( &dst, &invert_effect );
++    }
++    BitBlt( hdc, 0, 0, dst.width, dst.height, dst.hdc, 0, 0, SRCCOPY );
++    destroy_image( &dst );
++}
++
++static LRESULT CALLBACK magnifier_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    struct magnifier *mag;
++    PAINTSTRUCT ps;
++    HDC hdc;
++
++    switch (msg)
++    {
++    case WM_NCCREATE:
++        if (!(mag = calloc( 1, sizeof(*mag) ))) return FALSE;
++        mag->transform = identity_transform;
++        if (!SetPropW( hwnd, magnifier_prop, mag ))
++        {
++            free( mag );
++            return FALSE;
++        }
++        if (((const CREATESTRUCTW *)lparam)->style & MS_CLIPAROUNDCURSOR)
++            FIXME( "MS_CLIPAROUNDCURSOR isn't supported\n" );
++        break;
++
++    case WM_NCDESTROY:
++        if ((mag = get_magnifier( hwnd )))
++        {
++            RemovePropW( hwnd, magnifier_prop );
++            free( mag->filter );
++            free( mag );
++            release_magnifier();
++        }
++        break;
++
++    case WM_ERASEBKGND:
++        return TRUE;
++
++    case WM_PRINTCLIENT:
++        paint_magnifier( hwnd, (HDC)wparam );
++        return 0;
++
++    case WM_PAINT:
++        if (!(hdc = BeginPaint( hwnd, &ps ))) return 0;
++        paint_magnifier( hwnd, hdc );
++        EndPaint( hwnd, &ps );
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
++{
++    if (reason == DLL_PROCESS_ATTACH)
++    {
++        instance = inst;
++        DisableThreadLibraryCalls( inst );
++    }
++    return TRUE;
++}
++
++/***********************************************************************
++ *           MagInitialize  (magnification.@)
++ */
++BOOL WINAPI MagInitialize(void)
++{
++    WNDCLASSW class =
++    {
++        .style         = CS_GLOBALCLASS | CS_HREDRAW | CS_VREDRAW,
++        .lpfnWndProc   = magnifier_proc,
++        .hInstance     = instance,
++        .hCursor       = LoadCursorW( 0, (const WCHAR *)IDC_ARROW ),
++        .lpszClassName = WC_MAGNIFIERW
++    };
++    BOOL ret = TRUE;
++
++    TRACE( "\n" );
++
++    EnterCriticalSection( &magnifier_cs );
++    if (init_count || (ret = RegisterClassW( &class )) || (ret = GetLastError() == ERROR_CLASS_ALREADY_EXISTS))
++        init_count++;
++    LeaveCriticalSection( &magnifier_cs );
++    return ret;
++}
++
++/***********************************************************************
++ *           MagUninitialize  (magnification.@)
++ */
+ BOOL WINAPI MagUninitialize(void)
+ {
+-    FIXME("stub!\n");
++    BOOL ret;
++
++    TRACE( "\n" );
++
++    EnterCriticalSection( &magnifier_cs );
++    /* the class can't be removed as long as there are windows; it's kept then */
++    if ((ret = check_init()) && !--init_count) UnregisterClassW( WC_MAGNIFIERW, instance );
++    LeaveCriticalSection( &magnifier_cs );
++    return ret;
++}
++
++/***********************************************************************
++ *           MagSetWindowSource  (magnification.@)
++ */
++BOOL WINAPI MagSetWindowSource( HWND hwnd, RECT rect )
++{
++    struct magnifier *mag, state;
++    BOOL callback;
++    struct image image;
++
++    TRACE( "%p, %s\n", hwnd, wine_dbgstr_rect( &rect ));
++
++    if (!(mag = get_magnifier( hwnd ))) return FALSE;
++    mag->source = rect;
++    callback = mag->callback != NULL;
++    release_magnifier();
++
++    /* programs that only want the image expect it before the function returns, the window can be hidden */
++    if (callback && !IsWindowVisible( hwnd ) && get_source_image( hwnd, &image, &state )) destroy_image( &image );
++    return RedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_UPDATENOW );
++}
++
++/***********************************************************************
++ *           MagGetWindowSource  (magnification.@)
++ */
++BOOL WINAPI MagGetWindowSource( HWND hwnd, RECT *rect )
++{
++    struct magnifier *mag;
++
++    TRACE( "%p, %p\n", hwnd, rect );
++
++    if (!check_ptr( rect ) || !(mag = get_magnifier( hwnd ))) return FALSE;
++    *rect = mag->source;
++    release_magnifier();
++    return TRUE;
++}
++
++/***********************************************************************
++ *           MagSetWindowTransform  (magnification.@)
++ */
++BOOL WINAPI MagSetWindowTransform( HWND hwnd, MAGTRANSFORM *transform )
++{
++    struct magnifier *mag;
++
++    TRACE( "%p, %p\n", hwnd, transform );
++
++    if (!check_ptr( transform ) || !(mag = get_magnifier( hwnd ))) return FALSE;
++    mag->transform = *transform;
++    release_magnifier();
++    return InvalidateRect( hwnd, NULL, FALSE );
++}
++
++/***********************************************************************
++ *           MagGetWindowTransform  (magnification.@)
++ */
++BOOL WINAPI MagGetWindowTransform( HWND hwnd, MAGTRANSFORM *transform )
++{
++    struct magnifier *mag;
++
++    TRACE( "%p, %p\n", hwnd, transform );
++
++    if (!check_ptr( transform ) || !(mag = get_magnifier( hwnd ))) return FALSE;
++    *transform = mag->transform;
++    release_magnifier();
++    return TRUE;
++}
++
++/***********************************************************************
++ *           MagSetWindowFilterList  (magnification.@)
++ */
++BOOL WINAPI MagSetWindowFilterList( HWND hwnd, DWORD mode, int count, HWND *list )
++{
++    struct magnifier *mag;
++    HWND *copy = NULL;
++
++    TRACE( "%p, %lu, %d, %p\n", hwnd, mode, count, list );
++
++    /* Windows 7 and later only exclude */
++    if (mode != MW_FILTERMODE_EXCLUDE || count < 0 || (count && !list))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (count)
++    {
++        if (!(copy = malloc( count * sizeof(*copy) )))
++        {
++            SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++            return FALSE;
++        }
++        memcpy( copy, list, count * sizeof(*copy) );
++    }
++    if (!(mag = get_magnifier( hwnd )))
++    {
++        free( copy );
++        return FALSE;
++    }
++    free( mag->filter );
++    mag->filter = copy;
++    mag->filter_count = count;
++    release_magnifier();
++    return InvalidateRect( hwnd, NULL, FALSE );
++}
++
++/***********************************************************************
++ *           MagGetWindowFilterList  (magnification.@)
++ */
++int WINAPI MagGetWindowFilterList( HWND hwnd, DWORD *mode, int count, HWND *list )
++{
++    struct magnifier *mag;
++    int ret;
++
++    TRACE( "%p, %p, %d, %p\n", hwnd, mode, count, list );
++
++    if (!(mag = get_magnifier( hwnd ))) return -1;
++    if (mode) *mode = MW_FILTERMODE_EXCLUDE;
++    ret = mag->filter_count;
++    if (count > 0 && list) memcpy( list, mag->filter, min( count, ret ) * sizeof(*list) );
++    release_magnifier();
++    return ret;
++}
++
++/***********************************************************************
++ *           MagSetColorEffect  (magnification.@)
++ */
++BOOL WINAPI MagSetColorEffect( HWND hwnd, MAGCOLOREFFECT *effect )
++{
++    struct magnifier *mag;
++
++    TRACE( "%p, %p\n", hwnd, effect );
++
++    if (!(mag = get_magnifier( hwnd ))) return FALSE;
++    if ((mag->has_effect = effect != NULL)) mag->effect = *effect;
++    release_magnifier();
++    return InvalidateRect( hwnd, NULL, FALSE );
++}
++
++/***********************************************************************
++ *           MagGetColorEffect  (magnification.@)
++ */
++BOOL WINAPI MagGetColorEffect( HWND hwnd, MAGCOLOREFFECT *effect )
++{
++    struct magnifier *mag;
++
++    TRACE( "%p, %p\n", hwnd, effect );
++
++    if (!check_ptr( effect ) || !(mag = get_magnifier( hwnd ))) return FALSE;
++    *effect = mag->has_effect ? mag->effect : identity_effect;
++    release_magnifier();
+     return TRUE;
+ }
++
++/***********************************************************************
++ *           MagSetImageScalingCallback  (magnification.@)
++ */
++BOOL WINAPI MagSetImageScalingCallback( HWND hwnd, MagImageScalingCallback callback )
++{
++    struct magnifier *mag;
++
++    TRACE( "%p, %p\n", hwnd, callback );
++
++    if (!(mag = get_magnifier( hwnd ))) return FALSE;
++    mag->callback = callback;
++    release_magnifier();
++    return TRUE;
++}
++
++/***********************************************************************
++ *           MagGetImageScalingCallback  (magnification.@)
++ */
++MagImageScalingCallback WINAPI MagGetImageScalingCallback( HWND hwnd )
++{
++    MagImageScalingCallback ret;
++    struct magnifier *mag;
++
++    TRACE( "%p\n", hwnd );
++
++    if (!(mag = get_magnifier( hwnd ))) return NULL;
++    ret = mag->callback;
++    release_magnifier();
++    return ret;
++}
++
++/***********************************************************************
++ *           MagSetFullscreenTransform  (magnification.@)
++ */
++BOOL WINAPI MagSetFullscreenTransform( float level, int x, int y )
++{
++    TRACE( "%f, %d, %d\n", level, x, y );
++
++    if (!check_init()) return FALSE;
++    if (!(level >= 1.0f && level <= 4096.0f) || abs( x ) > 262144 || abs( y ) > 262144)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (level == 1.0f) return TRUE;  /* offsets aren't used then */
++    FIXME( "the whole screen can't be magnified\n" );
++    SetLastError( ERROR_NOT_SUPPORTED );
++    return FALSE;
++}
++
++/***********************************************************************
++ *           MagGetFullscreenTransform  (magnification.@)
++ */
++BOOL WINAPI MagGetFullscreenTransform( float *level, int *x, int *y )
++{
++    TRACE( "%p, %p, %p\n", level, x, y );
++
++    if (!check_init() || !check_ptr( level ) || !check_ptr( x ) || !check_ptr( y )) return FALSE;
++    *level = 1.0f;
++    *x = *y = 0;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           MagSetFullscreenColorEffect  (magnification.@)
++ */
++BOOL WINAPI MagSetFullscreenColorEffect( MAGCOLOREFFECT *effect )
++{
++    TRACE( "%p\n", effect );
++
++    if (!check_init() || !check_ptr( effect )) return FALSE;
++    if (!memcmp( effect, &identity_effect, sizeof(*effect) )) return TRUE;
++    FIXME( "the colors of the whole screen can't be changed\n" );
++    SetLastError( ERROR_NOT_SUPPORTED );
++    return FALSE;
++}
++
++/***********************************************************************
++ *           MagGetFullscreenColorEffect  (magnification.@)
++ */
++BOOL WINAPI MagGetFullscreenColorEffect( MAGCOLOREFFECT *effect )
++{
++    TRACE( "%p\n", effect );
++
++    if (!check_init() || !check_ptr( effect )) return FALSE;
++    *effect = identity_effect;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           MagSetInputTransform  (magnification.@)
++ */
++BOOL WINAPI MagSetInputTransform( BOOL enabled, const RECT *source, const RECT *dest )
++{
++    DWORD ui_access = 0, size;
++
++    TRACE( "%d, %s, %s\n", enabled, wine_dbgstr_rect( source ), wine_dbgstr_rect( dest ));
++
++    if (!check_init()) return FALSE;
++    if (!GetTokenInformation( GetCurrentProcessToken(), TokenUIAccess, &ui_access, sizeof(ui_access), &size ) || !ui_access)
++    {
++        SetLastError( ERROR_ACCESS_DENIED );
++        return FALSE;
++    }
++    if (!enabled) return TRUE;
++    if (!check_ptr( source ) || !check_ptr( dest )) return FALSE;
++    FIXME( "input can't be transformed\n" );
++    SetLastError( ERROR_NOT_SUPPORTED );
++    return FALSE;
++}
++
++/***********************************************************************
++ *           MagGetInputTransform  (magnification.@)
++ */
++BOOL WINAPI MagGetInputTransform( BOOL *enabled, RECT *source, RECT *dest )
++{
++    TRACE( "%p, %p, %p\n", enabled, source, dest );
++
++    if (!check_init() || !check_ptr( enabled ) || !check_ptr( source ) || !check_ptr( dest )) return FALSE;
++    *enabled = FALSE;
++    SetRectEmpty( source );
++    SetRectEmpty( dest );
++    return TRUE;
++}
++
++/***********************************************************************
++ *           MagShowSystemCursor  (magnification.@)
++ */
++BOOL WINAPI MagShowSystemCursor( BOOL show )
++{
++    TRACE( "%d\n", show );
++
++    if (!check_init()) return FALSE;
++    if (show) return TRUE;
++    FIXME( "the cursor of the system can't be hidden\n" );
++    SetLastError( ERROR_NOT_SUPPORTED );
++    return FALSE;
++}
+diff --git a/dlls/magnification/tests/Makefile.in b/dlls/magnification/tests/Makefile.in
+new file mode 100644
+index 00000000..40c72750
+--- /dev/null
++++ b/dlls/magnification/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = magnification.dll
++IMPORTS   = magnification user32 gdi32
++
++SOURCES = \
++	magnification.c
+diff --git a/dlls/magnification/tests/magnification.c b/dlls/magnification/tests/magnification.c
+new file mode 100644
+index 00000000..e873b5d4
+--- /dev/null
++++ b/dlls/magnification/tests/magnification.c
+@@ -0,0 +1,388 @@
++/*
++ * Tests of the Magnification API
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdio.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "initguid.h"
++#include "magnification.h"
++#include "wine/test.h"
++
++#define RED   RGB(255, 0, 0)
++#define GREEN RGB(0, 255, 0)
++#define BLUE  RGB(0, 0, 255)
++
++/* the left half of the window is red, the right half green */
++static LRESULT CALLBACK pattern_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
++{
++    if (msg == WM_PAINT)
++    {
++        PAINTSTRUCT ps;
++        HDC hdc = BeginPaint( hwnd, &ps );
++        HBRUSH brush;
++        RECT rect;
++
++        GetClientRect( hwnd, &rect );
++        rect.right /= 2;
++        brush = CreateSolidBrush( RED );
++        FillRect( hdc, &rect, brush );
++        DeleteObject( brush );
++        OffsetRect( &rect, rect.right, 0 );
++        brush = CreateSolidBrush( GREEN );
++        FillRect( hdc, &rect, brush );
++        DeleteObject( brush );
++        EndPaint( hwnd, &ps );
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wp, lp );
++}
++
++static void flush_events(void)
++{
++    DWORD end = GetTickCount() + 200;
++    MSG msg;
++
++    do
++    {
++        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
++        MsgWaitForMultipleObjects( 0, NULL, FALSE, 20, QS_ALLINPUT );
++    } while ((int)(end - GetTickCount()) > 0);
++}
++
++static HWND create_pattern( int x, int y )
++{
++    HWND hwnd = CreateWindowExW( WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"mag_pattern", L"mag pattern", WS_POPUP | WS_VISIBLE,
++                                 x, y, 200, 100, 0, 0, 0, NULL );
++    ok( hwnd != 0, "got error %lu\n", GetLastError() );
++    UpdateWindow( hwnd );
++    return hwnd;
++}
++
++static COLORREF get_color( HWND hwnd, int x, int y )
++{
++    HDC hdc = GetDC( hwnd );
++    COLORREF ret = GetPixel( hdc, x, y );
++    ReleaseDC( hwnd, hdc );
++    return ret;
++}
++
++#define check_color( hwnd, x, y, color ) check_color_( __LINE__, hwnd, x, y, color )
++static void check_color_( int line, HWND hwnd, int x, int y, COLORREF color )
++{
++    COLORREF got = get_color( hwnd, x, y );
++    ok_( __FILE__, line )( got == color, "%d,%d: got %06lx, expected %06lx\n", x, y, got, color );
++}
++
++static void test_fullscreen(void)
++{
++    MAGCOLOREFFECT effect, identity = {{ {1}, {0, 1}, {0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 0, 1} }};
++    RECT src, dst;
++    float level;
++    BOOL ret;
++    int x, y;
++
++    ret = MagGetFullscreenTransform( &level, &x, &y );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( level == 1.0f && !x && !y, "got %f %d %d\n", level, x, y );
++    ret = MagSetFullscreenTransform( 1.0f, 0, 0 );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !MagSetFullscreenTransform( 0.5f, 0, 0 ), "succeeded\n" );
++    ok( !MagSetFullscreenTransform( 4097.0f, 0, 0 ), "succeeded\n" );
++    ok( !MagSetFullscreenTransform( 2.0f, 262145, 0 ), "succeeded\n" );
++
++    memset( &effect, 0xcc, sizeof(effect) );
++    ret = MagGetFullscreenColorEffect( &effect );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !memcmp( &effect, &identity, sizeof(effect) ), "not the identity\n" );
++    ret = MagSetFullscreenColorEffect( &identity );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !MagSetFullscreenColorEffect( NULL ), "succeeded\n" );
++
++    x = 5;
++    ret = MagGetInputTransform( &x, &src, &dst );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !x, "got %d\n", x );
++    SetLastError( 0xdeadbeef );
++    ret = MagSetInputTransform( FALSE, NULL, NULL );
++    ok( ret || GetLastError() == ERROR_ACCESS_DENIED, "got error %lu\n", GetLastError() ); /* needs UIAccess */
++    ok( MagShowSystemCursor( TRUE ), "got error %lu\n", GetLastError() );
++}
++
++static int callback_count;
++static HWND callback_hwnd;
++static DWORD callback_pixels[2];
++
++static BOOL CALLBACK scaling_callback( HWND hwnd, void *src, MAGIMAGEHEADER src_header, void *dst, MAGIMAGEHEADER dst_header,
++                                       RECT unclipped, RECT clipped, HRGN dirty )
++{
++    UINT i;
++
++    callback_count++;
++    callback_hwnd = hwnd;
++    ok( src_header.width == 200 && src_header.height == 100, "got %ux%u\n", src_header.width, src_header.height );
++    ok( IsEqualGUID( &src_header.format, &GUID_WICPixelFormat32bppRGBA ), "got %s\n", debugstr_guid( &src_header.format ));
++    ok( src_header.stride == 800, "got %u\n", src_header.stride );
++    ok( !src_header.offset, "got %u\n", src_header.offset );
++    ok( src_header.cbSize == 80000, "got %Iu\n", src_header.cbSize );
++    callback_pixels[0] = ((DWORD *)src)[50 * 200 + 10] & 0xffffff;
++    callback_pixels[1] = ((DWORD *)src)[50 * 200 + 190] & 0xffffff;
++    for (i = 0; i < 200 * 100; i++) ((DWORD *)dst)[i] = 0x0000ff;
++    return TRUE;
++}
++
++static void test_control( HWND pattern, BOOL other_process )
++{
++    MAGTRANSFORM transform, twice = {{ {2}, {0, 2}, {0, 0, 1} }}, mirror = {{ {-1}, {0, 1}, {200, 0, 1} }};
++    MAGCOLOREFFECT effect, swap = {{ {0, 1}, {1}, {0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 0, 1} }};
++    HWND host, mag, cover, list[4];
++    MagImageScalingCallback callback;
++    RECT rect, source;
++    DWORD mode, i, j;
++    BOOL ret;
++
++    host = CreateWindowExW( WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW, L"static", NULL, WS_POPUP | WS_VISIBLE,
++                            400, 300, 200, 100, 0, 0, 0, NULL );
++    ok( host != 0, "got error %lu\n", GetLastError() );
++    ret = SetLayeredWindowAttributes( host, 0, 255, LWA_ALPHA );
++    ok( ret, "got error %lu\n", GetLastError() );
++    mag = CreateWindowW( WC_MAGNIFIERW, L"magnifier", WS_CHILD | WS_VISIBLE, 0, 0, 200, 100, host, 0, 0, NULL );
++    ok( mag != 0, "got error %lu\n", GetLastError() );
++
++    /* defaults */
++    ret = MagGetWindowSource( mag, &rect );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( IsRectEmpty( &rect ), "got %s\n", wine_dbgstr_rect( &rect ));
++    ret = MagGetWindowTransform( mag, &transform );
++    ok( ret, "got error %lu\n", GetLastError() );
++    for (i = 0; i < 3; i++) for (j = 0; j < 3; j++)
++        ok( transform.v[i][j] == (i == j), "%lu %lu: got %f\n", i, j, transform.v[i][j] );
++    ok( !MagGetWindowFilterList( mag, NULL, 0, NULL ), "got windows\n" );
++    ok( !MagGetImageScalingCallback( mag ), "got a callback\n" );
++
++    /* other windows */
++    ok( !MagSetWindowSource( host, rect ), "succeeded\n" );
++    ok( !MagGetWindowSource( host, &rect ), "succeeded\n" );
++    ok( !MagSetWindowTransform( host, &twice ), "succeeded\n" );
++    ok( !MagSetWindowTransform( 0, &twice ), "succeeded\n" );
++    ok( MagGetWindowFilterList( host, NULL, 0, NULL ) == -1, "succeeded\n" );
++    ok( MagGetWindowFilterList( (HWND)0xdeadbeef, NULL, 0, NULL ) == -1, "succeeded\n" );
++
++    GetWindowRect( pattern, &source );
++    ret = MagSetWindowSource( mag, source );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = MagGetWindowSource( mag, &rect );
++    ok( ret && EqualRect( &rect, &source ), "got %s\n", wine_dbgstr_rect( &rect ));
++    flush_events();
++    check_color( mag, 10, 50, RED );
++    check_color( mag, 99, 50, RED );
++    check_color( mag, 100, 50, GREEN );
++    check_color( mag, 190, 50, GREEN );
++
++    ret = MagSetWindowTransform( mag, &twice );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = MagGetWindowTransform( mag, &transform );
++    ok( ret && !memcmp( &transform, &twice, sizeof(twice) ), "wrong transform\n" );
++    OffsetRect( &rect, 75, 25 );
++    rect.right = rect.left + 100;
++    rect.bottom = rect.top + 50;
++    ret = MagSetWindowSource( mag, rect );
++    ok( ret, "got error %lu\n", GetLastError() );
++    flush_events();
++    check_color( mag, 0, 0, RED );
++    check_color( mag, 49, 99, RED );
++    check_color( mag, 50, 0, GREEN );
++    check_color( mag, 199, 99, GREEN );
++
++    ret = MagSetWindowTransform( mag, &mirror );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = MagSetWindowSource( mag, source );
++    ok( ret, "got error %lu\n", GetLastError() );
++    flush_events();
++    check_color( mag, 10, 50, GREEN );
++    check_color( mag, 190, 50, RED );
++
++    transform.v[0][0] = transform.v[1][1] = 1.0f;
++    ret = MagSetWindowTransform( mag, &transform );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !MagSetWindowTransform( mag, NULL ), "succeeded\n" );
++
++    /* colors */
++    ret = MagSetColorEffect( mag, &swap );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ret = MagGetColorEffect( mag, &effect );
++    ok( ret && !memcmp( &effect, &swap, sizeof(swap) ), "wrong effect\n" );
++    flush_events();
++    check_color( mag, 10, 50, GREEN );
++    check_color( mag, 190, 50, RED );
++    ret = MagSetColorEffect( mag, NULL );
++    ok( ret, "got error %lu\n", GetLastError() );
++    flush_events();
++    check_color( mag, 10, 50, RED );
++    SetWindowLongW( mag, GWL_STYLE, GetWindowLongW( mag, GWL_STYLE ) | MS_INVERTCOLORS );
++    InvalidateRect( mag, NULL, TRUE );
++    flush_events();
++    check_color( mag, 10, 50, RGB( 0, 255, 255 ));
++    check_color( mag, 190, 50, RGB( 255, 0, 255 ));
++    SetWindowLongW( mag, GWL_STYLE, GetWindowLongW( mag, GWL_STYLE ) & ~MS_INVERTCOLORS );
++
++    /* a window above the magnified one */
++    cover = CreateWindowExW( WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"static", NULL, WS_POPUP | WS_VISIBLE,
++                             source.left, source.top, 50, 100, 0, 0, 0, NULL );
++    flush_events();
++    MagSetWindowSource( mag, source );
++    flush_events();
++    ok( get_color( mag, 10, 50 ) != RED, "the upper window isn't there\n" );
++    check_color( mag, 60, 50, RED );
++    ok( !MagSetWindowFilterList( mag, MW_FILTERMODE_INCLUDE, 1, &cover ), "succeeded\n" );
++    ok( !MagSetWindowFilterList( mag, MW_FILTERMODE_EXCLUDE, 1, NULL ), "succeeded\n" );
++    ret = MagSetWindowFilterList( mag, MW_FILTERMODE_EXCLUDE, 1, &cover );
++    ok( ret, "got error %lu\n", GetLastError() );
++    mode = 5;
++    memset( list, 0, sizeof(list) );
++    ok( MagGetWindowFilterList( mag, &mode, 0, NULL ) == 1, "wrong count\n" );
++    ok( MagGetWindowFilterList( mag, &mode, 4, list ) == 1, "wrong count\n" );
++    ok( mode == MW_FILTERMODE_EXCLUDE && list[0] == cover && !list[1], "got %lu %p %p\n", mode, list[0], list[1] );
++    flush_events();
++    if (other_process && !get_color( mag, 10, 50 ))
++    {
++        skip( "the contents of covered windows aren't available, there's no compositing manager\n" );
++        DestroyWindow( cover );
++        DestroyWindow( host );
++        return;
++    }
++    check_color( mag, 10, 50, RED );
++    check_color( mag, 60, 50, RED );
++    check_color( mag, 190, 50, GREEN );
++    DestroyWindow( cover );
++
++    /* the magnifier doesn't show itself */
++    SetWindowPos( host, HWND_TOPMOST, source.left, source.top, 0, 0, SWP_NOSIZE );
++    flush_events();
++    for (i = 0; i < 3; i++)
++    {
++        MagSetWindowSource( mag, source );
++        flush_events();
++        check_color( mag, 10, 50, RED );
++        check_color( mag, 190, 50, GREEN );
++    }
++
++    /* image filter */
++    ret = MagSetImageScalingCallback( mag, scaling_callback );
++    ok( ret, "got error %lu\n", GetLastError() );
++    callback = MagGetImageScalingCallback( mag );
++    ok( callback == scaling_callback, "got %p\n", callback );
++    ShowWindow( host, SW_HIDE );
++    flush_events();
++    callback_count = 0;
++    ret = MagSetWindowSource( mag, source );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( callback_count == 1, "got %d calls\n", callback_count );
++    ok( callback_hwnd == mag, "got %p\n", callback_hwnd );
++    ok( callback_pixels[0] == 0xff0000 && callback_pixels[1] == 0x00ff00, "got %06lx %06lx\n",
++        callback_pixels[0], callback_pixels[1] );
++    SetWindowPos( host, HWND_TOPMOST, 400, 300, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW );
++    flush_events();
++    MagSetWindowSource( mag, source );
++    flush_events();
++    check_color( mag, 10, 50, BLUE );
++    MagSetImageScalingCallback( mag, NULL );
++
++    DestroyWindow( host );
++    ok( !MagGetWindowSource( mag, &rect ), "succeeded\n" );
++}
++
++static void test_other_process(void)
++{
++    char path[MAX_PATH], cmd[MAX_PATH + 32], **argv;
++    STARTUPINFOA si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    HANDLE ready, done;
++    HWND hwnd;
++    BOOL ret;
++
++    ready = CreateEventA( NULL, FALSE, FALSE, "mag_test_ready" );
++    done = CreateEventA( NULL, FALSE, FALSE, "mag_test_done" );
++    winetest_get_mainargs( &argv );
++    strcpy( path, argv[0] );
++    sprintf( cmd, "\"%s\" magnification window", path );
++    ret = CreateProcessA( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
++    ok( ret, "got error %lu\n", GetLastError() );
++    ok( !WaitForSingleObject( ready, 20000 ), "the window isn't there\n" );
++    hwnd = FindWindowW( L"mag_pattern", NULL );
++    ok( hwnd != 0, "no window\n" );
++    winetest_push_context( "other process" );
++    test_control( hwnd, TRUE );
++    winetest_pop_context();
++    SetEvent( done );
++    wait_child_process( &pi );
++    CloseHandle( pi.hProcess );
++    CloseHandle( pi.hThread );
++    CloseHandle( ready );
++    CloseHandle( done );
++}
++
++static void child_window(void)
++{
++    HANDLE ready = OpenEventA( EVENT_ALL_ACCESS, FALSE, "mag_test_ready" );
++    HANDLE done = OpenEventA( EVENT_ALL_ACCESS, FALSE, "mag_test_done" );
++    HWND hwnd = create_pattern( 100, 100 );
++    MSG msg;
++
++    flush_events();
++    SetEvent( ready );
++    while (MsgWaitForMultipleObjects( 1, &done, FALSE, 30000, QS_ALLINPUT ) == WAIT_OBJECT_0 + 1)
++        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
++    DestroyWindow( hwnd );
++}
++
++START_TEST(magnification)
++{
++    WNDCLASSW class = { .lpfnWndProc = pattern_proc, .lpszClassName = L"mag_pattern" };
++    WNDCLASSW info;
++    HWND hwnd;
++    char **argv;
++    int argc;
++
++    RegisterClassW( &class );
++    argc = winetest_get_mainargs( &argv );
++    if (argc >= 3)
++    {
++        child_window();
++        return;
++    }
++
++    ok( !GetClassInfoW( 0, WC_MAGNIFIERW, &info ), "the class exists\n" );
++    ok( MagInitialize(), "got error %lu\n", GetLastError() );
++    ok( GetClassInfoW( 0, WC_MAGNIFIERW, &info ), "the class doesn't exist\n" );
++
++    test_fullscreen();
++    hwnd = create_pattern( 100, 100 );
++    flush_events();
++    test_control( hwnd, FALSE );
++    DestroyWindow( hwnd );
++    test_other_process();
++
++    ok( MagUninitialize(), "got error %lu\n", GetLastError() );
++    ok( !GetClassInfoW( 0, WC_MAGNIFIERW, &info ), "the class exists\n" );
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 13f463aa..9d4552e0 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -485,6 +485,7 @@ SOURCES = \
+ 	loadperf.h \
+ 	lowlevelmonitorconfigurationapi.h \
+ 	lzexpand.h \
++	magnification.h \
+ 	madcapcl.h \
+ 	mapi.h \
+ 	mapicode.h \
+diff --git a/include/magnification.h b/include/magnification.h
+new file mode 100644
+index 00000000..e62e3c85
+--- /dev/null
++++ b/include/magnification.h
+@@ -0,0 +1,85 @@
++/*
++ * Magnification API
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_MAGNIFICATION_H
++#define __WINE_MAGNIFICATION_H
++
++#include <wincodec.h>
++
++#define WC_MAGNIFIERA "Magnifier"
++#define WC_MAGNIFIERW L"Magnifier"
++#define WC_MAGNIFIER WINELIB_NAME_AW(WC_MAGNIFIER)
++
++#define MS_SHOWMAGNIFIEDCURSOR 0x0001
++#define MS_CLIPAROUNDCURSOR    0x0002
++#define MS_INVERTCOLORS        0x0004
++
++#define MW_FILTERMODE_EXCLUDE 0
++#define MW_FILTERMODE_INCLUDE 1
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct tagMAGTRANSFORM
++{
++    float v[3][3];
++} MAGTRANSFORM, *PMAGTRANSFORM;
++
++typedef struct tagMAGIMAGEHEADER
++{
++    UINT                width;
++    UINT                height;
++    WICPixelFormatGUID  format;
++    UINT                stride;
++    UINT                offset;
++    SIZE_T              cbSize;
++} MAGIMAGEHEADER, *PMAGIMAGEHEADER;
++
++typedef struct tagMAGCOLOREFFECT
++{
++    float transform[5][5];
++} MAGCOLOREFFECT, *PMAGCOLOREFFECT;
++
++typedef BOOL (CALLBACK *MagImageScalingCallback)(HWND,void*,MAGIMAGEHEADER,void*,MAGIMAGEHEADER,RECT,RECT,HRGN);
++
++BOOL WINAPI MagGetColorEffect(HWND,PMAGCOLOREFFECT);
++BOOL WINAPI MagGetFullscreenColorEffect(PMAGCOLOREFFECT);
++BOOL WINAPI MagGetFullscreenTransform(float*,int*,int*);
++MagImageScalingCallback WINAPI MagGetImageScalingCallback(HWND);
++BOOL WINAPI MagGetInputTransform(BOOL*,LPRECT,LPRECT);
++int  WINAPI MagGetWindowFilterList(HWND,DWORD*,int,HWND*);
++BOOL WINAPI MagGetWindowSource(HWND,RECT*);
++BOOL WINAPI MagGetWindowTransform(HWND,PMAGTRANSFORM);
++BOOL WINAPI MagInitialize(void);
++BOOL WINAPI MagSetColorEffect(HWND,PMAGCOLOREFFECT);
++BOOL WINAPI MagSetFullscreenColorEffect(PMAGCOLOREFFECT);
++BOOL WINAPI MagSetFullscreenTransform(float,int,int);
++BOOL WINAPI MagSetImageScalingCallback(HWND,MagImageScalingCallback);
++BOOL WINAPI MagSetInputTransform(BOOL,const RECT*,const RECT*);
++BOOL WINAPI MagSetWindowFilterList(HWND,DWORD,int,HWND*);
++BOOL WINAPI MagSetWindowSource(HWND,RECT);
++BOOL WINAPI MagSetWindowTransform(HWND,PMAGTRANSFORM);
++BOOL WINAPI MagShowSystemCursor(BOOL);
++BOOL WINAPI MagUninitialize(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __WINE_MAGNIFICATION_H */
+-- 
+2.43.0
+

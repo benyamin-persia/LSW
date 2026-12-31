@@ -1,0 +1,367 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 00:06:47 +0000
+Subject: [PATCH] wofutil: Implement the remaining functions.
+
+Requests go to the file system. Where nothing knows them, they fail with the
+documented error for volumes without the driver.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/wofutil/Makefile.in       |   1 +
+ dlls/wofutil/main.c            | 135 ++++++++++++++++++++++++++++++++-
+ dlls/wofutil/tests/Makefile.in |   5 ++
+ dlls/wofutil/tests/wofutil.c   | 105 +++++++++++++++++++++++++
+ dlls/wofutil/wofutil.spec      |  18 ++---
+ include/wofapi.h               |  22 ++++++
+ 6 files changed, 276 insertions(+), 10 deletions(-)
+ create mode 100644 dlls/wofutil/tests/Makefile.in
+ create mode 100644 dlls/wofutil/tests/wofutil.c
+
+diff --git a/dlls/wofutil/Makefile.in b/dlls/wofutil/Makefile.in
+index 930e0249..59e1dda8 100644
+--- a/dlls/wofutil/Makefile.in
++++ b/dlls/wofutil/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = wofutil.dll
++IMPORTLIB = wofutil
+ 
+ SOURCES = \
+ 	main.c
+diff --git a/dlls/wofutil/main.c b/dlls/wofutil/main.c
+index a07076ee..d5f6420b 100644
+--- a/dlls/wofutil/main.c
++++ b/dlls/wofutil/main.c
+@@ -17,6 +17,8 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdlib.h>
++
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winioctl.h"
+@@ -67,8 +69,139 @@ HRESULT WINAPI WofIsExternalFile( const WCHAR *path, BOOL *result, ULONG *provid
+     return S_OK;
+ }
+ 
++static HRESULT send_fsctl( HANDLE file, DWORD code, void *in, DWORD in_size, void *out, DWORD out_size )
++{
++    DWORD error, size;
++
++    if (DeviceIoControl( file, code, in, in_size, out, out_size, &size, NULL )) return S_OK;
++    error = GetLastError();
++    /* file systems have different ways to say that there's no such driver */
++    if (error == ERROR_NOT_SUPPORTED || error == ERROR_CALL_NOT_IMPLEMENTED) error = ERROR_INVALID_FUNCTION;
++    return HRESULT_FROM_WIN32( error );
++}
++
++HRESULT WINAPI WofGetDriverVersion( HANDLE file, ULONG provider, ULONG *version )
++{
++    WOF_EXTERNAL_INFO info = { WOF_CURRENT_VERSION, provider };
++
++    TRACE( "%p, %lu, %p\n", file, provider, version );
++
++    if (!version) return E_INVALIDARG;
++    return send_fsctl( file, FSCTL_GET_WOF_VERSION, &info, sizeof(info), version, sizeof(*version) );
++}
++
++HRESULT WINAPI WofSetFileDataLocation( HANDLE file, ULONG provider, void *ptr, ULONG length )
++{
++    struct
++    {
++        WOF_EXTERNAL_INFO wof;
++        FILE_PROVIDER_EXTERNAL_INFO_V1 file;
++    } info;
++
++    TRACE( "%p, %lu, %p, %lu\n", file, provider, ptr, length );
++
++    if (!ptr) return E_INVALIDARG;
++
++    info.wof.Version = WOF_CURRENT_VERSION;
++    info.wof.Provider = provider;
++
++    switch (provider)
++    {
++    case WOF_PROVIDER_FILE:
++        if (length != sizeof(WOF_FILE_COMPRESSION_INFO_V0) && length != sizeof(WOF_FILE_COMPRESSION_INFO_V1))
++            return E_INVALIDARG;
++        info.file.Version = FILE_PROVIDER_CURRENT_VERSION;
++        info.file.Algorithm = ((WOF_FILE_COMPRESSION_INFO_V0 *)ptr)->Algorithm;
++        info.file.Flags = length == sizeof(WOF_FILE_COMPRESSION_INFO_V1) ? ((WOF_FILE_COMPRESSION_INFO_V1 *)ptr)->Flags : 0;
++        return send_fsctl( file, FSCTL_SET_EXTERNAL_BACKING, &info, sizeof(info), NULL, 0 );
++
++    case WOF_PROVIDER_WIM:
++        if (length != sizeof(WIM_EXTERNAL_FILE_INFO)) return E_INVALIDARG;
++        return HRESULT_FROM_WIN32( ERROR_INVALID_FUNCTION );  /* nothing can have added a data source */
++    }
++    return HRESULT_FROM_WIN32( ERROR_EXTERNAL_BACKING_PROVIDER_UNKNOWN );
++}
++
++/* requests for a volume only make sense if it has a driver for the provider */
++static HRESULT check_volume( const WCHAR *volume, ULONG provider )
++{
++    ULONG version;
++    HANDLE file;
++    WCHAR *path;
++    HRESULT hr;
++    SIZE_T len;
++
++    if (!volume || !*volume) return E_INVALIDARG;
++    len = wcslen( volume );
++    if (!(path = malloc( (len + 2) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    wcscpy( path, volume );
++    if (path[len - 1] != '\\') wcscpy( path + len, L"\\" );
++
++    file = CreateFileW( path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL );
++    free( path );
++    if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
++    hr = WofGetDriverVersion( file, provider, &version );
++    CloseHandle( file );
++    if (FAILED(hr)) return hr;
++    FIXME( "%s has a driver for provider %lu, version %#lx\n", debugstr_w(volume), provider, version );
++    return E_NOTIMPL;
++}
++
++HRESULT WINAPI WofEnumEntries( const WCHAR *volume, ULONG provider, WofEnumEntryProc proc, void *user )
++{
++    TRACE( "%s, %lu, %p, %p\n", debugstr_w(volume), provider, proc, user );
++
++    if (!proc) return E_INVALIDARG;
++    return check_volume( volume, provider );
++}
++
++HRESULT WINAPI WofFileEnumFiles( const WCHAR *volume, ULONG algorithm, WofEnumFilesProc proc, void *user )
++{
++    TRACE( "%s, %lu, %p, %p\n", debugstr_w(volume), algorithm, proc, user );
++
++    if (!proc) return E_INVALIDARG;
++    return check_volume( volume, WOF_PROVIDER_FILE );
++}
++
++HRESULT WINAPI WofWimAddEntry( const WCHAR *volume, const WCHAR *path, ULONG type, ULONG index, LARGE_INTEGER *id )
++{
++    TRACE( "%s, %s, %lu, %lu, %p\n", debugstr_w(volume), debugstr_w(path), type, index, id );
++
++    if (!path || !id) return E_INVALIDARG;
++    return check_volume( volume, WOF_PROVIDER_WIM );
++}
++
++HRESULT WINAPI WofWimEnumFiles( const WCHAR *volume, LARGE_INTEGER id, WofEnumFilesProc proc, void *user )
++{
++    TRACE( "%s, %s, %p, %p\n", debugstr_w(volume), wine_dbgstr_longlong(id.QuadPart), proc, user );
++
++    if (!proc) return E_INVALIDARG;
++    return check_volume( volume, WOF_PROVIDER_WIM );
++}
++
++HRESULT WINAPI WofWimRemoveEntry( const WCHAR *volume, LARGE_INTEGER id )
++{
++    TRACE( "%s, %s\n", debugstr_w(volume), wine_dbgstr_longlong(id.QuadPart) );
++    return check_volume( volume, WOF_PROVIDER_WIM );
++}
++
++HRESULT WINAPI WofWimSuspendEntry( const WCHAR *volume, LARGE_INTEGER id )
++{
++    TRACE( "%s, %s\n", debugstr_w(volume), wine_dbgstr_longlong(id.QuadPart) );
++    return check_volume( volume, WOF_PROVIDER_WIM );
++}
++
++HRESULT WINAPI WofWimUpdateEntry( const WCHAR *volume, LARGE_INTEGER id, const WCHAR *path )
++{
++    TRACE( "%s, %s, %s\n", debugstr_w(volume), wine_dbgstr_longlong(id.QuadPart), debugstr_w(path) );
++
++    if (!path) return E_INVALIDARG;
++    return check_volume( volume, WOF_PROVIDER_WIM );
++}
++
+ BOOL WINAPI WofShouldCompressBinaries( const WCHAR *volume, ULONG *alg )
+ {
+-    FIXME( "%s, %p\n", debugstr_w(volume), alg );
++    TRACE( "%s, %p\n", debugstr_w(volume), alg );
+     return FALSE;
+ }
+diff --git a/dlls/wofutil/tests/Makefile.in b/dlls/wofutil/tests/Makefile.in
+new file mode 100644
+index 00000000..0654d3d2
+--- /dev/null
++++ b/dlls/wofutil/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = wofutil.dll
++IMPORTS   = wofutil
++
++SOURCES = \
++	wofutil.c
+diff --git a/dlls/wofutil/tests/wofutil.c b/dlls/wofutil/tests/wofutil.c
+new file mode 100644
+index 00000000..b2f1a2ce
+--- /dev/null
++++ b/dlls/wofutil/tests/wofutil.c
+@@ -0,0 +1,105 @@
++/*
++ * Tests of the overlay filter for compressed files
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winioctl.h"
++#include "wofapi.h"
++#include "wine/test.h"
++
++static BOOL CALLBACK enum_entry( const void *info, void *user )
++{
++    return TRUE;
++}
++
++static BOOL CALLBACK enum_file( const WCHAR *path, void *info, void *user )
++{
++    return FALSE;
++}
++
++START_TEST(wofutil)
++{
++    WCHAR dir[MAX_PATH], path[MAX_PATH], volume[] = L"C:";
++    WOF_FILE_COMPRESSION_INFO_V1 info;
++    LARGE_INTEGER id = {{0}};
++    ULONG version, provider, size;
++    static char data[65536];
++    HANDLE file;
++    DWORD count;
++    BOOL ext;
++    HRESULT hr;
++
++    GetTempPathW( ARRAY_SIZE(dir), dir );
++    GetTempFileNameW( dir, L"wof", 0, path );
++    file = CreateFileW( path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
++    ok( WriteFile( file, data, sizeof(data), &count, NULL ), "got error %lu\n", GetLastError() );
++    volume[0] = path[0];
++
++    hr = WofGetDriverVersion( file, WOF_PROVIDER_FILE, &version );
++    ok( hr == S_OK || hr == HRESULT_FROM_WIN32( ERROR_INVALID_FUNCTION ), "got %#lx\n", hr );
++    if (hr == S_OK) trace( "version %#lx\n", version );
++    else
++    {
++        /* no volume of the system has the driver */
++        hr = WofGetDriverVersion( file, WOF_PROVIDER_WIM, &version );
++        ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_FUNCTION ), "got %#lx\n", hr );
++        hr = WofEnumEntries( volume, WOF_PROVIDER_WIM, enum_entry, NULL );
++        ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_FUNCTION ), "got %#lx\n", hr );
++        hr = WofFileEnumFiles( volume, ~0u, enum_file, NULL );
++        ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_FUNCTION ), "got %#lx\n", hr );
++        hr = WofWimAddEntry( volume, L"C:\\does-not-exist.wim", WIM_BOOT_NOT_OS_WIM, 1, &id );
++        ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_FUNCTION ), "got %#lx\n", hr );
++        hr = WofWimEnumFiles( volume, id, enum_file, NULL );
++        ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_FUNCTION ), "got %#lx\n", hr );
++        hr = WofWimRemoveEntry( volume, id );
++        ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_FUNCTION ), "got %#lx\n", hr );
++        hr = WofWimSuspendEntry( volume, id );
++        ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_FUNCTION ), "got %#lx\n", hr );
++        hr = WofWimUpdateEntry( volume, id, L"C:\\does-not-exist.wim" );
++        ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_FUNCTION ), "got %#lx\n", hr );
++    }
++    hr = WofEnumEntries( L"C:\\does\\not\\exist", WOF_PROVIDER_WIM, enum_entry, NULL );
++    ok( FAILED(hr), "got %#lx\n", hr );
++
++    info.Algorithm = FILE_PROVIDER_COMPRESSION_XPRESS4K;
++    info.Flags = 0;
++    hr = WofSetFileDataLocation( file, WOF_PROVIDER_FILE, &info, sizeof(info) );
++    ok( hr == S_OK || hr == HRESULT_FROM_WIN32( ERROR_INVALID_FUNCTION ), "got %#lx\n", hr );
++    ok( FAILED( WofSetFileDataLocation( file, WOF_PROVIDER_FILE, &info, 1 )), "succeeded\n" );
++    ok( FAILED( WofSetFileDataLocation( file, 77, &info, sizeof(info) )), "succeeded\n" );
++    CloseHandle( file );
++
++    ext = 2;
++    provider = 77;
++    size = sizeof(info);
++    if (hr != S_OK)
++    {
++        hr = WofIsExternalFile( path, &ext, &provider, &info, &size );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        ok( !ext, "got %d\n", ext );
++        ok( !size, "got %lu\n", size );
++    }
++    hr = WofIsExternalFile( L"C:\\does-not-exist.bin", &ext, NULL, NULL, NULL );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ), "got %#lx\n", hr );
++    DeleteFileW( path );
++}
+diff --git a/dlls/wofutil/wofutil.spec b/dlls/wofutil/wofutil.spec
+index 27a6ebd8..8971b0ed 100644
+--- a/dlls/wofutil/wofutil.spec
++++ b/dlls/wofutil/wofutil.spec
+@@ -1,11 +1,11 @@
+-@ stub WofEnumEntries
+-@ stub WofFileEnumFiles
+-@ stub WofGetDriverVersion
++@ stdcall WofEnumEntries(wstr long ptr ptr)
++@ stdcall WofFileEnumFiles(wstr long ptr ptr)
++@ stdcall WofGetDriverVersion(ptr long ptr)
+ @ stdcall WofIsExternalFile(wstr ptr ptr ptr ptr)
+-@ stub WofSetFileDataLocation
++@ stdcall WofSetFileDataLocation(ptr long ptr long)
+ @ stdcall WofShouldCompressBinaries(wstr ptr)
+-@ stub WofWimAddEntry
+-@ stub WofWimEnumFiles
+-@ stub WofWimRemoveEntry
+-@ stub WofWimSuspendEntry
+-@ stub WofWimUpdateEntry
++@ stdcall WofWimAddEntry(wstr wstr long long ptr)
++@ stdcall WofWimEnumFiles(wstr int64 ptr ptr)
++@ stdcall WofWimRemoveEntry(wstr int64)
++@ stdcall WofWimSuspendEntry(wstr int64)
++@ stdcall WofWimUpdateEntry(wstr int64 wstr)
+diff --git a/include/wofapi.h b/include/wofapi.h
+index 17e5b17c..f53f36e2 100644
+--- a/include/wofapi.h
++++ b/include/wofapi.h
+@@ -27,5 +27,27 @@ typedef struct _WOF_FILE_COMPRESSION_INFO_V1
+     ULONG Flags;
+ } WOF_FILE_COMPRESSION_INFO_V1, *PWOF_FILE_COMPRESSION_INFO_V1;
+ 
++typedef struct _WIM_EXTERNAL_FILE_INFO
++{
++    LARGE_INTEGER DataSourceId;
++    UCHAR         ResourceHash[20];
++    DWORD         Flags;
++} WIM_EXTERNAL_FILE_INFO, *PWIM_EXTERNAL_FILE_INFO;
++
++#define WIM_BOOT_OS_WIM     0
++#define WIM_BOOT_NOT_OS_WIM 1
++
++typedef BOOL (CALLBACK *WofEnumEntryProc)(const void*,void*);
++typedef BOOL (CALLBACK *WofEnumFilesProc)(const WCHAR*,void*,void*);
++
++HRESULT WINAPI WofEnumEntries(const WCHAR *, ULONG, WofEnumEntryProc, void *);
++HRESULT WINAPI WofFileEnumFiles(const WCHAR *, ULONG, WofEnumFilesProc, void *);
++HRESULT WINAPI WofGetDriverVersion(HANDLE, ULONG, ULONG *);
+ HRESULT WINAPI WofIsExternalFile(const WCHAR *, BOOL *, ULONG *, void *, ULONG *);
++HRESULT WINAPI WofSetFileDataLocation(HANDLE, ULONG, void *, ULONG);
+ BOOL WINAPI WofShouldCompressBinaries(const WCHAR *, ULONG *);
++HRESULT WINAPI WofWimAddEntry(const WCHAR *, const WCHAR *, ULONG, ULONG, LARGE_INTEGER *);
++HRESULT WINAPI WofWimEnumFiles(const WCHAR *, LARGE_INTEGER, WofEnumFilesProc, void *);
++HRESULT WINAPI WofWimRemoveEntry(const WCHAR *, LARGE_INTEGER);
++HRESULT WINAPI WofWimSuspendEntry(const WCHAR *, LARGE_INTEGER);
++HRESULT WINAPI WofWimUpdateEntry(const WCHAR *, LARGE_INTEGER, const WCHAR *);
+-- 
+2.43.0
+

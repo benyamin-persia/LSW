@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 00:06:46 +0000
+Subject: [PATCH] davclnt: Implement the documented functions for a system
+ without connections.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/davclnt/Makefile.in       |  1 +
+ dlls/davclnt/davclnt.spec      |  6 +--
+ dlls/davclnt/main.c            | 53 +++++++++++++++++--
+ dlls/davclnt/tests/Makefile.in |  5 ++
+ dlls/davclnt/tests/davclnt.c   | 97 ++++++++++++++++++++++++++++++++++
+ include/davclnt.h              |  3 ++
+ 6 files changed, 157 insertions(+), 8 deletions(-)
+ create mode 100644 dlls/davclnt/tests/Makefile.in
+ create mode 100644 dlls/davclnt/tests/davclnt.c
+
+diff --git a/dlls/davclnt/Makefile.in b/dlls/davclnt/Makefile.in
+index 6e457142..ef81cd9d 100644
+--- a/dlls/davclnt/Makefile.in
++++ b/dlls/davclnt/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = davclnt.dll
++IMPORTLIB = davclnt
+ 
+ EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+diff --git a/dlls/davclnt/davclnt.spec b/dlls/davclnt/davclnt.spec
+index c5fe56e5..d2c93c3b 100644
+--- a/dlls/davclnt/davclnt.spec
++++ b/dlls/davclnt/davclnt.spec
+@@ -1,8 +1,8 @@
+-@ stub DavCancelConnectionsToServer
++@ stdcall DavCancelConnectionsToServer(wstr long)
+ @ stub DavFreeUsedDiskSpace
+ @ stub DavGetDiskSpaceUsage
+-@ stub DavGetTheLockOwnerOfTheFile
+-@ stub DavInvalidateCache
++@ stdcall DavGetTheLockOwnerOfTheFile(wstr ptr ptr)
++@ stdcall DavInvalidateCache(wstr)
+ @ stdcall DavRegisterAuthCallback(ptr long)
+ @ stdcall DavUnregisterAuthCallback(long)
+ @ stdcall -private DllCanUnloadNow()
+diff --git a/dlls/davclnt/main.c b/dlls/davclnt/main.c
+index b55c435b..5e3d2297 100644
+--- a/dlls/davclnt/main.c
++++ b/dlls/davclnt/main.c
+@@ -29,19 +29,62 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(davclnt);
+ 
++/* There's no client for WebDAV servers in the system: nothing is connected, open, locked or in the cache. */
++
++static LONG next_handle;
++
++static BOOL is_remote_name( const WCHAR *name )
++{
++    if (!wcsnicmp( name, L"http://", 7 )) return name[7] != 0;
++    if (!wcsnicmp( name, L"https://", 8 )) return name[8] != 0;
++    return name[0] == '\\' && name[1] == '\\' && name[2];
++}
++
++/***********************************************************************
++ *           DavCancelConnectionsToServer   (DAVCLNT.@)
++ */
++DWORD WINAPI DavCancelConnectionsToServer( LPWSTR name, BOOL force )
++{
++    TRACE( "%s, %d\n", debugstr_w(name), force );
++
++    if (!name || !*name) return ERROR_INVALID_PARAMETER;
++    return ERROR_NOT_CONNECTED;
++}
++
++/***********************************************************************
++ *           DavGetTheLockOwnerOfTheFile   (DAVCLNT.@)
++ */
++DWORD WINAPI DavGetTheLockOwnerOfTheFile( LPCWSTR name, PWSTR owner, PULONG size )
++{
++    TRACE( "%s, %p, %p\n", debugstr_w(name), owner, size );
++    return ERROR_INVALID_PARAMETER;
++}
++
++/***********************************************************************
++ *           DavInvalidateCache   (DAVCLNT.@)
++ */
++DWORD WINAPI DavInvalidateCache( LPCWSTR name )
++{
++    TRACE( "%s\n", debugstr_w(name) );
++
++    if (!name || !is_remote_name( name )) return ERROR_INVALID_PARAMETER;
++    return ERROR_SUCCESS;
++}
++
+ /***********************************************************************
+- *          DavRegisterAuthCallback (davclnt.@)
++ *           DavRegisterAuthCallback   (DAVCLNT.@)
+  */
+ OPAQUE_HANDLE WINAPI DavRegisterAuthCallback(PFNDAVAUTHCALLBACK cb, ULONG version)
+ {
+-    FIXME("%p, %lu\n", cb, version);
+-    return 0xdeadbeef;
++    TRACE("%p, %lu\n", cb, version);
++    if (!cb) return 0;
++    return InterlockedIncrement( &next_handle );  /* it's never called */
+ }
+ 
+ /***********************************************************************
+- *          DavUnregisterAuthCallback (davclnt.@)
++ *           DavUnregisterAuthCallback   (DAVCLNT.@)
+  */
+ VOID WINAPI DavUnregisterAuthCallback(OPAQUE_HANDLE handle)
+ {
+-    FIXME("%08lx\n", handle);
++    TRACE("%08lx\n", handle);
+ }
+diff --git a/dlls/davclnt/tests/Makefile.in b/dlls/davclnt/tests/Makefile.in
+new file mode 100644
+index 00000000..4ceb1277
+--- /dev/null
++++ b/dlls/davclnt/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = davclnt.dll
++IMPORTS   = davclnt
++
++SOURCES = \
++	davclnt.c
+diff --git a/dlls/davclnt/tests/davclnt.c b/dlls/davclnt/tests/davclnt.c
+new file mode 100644
+index 00000000..9836169f
+--- /dev/null
++++ b/dlls/davclnt/tests/davclnt.c
+@@ -0,0 +1,97 @@
++/*
++ * Tests of the client for WebDAV servers
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnetwk.h"
++#include "davclnt.h"
++#include "wine/test.h"
++
++static DWORD auth_callback( WCHAR *server, WCHAR *remote, DWORD scheme, DWORD flags, DAV_CALLBACK_CRED *cred,
++                            AUTHNEXTSTEP *next, PFNDAVAUTHCALLBACK_FREECRED *free_cred )
++{
++    ok( 0, "called\n" );
++    return ERROR_CANCELLED;
++}
++
++static void test_davhlpr(void)
++{
++    DWORD (WINAPI *pDavGetUNCFromHTTPPath)( const WCHAR *, WCHAR *, DWORD * );
++    HMODULE module = LoadLibraryA( "davhlpr.dll" );
++    WCHAR buffer[MAX_PATH];
++    DWORD ret, size;
++
++    if (!module)
++    {
++        win_skip( "no davhlpr.dll\n" );
++        return;
++    }
++    pDavGetUNCFromHTTPPath = (void *)GetProcAddress( module, "DavGetUNCFromHTTPPath" );
++    ok( pDavGetUNCFromHTTPPath != NULL, "not exported\n" );
++    if (pDavGetUNCFromHTTPPath)
++    {
++        size = ARRAY_SIZE(buffer);
++        ret = pDavGetUNCFromHTTPPath( L"https://server/path", buffer, &size );
++        ok( !ret, "got %lu\n", ret );
++        ok( !wcscmp( buffer, L"\\\\server@SSL\\path" ) || !wcscmp( buffer, L"\\\\server@SSL\\DavWWWRoot\\path" ),
++            "got %s\n", debugstr_w(buffer) );
++    }
++    FreeLibrary( module );
++}
++
++START_TEST(davclnt)
++{
++    WCHAR server[] = L"wine-test.invalid", empty[] = L"", owner[64];
++    OPAQUE_HANDLE handle, handle2;
++    DWORD ret, size;
++
++    ret = DavCancelConnectionsToServer( server, FALSE );
++    ok( ret == WN_NOT_CONNECTED, "got %lu\n", ret );
++    ret = DavCancelConnectionsToServer( NULL, FALSE );
++    ok( ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++    ret = DavCancelConnectionsToServer( empty, FALSE );
++    ok( ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++
++    /* success if the file isn't in the cache */
++    ret = DavInvalidateCache( L"http://wine-test.invalid/file.txt" );
++    ok( !ret, "got %lu\n", ret );
++    ret = DavInvalidateCache( L"\\\\wine-test.invalid\\share\\file.txt" );
++    ok( !ret, "got %lu\n", ret );
++    ret = DavInvalidateCache( NULL );
++    ok( ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++
++    size = 0;
++    ret = DavGetTheLockOwnerOfTheFile( NULL, NULL, &size );
++    ok( ret == ERROR_INVALID_PARAMETER, "got %lu\n", ret );
++    size = ARRAY_SIZE(owner);
++    ret = DavGetTheLockOwnerOfTheFile( L"C:\\windows\\win.ini", owner, &size );
++    ok( ret, "succeeded\n" );
++
++    handle = DavRegisterAuthCallback( auth_callback, 0 );
++    ok( handle, "got no handle\n" );
++    handle2 = DavRegisterAuthCallback( auth_callback, 0 );
++    ok( handle2 && handle2 != handle, "got %#lx and %#lx\n", handle, handle2 );
++    DavUnregisterAuthCallback( handle );
++    DavUnregisterAuthCallback( handle2 );
++
++    test_davhlpr();
++}
+diff --git a/include/davclnt.h b/include/davclnt.h
+index 77c22e07..c36f2006 100644
+--- a/include/davclnt.h
++++ b/include/davclnt.h
+@@ -65,8 +65,11 @@ typedef DWORD (*PFNDAVAUTHCALLBACK_FREECRED)
+ typedef DWORD (*PFNDAVAUTHCALLBACK)
+     (LPWSTR,LPWSTR,DWORD,DWORD,PDAV_CALLBACK_CRED,AUTHNEXTSTEP*,PFNDAVAUTHCALLBACK_FREECRED*);
+ 
++DWORD WINAPI DavCancelConnectionsToServer(LPWSTR,BOOL);
+ DWORD WINAPI DavGetHTTPFromUNCPath(LPCWSTR,LPWSTR,LPDWORD);
+ DWORD WINAPI DavGetUNCFromHTTPPath(LPCWSTR,LPWSTR,LPDWORD);
++DWORD WINAPI DavGetTheLockOwnerOfTheFile(LPCWSTR,PWSTR,PULONG);
++DWORD WINAPI DavInvalidateCache(LPCWSTR);
+ OPAQUE_HANDLE WINAPI DavRegisterAuthCallback(PFNDAVAUTHCALLBACK,ULONG);
+ VOID WINAPI DavUnregisterAuthCallback(OPAQUE_HANDLE);
+ 
+-- 
+2.43.0
+

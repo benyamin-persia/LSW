@@ -1,0 +1,3640 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 00:21:56 +0000
+Subject: [PATCH] portabledevicetypes: New DLL.
+
+The containers for values, keys, variants and lists of values that programs
+use with portable devices and sensors.
+
+portabledeviceapi, sensorsapi: New DLLs.
+
+They report that there are no devices and no sensors.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac                                  |    6 +
+ dlls/portabledeviceapi/Makefile.in            |    8 +
+ dlls/portabledeviceapi/classes.idl            |   42 +
+ dlls/portabledeviceapi/main.c                 |  455 +++++++
+ dlls/portabledeviceapi/portabledeviceapi.spec |    4 +
+ dlls/portabledeviceapi/tests/Makefile.in      |    5 +
+ .../tests/portabledeviceapi.c                 |  118 ++
+ dlls/portabledevicetypes/Makefile.in          |    8 +
+ dlls/portabledevicetypes/classes.idl          |   49 +
+ dlls/portabledevicetypes/main.c               | 1207 +++++++++++++++++
+ .../portabledevicetypes.spec                  |    4 +
+ dlls/portabledevicetypes/tests/Makefile.in    |    5 +
+ .../tests/portabledevicetypes.c               |  308 +++++
+ dlls/sensorsapi/Makefile.in                   |    8 +
+ dlls/sensorsapi/classes.idl                   |   35 +
+ dlls/sensorsapi/main.c                        |  422 ++++++
+ dlls/sensorsapi/sensorsapi.spec               |    4 +
+ dlls/sensorsapi/tests/Makefile.in             |    5 +
+ dlls/sensorsapi/tests/sensorsapi.c            |  120 ++
+ include/Makefile.in                           |    4 +
+ include/portabledeviceapi.idl                 |  175 +++
+ include/portabledevicetypes.idl               |  160 +++
+ include/sensors.h                             |  100 ++
+ include/sensorsapi.idl                        |  154 +++
+ 24 files changed, 3406 insertions(+)
+ create mode 100644 dlls/portabledeviceapi/Makefile.in
+ create mode 100644 dlls/portabledeviceapi/classes.idl
+ create mode 100644 dlls/portabledeviceapi/main.c
+ create mode 100644 dlls/portabledeviceapi/portabledeviceapi.spec
+ create mode 100644 dlls/portabledeviceapi/tests/Makefile.in
+ create mode 100644 dlls/portabledeviceapi/tests/portabledeviceapi.c
+ create mode 100644 dlls/portabledevicetypes/Makefile.in
+ create mode 100644 dlls/portabledevicetypes/classes.idl
+ create mode 100644 dlls/portabledevicetypes/main.c
+ create mode 100644 dlls/portabledevicetypes/portabledevicetypes.spec
+ create mode 100644 dlls/portabledevicetypes/tests/Makefile.in
+ create mode 100644 dlls/portabledevicetypes/tests/portabledevicetypes.c
+ create mode 100644 dlls/sensorsapi/Makefile.in
+ create mode 100644 dlls/sensorsapi/classes.idl
+ create mode 100644 dlls/sensorsapi/main.c
+ create mode 100644 dlls/sensorsapi/sensorsapi.spec
+ create mode 100644 dlls/sensorsapi/tests/Makefile.in
+ create mode 100644 dlls/sensorsapi/tests/sensorsapi.c
+ create mode 100644 include/portabledeviceapi.idl
+ create mode 100644 include/portabledevicetypes.idl
+ create mode 100644 include/sensors.h
+ create mode 100644 include/sensorsapi.idl
+
+diff --git a/configure.ac b/configure.ac
+index 82d51034..6fe87273 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3234,6 +3234,10 @@ WINE_CONFIG_MAKEFILE(dlls/pdh/tests)
+ WINE_CONFIG_MAKEFILE(dlls/perfos)
+ WINE_CONFIG_MAKEFILE(dlls/photometadatahandler)
+ WINE_CONFIG_MAKEFILE(dlls/pidgen)
++WINE_CONFIG_MAKEFILE(dlls/portabledeviceapi)
++WINE_CONFIG_MAKEFILE(dlls/portabledeviceapi/tests)
++WINE_CONFIG_MAKEFILE(dlls/portabledevicetypes)
++WINE_CONFIG_MAKEFILE(dlls/portabledevicetypes/tests)
+ WINE_CONFIG_MAKEFILE(dlls/portcls.sys)
+ WINE_CONFIG_MAKEFILE(dlls/powrprof)
+ WINE_CONFIG_MAKEFILE(dlls/powrprof/tests)
+@@ -3316,6 +3320,8 @@ WINE_CONFIG_MAKEFILE(dlls/secur32)
+ WINE_CONFIG_MAKEFILE(dlls/secur32/tests)
+ WINE_CONFIG_MAKEFILE(dlls/security)
+ WINE_CONFIG_MAKEFILE(dlls/sensapi)
++WINE_CONFIG_MAKEFILE(dlls/sensorsapi)
++WINE_CONFIG_MAKEFILE(dlls/sensorsapi/tests)
+ WINE_CONFIG_MAKEFILE(dlls/serialui)
+ WINE_CONFIG_MAKEFILE(dlls/serialui/tests)
+ WINE_CONFIG_MAKEFILE(dlls/setupapi)
+diff --git a/dlls/portabledeviceapi/Makefile.in b/dlls/portabledeviceapi/Makefile.in
+new file mode 100644
+index 00000000..39928f03
+--- /dev/null
++++ b/dlls/portabledeviceapi/Makefile.in
+@@ -0,0 +1,8 @@
++MODULE    = portabledeviceapi.dll
++IMPORTS   = uuid ole32
++
++EXTRADLLFLAGS = -Wb,--prefer-native
++
++SOURCES = \
++	classes.idl \
++	main.c
+diff --git a/dlls/portabledeviceapi/classes.idl b/dlls/portabledeviceapi/classes.idl
+new file mode 100644
+index 00000000..aadc0e10
+--- /dev/null
++++ b/dlls/portabledeviceapi/classes.idl
+@@ -0,0 +1,42 @@
++/*
++ * Classes of portabledeviceapi.dll
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++[
++    helpstring("PortableDevice"),
++    threading(both),
++    uuid(728a21c5-3d9e-48d7-9810-864848f0f404)
++]
++coclass PortableDevice { interface IUnknown; }
++
++[
++    helpstring("PortableDeviceFTM"),
++    threading(both),
++    uuid(f7c0039a-4762-488a-b4b3-760ef9a1ba9b)
++]
++coclass PortableDeviceFTM { interface IUnknown; }
++
++[
++    helpstring("PortableDeviceManager"),
++    threading(both),
++    uuid(0af10cec-2ecd-4b92-9581-34f6ae0637f3)
++]
++coclass PortableDeviceManager { interface IUnknown; }
+diff --git a/dlls/portabledeviceapi/main.c b/dlls/portabledeviceapi/main.c
+new file mode 100644
+index 00000000..b7a3667c
+--- /dev/null
++++ b/dlls/portabledeviceapi/main.c
+@@ -0,0 +1,455 @@
++/*
++ * Portable devices
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "propsys.h"
++#include "initguid.h"
++#include "portabledeviceapi.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wpd);
++
++/* There are no portable devices. */
++
++static HRESULT unknown_device( const WCHAR *id )
++{
++    WARN( "unknown device %s\n", debugstr_w( id ) );
++    return id ? HRESULT_FROM_WIN32( ERROR_INVALID_DATA ) : E_POINTER;
++}
++
++/***********************************************************************
++ *  IPortableDeviceManager, IPortableDeviceServiceManager
++ */
++
++struct manager
++{
++    IPortableDeviceManager        IPortableDeviceManager_iface;
++    IPortableDeviceServiceManager IPortableDeviceServiceManager_iface;
++    LONG                          ref;
++};
++
++static struct manager *impl_from_IPortableDeviceManager( IPortableDeviceManager *iface )
++{
++    return CONTAINING_RECORD( iface, struct manager, IPortableDeviceManager_iface );
++}
++
++static struct manager *impl_from_IPortableDeviceServiceManager( IPortableDeviceServiceManager *iface )
++{
++    return CONTAINING_RECORD( iface, struct manager, IPortableDeviceServiceManager_iface );
++}
++
++static HRESULT WINAPI manager_QueryInterface( IPortableDeviceManager *iface, REFIID iid, void **obj )
++{
++    struct manager *manager = impl_from_IPortableDeviceManager( iface );
++
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IPortableDeviceManager ))
++        *obj = &manager->IPortableDeviceManager_iface;
++    else if (IsEqualIID( iid, &IID_IPortableDeviceServiceManager ))
++        *obj = &manager->IPortableDeviceServiceManager_iface;
++    else
++    {
++        WARN( "unknown interface %s\n", debugstr_guid( iid ) );
++        *obj = NULL;
++        return E_NOINTERFACE;
++    }
++    IPortableDeviceManager_AddRef( iface );
++    return S_OK;
++}
++
++static ULONG WINAPI manager_AddRef( IPortableDeviceManager *iface )
++{
++    return InterlockedIncrement( &impl_from_IPortableDeviceManager( iface )->ref );
++}
++
++static ULONG WINAPI manager_Release( IPortableDeviceManager *iface )
++{
++    struct manager *manager = impl_from_IPortableDeviceManager( iface );
++    ULONG ref = InterlockedDecrement( &manager->ref );
++
++    if (!ref) free( manager );
++    return ref;
++}
++
++static HRESULT WINAPI manager_GetDevices( IPortableDeviceManager *iface, LPWSTR *ids, DWORD *count )
++{
++    TRACE( "%p, %p, %p\n", iface, ids, count );
++
++    if (!count) return E_POINTER;
++    *count = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_RefreshDeviceList( IPortableDeviceManager *iface )
++{
++    TRACE( "%p\n", iface );
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_GetDeviceFriendlyName( IPortableDeviceManager *iface, LPCWSTR id, WCHAR *name, DWORD *len )
++{
++    TRACE( "%p, %s, %p, %p\n", iface, debugstr_w( id ), name, len );
++    return len ? unknown_device( id ) : E_POINTER;
++}
++
++static HRESULT WINAPI manager_GetDeviceDescription( IPortableDeviceManager *iface, LPCWSTR id, WCHAR *description, DWORD *len )
++{
++    TRACE( "%p, %s, %p, %p\n", iface, debugstr_w( id ), description, len );
++    return len ? unknown_device( id ) : E_POINTER;
++}
++
++static HRESULT WINAPI manager_GetDeviceManufacturer( IPortableDeviceManager *iface, LPCWSTR id, WCHAR *manufacturer, DWORD *len )
++{
++    TRACE( "%p, %s, %p, %p\n", iface, debugstr_w( id ), manufacturer, len );
++    return len ? unknown_device( id ) : E_POINTER;
++}
++
++static HRESULT WINAPI manager_GetDeviceProperty( IPortableDeviceManager *iface, LPCWSTR id, LPCWSTR name, BYTE *data,
++                                                 DWORD *size, DWORD *type )
++{
++    TRACE( "%p, %s, %s, %p, %p, %p\n", iface, debugstr_w( id ), debugstr_w( name ), data, size, type );
++    return name ? unknown_device( id ) : E_POINTER;
++}
++
++static HRESULT WINAPI manager_GetPrivateDevices( IPortableDeviceManager *iface, LPWSTR *ids, DWORD *count )
++{
++    TRACE( "%p, %p, %p\n", iface, ids, count );
++
++    if (!count) return E_POINTER;
++    *count = 0;
++    return S_OK;
++}
++
++static const IPortableDeviceManagerVtbl manager_vtbl =
++{
++    manager_QueryInterface,
++    manager_AddRef,
++    manager_Release,
++    manager_GetDevices,
++    manager_RefreshDeviceList,
++    manager_GetDeviceFriendlyName,
++    manager_GetDeviceDescription,
++    manager_GetDeviceManufacturer,
++    manager_GetDeviceProperty,
++    manager_GetPrivateDevices,
++};
++
++static HRESULT WINAPI service_manager_QueryInterface( IPortableDeviceServiceManager *iface, REFIID iid, void **obj )
++{
++    struct manager *manager = impl_from_IPortableDeviceServiceManager( iface );
++    return IPortableDeviceManager_QueryInterface( &manager->IPortableDeviceManager_iface, iid, obj );
++}
++
++static ULONG WINAPI service_manager_AddRef( IPortableDeviceServiceManager *iface )
++{
++    struct manager *manager = impl_from_IPortableDeviceServiceManager( iface );
++    return IPortableDeviceManager_AddRef( &manager->IPortableDeviceManager_iface );
++}
++
++static ULONG WINAPI service_manager_Release( IPortableDeviceServiceManager *iface )
++{
++    struct manager *manager = impl_from_IPortableDeviceServiceManager( iface );
++    return IPortableDeviceManager_Release( &manager->IPortableDeviceManager_iface );
++}
++
++static HRESULT WINAPI service_manager_GetDeviceServices( IPortableDeviceServiceManager *iface, LPCWSTR id,
++                                                         REFGUID category, LPWSTR *services, DWORD *count )
++{
++    TRACE( "%p, %s, %s, %p, %p\n", iface, debugstr_w( id ), debugstr_guid( category ), services, count );
++
++    if (!count) return E_POINTER;
++    *count = 0;
++    return unknown_device( id );
++}
++
++static HRESULT WINAPI service_manager_GetDeviceForService( IPortableDeviceServiceManager *iface, LPCWSTR service, LPWSTR *id )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_w( service ), id );
++
++    if (!id) return E_POINTER;
++    *id = NULL;
++    return unknown_device( service );
++}
++
++static const IPortableDeviceServiceManagerVtbl service_manager_vtbl =
++{
++    service_manager_QueryInterface,
++    service_manager_AddRef,
++    service_manager_Release,
++    service_manager_GetDeviceServices,
++    service_manager_GetDeviceForService,
++};
++
++static HRESULT manager_create( REFIID iid, void **obj )
++{
++    struct manager *manager;
++    HRESULT hr;
++
++    if (!(manager = malloc( sizeof(*manager) ))) return E_OUTOFMEMORY;
++    manager->IPortableDeviceManager_iface.lpVtbl = &manager_vtbl;
++    manager->IPortableDeviceServiceManager_iface.lpVtbl = &service_manager_vtbl;
++    manager->ref = 1;
++    hr = IPortableDeviceManager_QueryInterface( &manager->IPortableDeviceManager_iface, iid, obj );
++    IPortableDeviceManager_Release( &manager->IPortableDeviceManager_iface );
++    return hr;
++}
++
++/***********************************************************************
++ *  IPortableDevice: never open
++ */
++
++struct device
++{
++    IPortableDevice IPortableDevice_iface;
++    LONG            ref;
++    IUnknown       *marshaler;
++};
++
++static struct device *impl_from_IPortableDevice( IPortableDevice *iface )
++{
++    return CONTAINING_RECORD( iface, struct device, IPortableDevice_iface );
++}
++
++static HRESULT WINAPI device_QueryInterface( IPortableDevice *iface, REFIID iid, void **obj )
++{
++    struct device *device = impl_from_IPortableDevice( iface );
++
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IPortableDevice ))
++    {
++        IPortableDevice_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    if (IsEqualIID( iid, &IID_IMarshal )) return IUnknown_QueryInterface( device->marshaler, iid, obj );
++
++    WARN( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI device_AddRef( IPortableDevice *iface )
++{
++    return InterlockedIncrement( &impl_from_IPortableDevice( iface )->ref );
++}
++
++static ULONG WINAPI device_Release( IPortableDevice *iface )
++{
++    struct device *device = impl_from_IPortableDevice( iface );
++    ULONG ref = InterlockedDecrement( &device->ref );
++
++    if (!ref)
++    {
++        IUnknown_Release( device->marshaler );
++        free( device );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI device_Open( IPortableDevice *iface, LPCWSTR id, IPortableDeviceValues *client )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_w( id ), client );
++
++    if (!id || !client) return E_POINTER;
++    return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
++}
++
++static HRESULT WINAPI device_SendCommand( IPortableDevice *iface, DWORD flags, IPortableDeviceValues *parameters,
++                                          IPortableDeviceValues **results )
++{
++    TRACE( "%p, %#lx, %p, %p\n", iface, flags, parameters, results );
++
++    if (!parameters || !results) return E_POINTER;
++    *results = NULL;
++    return E_WPD_DEVICE_NOT_OPEN;
++}
++
++static HRESULT WINAPI device_Content( IPortableDevice *iface, IPortableDeviceContent **content )
++{
++    TRACE( "%p, %p\n", iface, content );
++
++    if (!content) return E_POINTER;
++    *content = NULL;
++    return E_WPD_DEVICE_NOT_OPEN;
++}
++
++static HRESULT WINAPI device_Capabilities( IPortableDevice *iface, IPortableDeviceCapabilities **capabilities )
++{
++    TRACE( "%p, %p\n", iface, capabilities );
++
++    if (!capabilities) return E_POINTER;
++    *capabilities = NULL;
++    return E_WPD_DEVICE_NOT_OPEN;
++}
++
++static HRESULT WINAPI device_Cancel( IPortableDevice *iface )
++{
++    TRACE( "%p\n", iface );
++    return E_WPD_DEVICE_NOT_OPEN;
++}
++
++static HRESULT WINAPI device_Close( IPortableDevice *iface )
++{
++    TRACE( "%p\n", iface );
++    return E_WPD_DEVICE_NOT_OPEN;
++}
++
++static HRESULT WINAPI device_Advise( IPortableDevice *iface, DWORD flags, IPortableDeviceEventCallback *callback,
++                                     IPortableDeviceValues *parameters, LPWSTR *cookie )
++{
++    TRACE( "%p, %#lx, %p, %p, %p\n", iface, flags, callback, parameters, cookie );
++
++    if (!callback || !cookie) return E_POINTER;
++    *cookie = NULL;
++    return E_WPD_DEVICE_NOT_OPEN;
++}
++
++static HRESULT WINAPI device_Unadvise( IPortableDevice *iface, LPCWSTR cookie )
++{
++    TRACE( "%p, %s\n", iface, debugstr_w( cookie ) );
++    return cookie ? E_WPD_DEVICE_NOT_OPEN : E_POINTER;
++}
++
++static HRESULT WINAPI device_GetPnPDeviceID( IPortableDevice *iface, LPWSTR *id )
++{
++    TRACE( "%p, %p\n", iface, id );
++
++    if (!id) return E_POINTER;
++    *id = NULL;
++    return E_WPD_DEVICE_NOT_OPEN;
++}
++
++static const IPortableDeviceVtbl device_vtbl =
++{
++    device_QueryInterface,
++    device_AddRef,
++    device_Release,
++    device_Open,
++    device_SendCommand,
++    device_Content,
++    device_Capabilities,
++    device_Cancel,
++    device_Close,
++    device_Advise,
++    device_Unadvise,
++    device_GetPnPDeviceID,
++};
++
++static HRESULT device_create( REFIID iid, void **obj )
++{
++    struct device *device;
++    HRESULT hr;
++
++    if (!(device = malloc( sizeof(*device) ))) return E_OUTOFMEMORY;
++    device->IPortableDevice_iface.lpVtbl = &device_vtbl;
++    device->ref = 1;
++    if (FAILED(hr = CoCreateFreeThreadedMarshaler( (IUnknown *)&device->IPortableDevice_iface, &device->marshaler )))
++    {
++        free( device );
++        return hr;
++    }
++    hr = IPortableDevice_QueryInterface( &device->IPortableDevice_iface, iid, obj );
++    IPortableDevice_Release( &device->IPortableDevice_iface );
++    return hr;
++}
++
++/***********************************************************************
++ *  Class objects
++ */
++
++struct factory
++{
++    IClassFactory IClassFactory_iface;
++    HRESULT     (*create)( REFIID iid, void **obj );
++};
++
++static struct factory *impl_from_IClassFactory( IClassFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct factory, IClassFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IClassFactory *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IClassFactory ))
++    {
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IClassFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IClassFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_CreateInstance( IClassFactory *iface, IUnknown *outer, REFIID iid, void **obj )
++{
++    TRACE( "%p, %p, %s, %p\n", iface, outer, debugstr_guid( iid ), obj );
++
++    *obj = NULL;
++    if (outer) return CLASS_E_NOAGGREGATION;
++    return impl_from_IClassFactory( iface )->create( iid, obj );
++}
++
++static HRESULT WINAPI factory_LockServer( IClassFactory *iface, BOOL lock )
++{
++    TRACE( "%p, %d\n", iface, lock );
++    return S_OK;
++}
++
++static const IClassFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_CreateInstance,
++    factory_LockServer,
++};
++
++static struct factory manager_factory = { { &factory_vtbl }, manager_create };
++static struct factory device_factory = { { &factory_vtbl }, device_create };
++
++/***********************************************************************
++ *           DllGetClassObject  (portabledeviceapi.@)
++ */
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID iid, void **obj )
++{
++    struct factory *factory = NULL;
++
++    TRACE( "%s, %s, %p\n", debugstr_guid( clsid ), debugstr_guid( iid ), obj );
++
++    if (IsEqualCLSID( clsid, &CLSID_PortableDeviceManager )) factory = &manager_factory;
++    else if (IsEqualCLSID( clsid, &CLSID_PortableDevice ) || IsEqualCLSID( clsid, &CLSID_PortableDeviceFTM )) factory = &device_factory;
++
++    *obj = NULL;
++    return factory ? IClassFactory_QueryInterface( &factory->IClassFactory_iface, iid, obj ) : CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/portabledeviceapi/portabledeviceapi.spec b/dlls/portabledeviceapi/portabledeviceapi.spec
+new file mode 100644
+index 00000000..b16365d0
+--- /dev/null
++++ b/dlls/portabledeviceapi/portabledeviceapi.spec
+@@ -0,0 +1,4 @@
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall -private DllRegisterServer()
++@ stdcall -private DllUnregisterServer()
+diff --git a/dlls/portabledeviceapi/tests/Makefile.in b/dlls/portabledeviceapi/tests/Makefile.in
+new file mode 100644
+index 00000000..d4013650
+--- /dev/null
++++ b/dlls/portabledeviceapi/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = portabledeviceapi.dll
++IMPORTS   = uuid ole32
++
++SOURCES = \
++	portabledeviceapi.c
+diff --git a/dlls/portabledeviceapi/tests/portabledeviceapi.c b/dlls/portabledeviceapi/tests/portabledeviceapi.c
+new file mode 100644
+index 00000000..7f465b07
+--- /dev/null
++++ b/dlls/portabledeviceapi/tests/portabledeviceapi.c
+@@ -0,0 +1,118 @@
++/*
++ * Tests of portable devices
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "propsys.h"
++#include "initguid.h"
++#include "portabledeviceapi.h"
++#include "wine/test.h"
++
++static void test_manager(void)
++{
++    static const WCHAR id[] = L"\\\\?\\no#such#device";
++    IPortableDeviceServiceManager *services;
++    IPortableDeviceManager *manager;
++    IUnknown *unknown;
++    WCHAR name[100];
++    DWORD count;
++    HRESULT hr;
++
++    hr = CoCreateInstance( &CLSID_PortableDeviceManager, NULL, CLSCTX_INPROC_SERVER, &IID_IPortableDeviceManager, (void **)&manager );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    if (hr != S_OK) return;
++
++    count = 0;
++    hr = IPortableDeviceManager_GetDevices( manager, NULL, &count );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    trace( "%lu devices\n", count );
++    hr = IPortableDeviceManager_GetDevices( manager, NULL, NULL );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++    hr = IPortableDeviceManager_RefreshDeviceList( manager );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    count = 0;
++    hr = IPortableDeviceManager_GetPrivateDevices( manager, NULL, &count );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    count = ARRAY_SIZE(name);
++    hr = IPortableDeviceManager_GetDeviceFriendlyName( manager, id, name, &count );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_DATA ), "got %#lx\n", hr );
++    hr = IPortableDeviceManager_GetDeviceDescription( manager, id, name, &count );
++    ok( hr == HRESULT_FROM_WIN32( ERROR_INVALID_DATA ), "got %#lx\n", hr );
++
++    hr = IPortableDeviceManager_QueryInterface( manager, &IID_IPortableDeviceServiceManager, (void **)&services );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDeviceServiceManager_QueryInterface( services, &IID_IUnknown, (void **)&unknown );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( unknown == (IUnknown *)manager, "got %p instead of %p\n", unknown, manager );
++    IUnknown_Release( unknown );
++    IPortableDeviceServiceManager_Release( services );
++    ok( !IPortableDeviceManager_Release( manager ), "object still referenced\n" );
++}
++
++static void test_device( const CLSID *clsid )
++{
++    static const WCHAR name[] = L"\\\\?\\no#such#device";
++    IPortableDeviceCapabilities *capabilities;
++    IPortableDeviceContent *content;
++    IPortableDeviceValues *values;
++    IPortableDevice *device;
++    IMarshal *marshal;
++    WCHAR *id;
++    HRESULT hr;
++
++    hr = CoCreateInstance( clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IPortableDevice, (void **)&device );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    if (hr != S_OK) return;
++
++    hr = CoCreateInstance( &CLSID_PortableDeviceValues, NULL, CLSCTX_INPROC_SERVER, &IID_IPortableDeviceValues, (void **)&values );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDevice_GetPnPDeviceID( device, &id );
++    ok( hr == E_WPD_DEVICE_NOT_OPEN, "got %#lx\n", hr );
++    hr = IPortableDevice_Content( device, NULL );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++    hr = IPortableDevice_Content( device, &content );
++    ok( hr == E_WPD_DEVICE_NOT_OPEN, "got %#lx\n", hr );
++    hr = IPortableDevice_Capabilities( device, &capabilities );
++    ok( hr == E_WPD_DEVICE_NOT_OPEN, "got %#lx\n", hr );
++    hr = IPortableDevice_Open( device, NULL, values );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++    hr = IPortableDevice_Open( device, name, NULL );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++    hr = IPortableDevice_Open( device, name, values );
++    ok( FAILED(hr), "got %#lx\n", hr );
++    hr = IPortableDevice_QueryInterface( device, &IID_IMarshal, (void **)&marshal );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    if (hr == S_OK) IMarshal_Release( marshal );
++    IPortableDeviceValues_Release( values );
++    ok( !IPortableDevice_Release( device ), "object still referenced\n" );
++}
++
++START_TEST(portabledeviceapi)
++{
++    CoInitialize( NULL );
++    test_manager();
++    test_device( &CLSID_PortableDevice );
++    test_device( &CLSID_PortableDeviceFTM );
++    CoUninitialize();
++}
+diff --git a/dlls/portabledevicetypes/Makefile.in b/dlls/portabledevicetypes/Makefile.in
+new file mode 100644
+index 00000000..07602f0b
+--- /dev/null
++++ b/dlls/portabledevicetypes/Makefile.in
+@@ -0,0 +1,8 @@
++MODULE    = portabledevicetypes.dll
++IMPORTS   = uuid propsys ole32
++
++EXTRADLLFLAGS = -Wb,--prefer-native
++
++SOURCES = \
++	classes.idl \
++	main.c
+diff --git a/dlls/portabledevicetypes/classes.idl b/dlls/portabledevicetypes/classes.idl
+new file mode 100644
+index 00000000..64665d1e
+--- /dev/null
++++ b/dlls/portabledevicetypes/classes.idl
+@@ -0,0 +1,49 @@
++/*
++ * Classes of portabledevicetypes.dll
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++[
++    helpstring("PortableDeviceValues"),
++    threading(both),
++    uuid(0c15d503-d017-47ce-9016-7b3f978721cc)
++]
++coclass PortableDeviceValues { interface IUnknown; }
++
++[
++    helpstring("PortableDeviceKeyCollection"),
++    threading(both),
++    uuid(de2d022d-2480-43be-97f0-d1fa2cf98f4f)
++]
++coclass PortableDeviceKeyCollection { interface IUnknown; }
++
++[
++    helpstring("PortableDevicePropVariantCollection"),
++    threading(both),
++    uuid(08a99e2f-6d6d-4b80-af5a-baf2bcbe4cb9)
++]
++coclass PortableDevicePropVariantCollection { interface IUnknown; }
++
++[
++    helpstring("PortableDeviceValuesCollection"),
++    threading(both),
++    uuid(3882134d-14cf-4220-9cb4-435f86d83f60)
++]
++coclass PortableDeviceValuesCollection { interface IUnknown; }
+diff --git a/dlls/portabledevicetypes/main.c b/dlls/portabledevicetypes/main.c
+new file mode 100644
+index 00000000..09b0147f
+--- /dev/null
++++ b/dlls/portabledevicetypes/main.c
+@@ -0,0 +1,1207 @@
++/*
++ * Containers for portable devices and sensors
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "propsys.h"
++#include "propvarutil.h"
++#include "initguid.h"
++#include "portabledevicetypes.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wpd);
++
++/* All containers are arrays of items: lists use only the key or the value of them. */
++
++struct item
++{
++    PROPERTYKEY key;
++    PROPVARIANT value;
++    BOOL        is_key;  /* the value is a PROPERTYKEY, stored as bytes */
++};
++
++struct container
++{
++    IUnknown         IUnknown_iface;
++    const IID       *iid;
++    LONG             ref;
++    IUnknown        *marshaler;
++    CRITICAL_SECTION cs;
++    struct item     *items;
++    ULONG            count;
++    ULONG            size;
++    VARTYPE          type;  /* of all values in a collection of values */
++};
++
++static struct container *impl_from_IUnknown( IUnknown *iface )
++{
++    return CONTAINING_RECORD( iface, struct container, IUnknown_iface );
++}
++
++static const char *debugstr_key( const PROPERTYKEY *key )
++{
++    if (!key) return "(null)";
++    return wine_dbg_sprintf( "{%s,%lu}", wine_dbgstr_guid( &key->fmtid ), key->pid );
++}
++
++static HRESULT container_QueryInterface( IUnknown *iface, REFIID iid, void **obj )
++{
++    struct container *container = impl_from_IUnknown( iface );
++
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, container->iid ))
++    {
++        IUnknown_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    if (IsEqualIID( iid, &IID_IMarshal )) return IUnknown_QueryInterface( container->marshaler, iid, obj );
++
++    WARN( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG container_AddRef( IUnknown *iface )
++{
++    return InterlockedIncrement( &impl_from_IUnknown( iface )->ref );
++}
++
++static void container_clear( struct container *container )
++{
++    struct item *items;
++    ULONG i, count;
++
++    EnterCriticalSection( &container->cs );
++    items = container->items;
++    count = container->count;
++    container->items = NULL;
++    container->count = container->size = 0;
++    container->type = VT_EMPTY;
++    LeaveCriticalSection( &container->cs );
++
++    for (i = 0; i < count; i++) PropVariantClear( &items[i].value );
++    free( items );
++}
++
++static ULONG container_Release( IUnknown *iface )
++{
++    struct container *container = impl_from_IUnknown( iface );
++    ULONG ref = InterlockedDecrement( &container->ref );
++
++    if (!ref)
++    {
++        container->ref = 1;  /* in case that the values refer to the container */
++        container_clear( container );
++        IUnknown_Release( container->marshaler );
++        DeleteCriticalSection( &container->cs );
++        free( container );
++    }
++    return ref;
++}
++
++/* a buffer without contents isn't supported */
++static HRESULT copy_value( PROPVARIANT *dst, const PROPVARIANT *src )
++{
++    if (src->vt == (VT_VECTOR | VT_UI1) && (!src->caub.pElems || !src->caub.cElems)) return E_INVALIDARG;
++    return PropVariantCopy( dst, src );
++}
++
++/* takes the value */
++static HRESULT container_append( struct container *container, const PROPERTYKEY *key, PROPVARIANT *value, BOOL is_key )
++{
++    struct item *items, *item;
++    ULONG size;
++
++    if (container->count == container->size)
++    {
++        size = max( 8, container->size * 2 );
++        if (!(items = realloc( container->items, size * sizeof(*items) )))
++        {
++            PropVariantClear( value );
++            return E_OUTOFMEMORY;
++        }
++        container->items = items;
++        container->size = size;
++    }
++    item = &container->items[container->count++];
++    memset( item, 0, sizeof(*item) );
++    if (key) item->key = *key;
++    item->value = *value;
++    item->is_key = is_key;
++    return S_OK;
++}
++
++static HRESULT container_remove( struct container *container, ULONG index )
++{
++    PROPVARIANT value;
++
++    EnterCriticalSection( &container->cs );
++    if (index >= container->count)
++    {
++        LeaveCriticalSection( &container->cs );
++        return E_INVALIDARG;
++    }
++    value = container->items[index].value;
++    container->count--;
++    memmove( container->items + index, container->items + index + 1, (container->count - index) * sizeof(*container->items) );
++    LeaveCriticalSection( &container->cs );
++    PropVariantClear( &value );
++    return S_OK;
++}
++
++static struct item *find_item( struct container *container, const PROPERTYKEY *key )
++{
++    ULONG i;
++
++    for (i = 0; i < container->count; i++)
++        if (container->items[i].key.pid == key->pid && IsEqualGUID( &container->items[i].key.fmtid, &key->fmtid ))
++            return &container->items[i];
++    return NULL;
++}
++
++static HRESULT container_set( struct container *container, const PROPERTYKEY *key, const PROPVARIANT *value, BOOL is_key )
++{
++    PROPVARIANT copy, old;
++    struct item *item;
++    HRESULT hr;
++
++    PropVariantInit( &old );
++    if (FAILED(hr = copy_value( &copy, value ))) return hr;
++    EnterCriticalSection( &container->cs );
++    if ((item = find_item( container, key )))
++    {
++        old = item->value;
++        item->value = copy;
++        item->is_key = is_key;
++    }
++    else hr = container_append( container, key, &copy, is_key );
++    LeaveCriticalSection( &container->cs );
++    PropVariantClear( &old );
++    return hr;
++}
++
++/***********************************************************************
++ *  IPortableDeviceValues
++ */
++
++static HRESULT values_set( IPortableDeviceValues *iface, REFPROPERTYKEY key, const PROPVARIANT *value )
++{
++    if (!key || !value) return E_POINTER;
++    return container_set( impl_from_IUnknown( (IUnknown *)iface ), key, value, FALSE );
++}
++
++/* VT_EMPTY: any type */
++static HRESULT values_get( IPortableDeviceValues *iface, REFPROPERTYKEY key, VARTYPE type, PROPVARIANT *value )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++    struct item *item;
++    HRESULT hr;
++
++    if (!key) return E_POINTER;
++    EnterCriticalSection( &container->cs );
++    if (!(item = find_item( container, key ))) hr = HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++    else if (type && (item->value.vt != type || item->is_key)) hr = DISP_E_TYPEMISMATCH;
++    else hr = PropVariantCopy( value, &item->value );
++    LeaveCriticalSection( &container->cs );
++    return hr;
++}
++
++static HRESULT values_get_interface( IPortableDeviceValues *iface, REFPROPERTYKEY key, REFIID iid, void **obj )
++{
++    PROPVARIANT var;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %s, %p\n", iface, debugstr_key( key ), debugstr_guid( iid ), obj );
++
++    if (!obj) return E_POINTER;
++    *obj = NULL;
++    if (FAILED(hr = values_get( iface, key, VT_UNKNOWN, &var ))) return hr;
++    if (!var.punkVal || FAILED(IUnknown_QueryInterface( var.punkVal, iid, obj ))) hr = DISP_E_TYPEMISMATCH;
++    PropVariantClear( &var );
++    return hr;
++}
++
++static HRESULT WINAPI values_QueryInterface( IPortableDeviceValues *iface, REFIID iid, void **obj )
++{
++    return container_QueryInterface( (IUnknown *)iface, iid, obj );
++}
++
++static ULONG WINAPI values_AddRef( IPortableDeviceValues *iface )
++{
++    return container_AddRef( (IUnknown *)iface );
++}
++
++static ULONG WINAPI values_Release( IPortableDeviceValues *iface )
++{
++    return container_Release( (IUnknown *)iface );
++}
++
++static HRESULT WINAPI values_GetCount( IPortableDeviceValues *iface, DWORD *count )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++
++    TRACE( "%p, %p\n", iface, count );
++
++    if (!count) return E_POINTER;
++    *count = container->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI values_Clear( IPortableDeviceValues *iface )
++{
++    TRACE( "%p\n", iface );
++    container_clear( impl_from_IUnknown( (IUnknown *)iface ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI values_GetAt( IPortableDeviceValues *iface, DWORD index, PROPERTYKEY *key, PROPVARIANT *value )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "%p, %lu, %p, %p\n", iface, index, key, value );
++
++    EnterCriticalSection( &container->cs );
++    if (index >= container->count) hr = E_INVALIDARG;
++    else
++    {
++        if (value) hr = PropVariantCopy( value, &container->items[index].value );
++        if (key && SUCCEEDED(hr)) *key = container->items[index].key;
++    }
++    LeaveCriticalSection( &container->cs );
++    return hr;
++}
++
++static HRESULT WINAPI values_SetValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, const PROPVARIANT *value )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++    return values_set( iface, key, value );
++}
++
++static HRESULT WINAPI values_GetValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, PROPVARIANT *value )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    if (!value) return E_POINTER;
++    PropVariantInit( value );
++    return values_get( iface, key, VT_EMPTY, value );
++}
++
++static HRESULT WINAPI values_SetStringValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, LPCWSTR value )
++{
++    PROPVARIANT var = { .vt = VT_LPWSTR };
++
++    TRACE( "%p, %s, %s\n", iface, debugstr_key( key ), debugstr_w( value ) );
++
++    if (!value) return E_POINTER;
++    var.pwszVal = (WCHAR *)value;
++    return values_set( iface, key, &var );
++}
++
++static HRESULT WINAPI values_GetStringValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, LPWSTR *value )
++{
++    PROPVARIANT var;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    if (!value) return E_POINTER;
++    if (FAILED(hr = values_get( iface, key, VT_LPWSTR, &var ))) return hr;
++    *value = var.pwszVal;
++    return S_OK;
++}
++
++static HRESULT WINAPI values_SetUnsignedIntegerValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, ULONG value )
++{
++    PROPVARIANT var = { .vt = VT_UI4 };
++
++    TRACE( "%p, %s, %lu\n", iface, debugstr_key( key ), value );
++
++    var.ulVal = value;
++    return values_set( iface, key, &var );
++}
++
++static HRESULT WINAPI values_GetUnsignedIntegerValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, ULONG *value )
++{
++    PROPVARIANT var;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    if (!value) return E_POINTER;
++    if (FAILED(hr = values_get( iface, key, VT_UI4, &var ))) return hr;
++    *value = var.ulVal;
++    return S_OK;
++}
++
++static HRESULT WINAPI values_SetSignedIntegerValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, LONG value )
++{
++    PROPVARIANT var = { .vt = VT_I4 };
++
++    TRACE( "%p, %s, %ld\n", iface, debugstr_key( key ), value );
++
++    var.lVal = value;
++    return values_set( iface, key, &var );
++}
++
++static HRESULT WINAPI values_GetSignedIntegerValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, LONG *value )
++{
++    PROPVARIANT var;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    if (!value) return E_POINTER;
++    if (FAILED(hr = values_get( iface, key, VT_I4, &var ))) return hr;
++    *value = var.lVal;
++    return S_OK;
++}
++
++static HRESULT WINAPI values_SetUnsignedLargeIntegerValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, ULONGLONG value )
++{
++    PROPVARIANT var = { .vt = VT_UI8 };
++
++    TRACE( "%p, %s, %I64u\n", iface, debugstr_key( key ), value );
++
++    var.uhVal.QuadPart = value;
++    return values_set( iface, key, &var );
++}
++
++static HRESULT WINAPI values_GetUnsignedLargeIntegerValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, ULONGLONG *value )
++{
++    PROPVARIANT var;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    if (!value) return E_POINTER;
++    if (FAILED(hr = values_get( iface, key, VT_UI8, &var ))) return hr;
++    *value = var.uhVal.QuadPart;
++    return S_OK;
++}
++
++static HRESULT WINAPI values_SetSignedLargeIntegerValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, LONGLONG value )
++{
++    PROPVARIANT var = { .vt = VT_I8 };
++
++    TRACE( "%p, %s, %I64d\n", iface, debugstr_key( key ), value );
++
++    var.hVal.QuadPart = value;
++    return values_set( iface, key, &var );
++}
++
++static HRESULT WINAPI values_GetSignedLargeIntegerValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, LONGLONG *value )
++{
++    PROPVARIANT var;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    if (!value) return E_POINTER;
++    if (FAILED(hr = values_get( iface, key, VT_I8, &var ))) return hr;
++    *value = var.hVal.QuadPart;
++    return S_OK;
++}
++
++static HRESULT WINAPI values_SetFloatValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, FLOAT value )
++{
++    PROPVARIANT var = { .vt = VT_R4 };
++
++    TRACE( "%p, %s, %.8e\n", iface, debugstr_key( key ), value );
++
++    var.fltVal = value;
++    return values_set( iface, key, &var );
++}
++
++static HRESULT WINAPI values_GetFloatValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, FLOAT *value )
++{
++    PROPVARIANT var;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    if (!value) return E_POINTER;
++    if (FAILED(hr = values_get( iface, key, VT_R4, &var ))) return hr;
++    *value = var.fltVal;
++    return S_OK;
++}
++
++static HRESULT WINAPI values_SetErrorValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, HRESULT value )
++{
++    PROPVARIANT var = { .vt = VT_ERROR };
++
++    TRACE( "%p, %s, %#lx\n", iface, debugstr_key( key ), value );
++
++    var.scode = value;
++    return values_set( iface, key, &var );
++}
++
++static HRESULT WINAPI values_GetErrorValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, HRESULT *value )
++{
++    PROPVARIANT var;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    if (!value) return E_POINTER;
++    if (FAILED(hr = values_get( iface, key, VT_ERROR, &var ))) return hr;
++    *value = var.scode;
++    return S_OK;
++}
++
++static HRESULT WINAPI values_SetKeyValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, REFPROPERTYKEY value )
++{
++    PROPVARIANT var;
++
++    TRACE( "%p, %s, %s\n", iface, debugstr_key( key ), debugstr_key( value ) );
++
++    if (!key || !value) return E_POINTER;
++    var.vt = VT_VECTOR | VT_UI1;
++    var.caub.pElems = (BYTE *)value;
++    var.caub.cElems = sizeof(*value);
++    return container_set( impl_from_IUnknown( (IUnknown *)iface ), key, &var, TRUE );
++}
++
++static HRESULT WINAPI values_GetKeyValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, PROPERTYKEY *value )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++    struct item *item;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    if (!key || !value) return E_POINTER;
++    EnterCriticalSection( &container->cs );
++    if (!(item = find_item( container, key ))) hr = HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++    else if (!item->is_key) hr = DISP_E_TYPEMISMATCH;
++    else
++    {
++        memcpy( value, item->value.caub.pElems, sizeof(*value) );
++        hr = S_OK;
++    }
++    LeaveCriticalSection( &container->cs );
++    return hr;
++}
++
++static HRESULT WINAPI values_SetBoolValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, BOOL value )
++{
++    PROPVARIANT var = { .vt = VT_BOOL };
++
++    TRACE( "%p, %s, %d\n", iface, debugstr_key( key ), value );
++
++    var.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
++    return values_set( iface, key, &var );
++}
++
++static HRESULT WINAPI values_GetBoolValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, BOOL *value )
++{
++    PROPVARIANT var;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    if (!value) return E_POINTER;
++    if (FAILED(hr = values_get( iface, key, VT_BOOL, &var ))) return hr;
++    *value = var.boolVal != VARIANT_FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI values_SetIUnknownValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, IUnknown *value )
++{
++    PROPVARIANT var = { .vt = VT_UNKNOWN };
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    var.punkVal = value;
++    return values_set( iface, key, &var );
++}
++
++static HRESULT WINAPI values_GetIUnknownValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, IUnknown **value )
++{
++    PROPVARIANT var;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    if (!value) return E_POINTER;
++    if (FAILED(hr = values_get( iface, key, VT_UNKNOWN, &var ))) return hr;
++    *value = var.punkVal;
++    return S_OK;
++}
++
++static HRESULT WINAPI values_SetGuidValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, REFGUID value )
++{
++    PROPVARIANT var = { .vt = VT_CLSID };
++
++    TRACE( "%p, %s, %s\n", iface, debugstr_key( key ), debugstr_guid( value ) );
++
++    if (!value) return E_POINTER;
++    var.puuid = (GUID *)value;
++    return values_set( iface, key, &var );
++}
++
++static HRESULT WINAPI values_GetGuidValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, GUID *value )
++{
++    PROPVARIANT var;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_key( key ), value );
++
++    if (!value) return E_POINTER;
++    if (FAILED(hr = values_get( iface, key, VT_CLSID, &var ))) return hr;
++    *value = *var.puuid;
++    PropVariantClear( &var );
++    return S_OK;
++}
++
++static HRESULT WINAPI values_SetBufferValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, BYTE *value, DWORD size )
++{
++    PROPVARIANT var;
++
++    TRACE( "%p, %s, %p, %lu\n", iface, debugstr_key( key ), value, size );
++
++    var.vt = VT_VECTOR | VT_UI1;
++    var.caub.pElems = value;
++    var.caub.cElems = size;
++    return values_set( iface, key, &var );
++}
++
++static HRESULT WINAPI values_GetBufferValue( IPortableDeviceValues *iface, REFPROPERTYKEY key, BYTE **value, DWORD *size )
++{
++    PROPVARIANT var;
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p, %p\n", iface, debugstr_key( key ), value, size );
++
++    if (!value || !size) return E_POINTER;
++    *value = NULL;
++    *size = 0;
++    if (FAILED(hr = values_get( iface, key, VT_VECTOR | VT_UI1, &var ))) return hr;
++    *value = var.caub.pElems;
++    *size = var.caub.cElems;
++    return S_OK;
++}
++
++static HRESULT WINAPI values_SetIPortableDeviceValuesValue( IPortableDeviceValues *iface, REFPROPERTYKEY key,
++        IPortableDeviceValues *value )
++{
++    return values_SetIUnknownValue( iface, key, (IUnknown *)value );
++}
++
++static HRESULT WINAPI values_GetIPortableDeviceValuesValue( IPortableDeviceValues *iface, REFPROPERTYKEY key,
++        IPortableDeviceValues **value )
++{
++    return values_get_interface( iface, key, &IID_IPortableDeviceValues, (void **)value );
++}
++
++static HRESULT WINAPI values_SetIPortableDevicePropVariantCollectionValue( IPortableDeviceValues *iface, REFPROPERTYKEY key,
++        IPortableDevicePropVariantCollection *value )
++{
++    return values_SetIUnknownValue( iface, key, (IUnknown *)value );
++}
++
++static HRESULT WINAPI values_GetIPortableDevicePropVariantCollectionValue( IPortableDeviceValues *iface, REFPROPERTYKEY key,
++        IPortableDevicePropVariantCollection **value )
++{
++    return values_get_interface( iface, key, &IID_IPortableDevicePropVariantCollection, (void **)value );
++}
++
++static HRESULT WINAPI values_SetIPortableDeviceKeyCollectionValue( IPortableDeviceValues *iface, REFPROPERTYKEY key,
++        IPortableDeviceKeyCollection *value )
++{
++    return values_SetIUnknownValue( iface, key, (IUnknown *)value );
++}
++
++static HRESULT WINAPI values_GetIPortableDeviceKeyCollectionValue( IPortableDeviceValues *iface, REFPROPERTYKEY key,
++        IPortableDeviceKeyCollection **value )
++{
++    return values_get_interface( iface, key, &IID_IPortableDeviceKeyCollection, (void **)value );
++}
++
++static HRESULT WINAPI values_SetIPortableDeviceValuesCollectionValue( IPortableDeviceValues *iface, REFPROPERTYKEY key,
++        IPortableDeviceValuesCollection *value )
++{
++    return values_SetIUnknownValue( iface, key, (IUnknown *)value );
++}
++
++static HRESULT WINAPI values_GetIPortableDeviceValuesCollectionValue( IPortableDeviceValues *iface, REFPROPERTYKEY key,
++        IPortableDeviceValuesCollection **value )
++{
++    return values_get_interface( iface, key, &IID_IPortableDeviceValuesCollection, (void **)value );
++}
++
++static HRESULT WINAPI values_RemoveValue( IPortableDeviceValues *iface, REFPROPERTYKEY key )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++    struct item *item;
++    HRESULT hr;
++
++    TRACE( "%p, %s\n", iface, debugstr_key( key ) );
++
++    if (!key) return E_POINTER;
++    EnterCriticalSection( &container->cs );
++    if ((item = find_item( container, key ))) hr = container_remove( container, item - container->items );
++    else hr = HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++    LeaveCriticalSection( &container->cs );
++    return hr;
++}
++
++static HRESULT WINAPI values_CopyValuesFromPropertyStore( IPortableDeviceValues *iface, IPropertyStore *store )
++{
++    PROPVARIANT value, string;
++    PROPERTYKEY key;
++    DWORD i, count;
++    HRESULT hr;
++
++    TRACE( "%p, %p\n", iface, store );
++
++    if (!store) return E_POINTER;
++    if (FAILED(hr = IPropertyStore_GetCount( store, &count ))) return hr;
++    for (i = 0; i < count; i++)
++    {
++        if (FAILED(hr = IPropertyStore_GetAt( store, i, &key ))) return hr;
++        PropVariantInit( &value );
++        if (FAILED(hr = IPropertyStore_GetValue( store, &key, &value ))) return hr;
++        if (value.vt == VT_BSTR)
++        {
++            string.vt = VT_LPWSTR;
++            string.pwszVal = value.bstrVal ? value.bstrVal : (WCHAR *)L"";
++            hr = values_set( iface, &key, &string );
++        }
++        else hr = values_set( iface, &key, &value );
++        PropVariantClear( &value );
++        if (FAILED(hr)) return hr;
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI values_CopyValuesToPropertyStore( IPortableDeviceValues *iface, IPropertyStore *store )
++{
++    PROPVARIANT value;
++    PROPERTYKEY key;
++    HRESULT hr;
++    DWORD i;
++
++    TRACE( "%p, %p\n", iface, store );
++
++    if (!store) return E_POINTER;
++    for (i = 0; ; i++)
++    {
++        PropVariantInit( &value );
++        if ((hr = values_GetAt( iface, i, &key, &value )) == E_INVALIDARG) return S_OK;
++        if (SUCCEEDED(hr)) hr = IPropertyStore_SetValue( store, &key, &value );
++        PropVariantClear( &value );
++        if (FAILED(hr)) return hr;
++    }
++}
++
++static const IPortableDeviceValuesVtbl values_vtbl =
++{
++    values_QueryInterface,
++    values_AddRef,
++    values_Release,
++    values_GetCount,
++    values_GetAt,
++    values_SetValue,
++    values_GetValue,
++    values_SetStringValue,
++    values_GetStringValue,
++    values_SetUnsignedIntegerValue,
++    values_GetUnsignedIntegerValue,
++    values_SetSignedIntegerValue,
++    values_GetSignedIntegerValue,
++    values_SetUnsignedLargeIntegerValue,
++    values_GetUnsignedLargeIntegerValue,
++    values_SetSignedLargeIntegerValue,
++    values_GetSignedLargeIntegerValue,
++    values_SetFloatValue,
++    values_GetFloatValue,
++    values_SetErrorValue,
++    values_GetErrorValue,
++    values_SetKeyValue,
++    values_GetKeyValue,
++    values_SetBoolValue,
++    values_GetBoolValue,
++    values_SetIUnknownValue,
++    values_GetIUnknownValue,
++    values_SetGuidValue,
++    values_GetGuidValue,
++    values_SetBufferValue,
++    values_GetBufferValue,
++    values_SetIPortableDeviceValuesValue,
++    values_GetIPortableDeviceValuesValue,
++    values_SetIPortableDevicePropVariantCollectionValue,
++    values_GetIPortableDevicePropVariantCollectionValue,
++    values_SetIPortableDeviceKeyCollectionValue,
++    values_GetIPortableDeviceKeyCollectionValue,
++    values_SetIPortableDeviceValuesCollectionValue,
++    values_GetIPortableDeviceValuesCollectionValue,
++    values_RemoveValue,
++    values_CopyValuesFromPropertyStore,
++    values_CopyValuesToPropertyStore,
++    values_Clear,
++};
++
++/***********************************************************************
++ *  IPortableDeviceKeyCollection
++ */
++
++static HRESULT WINAPI keys_QueryInterface( IPortableDeviceKeyCollection *iface, REFIID iid, void **obj )
++{
++    return container_QueryInterface( (IUnknown *)iface, iid, obj );
++}
++
++static ULONG WINAPI keys_AddRef( IPortableDeviceKeyCollection *iface )
++{
++    return container_AddRef( (IUnknown *)iface );
++}
++
++static ULONG WINAPI keys_Release( IPortableDeviceKeyCollection *iface )
++{
++    return container_Release( (IUnknown *)iface );
++}
++
++static HRESULT WINAPI keys_GetCount( IPortableDeviceKeyCollection *iface, DWORD *count )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++
++    TRACE( "%p, %p\n", iface, count );
++
++    if (!count) return E_POINTER;
++    *count = container->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI keys_Clear( IPortableDeviceKeyCollection *iface )
++{
++    TRACE( "%p\n", iface );
++    container_clear( impl_from_IUnknown( (IUnknown *)iface ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI keys_RemoveAt( IPortableDeviceKeyCollection *iface, DWORD index )
++{
++    TRACE( "%p, %lu\n", iface, index );
++    return container_remove( impl_from_IUnknown( (IUnknown *)iface ), index );
++}
++
++static HRESULT WINAPI keys_GetAt( IPortableDeviceKeyCollection *iface, DWORD index, PROPERTYKEY *key )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++    HRESULT hr = E_INVALIDARG;
++
++    TRACE( "%p, %lu, %p\n", iface, index, key );
++
++    if (!key) return E_POINTER;
++    EnterCriticalSection( &container->cs );
++    if (index < container->count)
++    {
++        *key = container->items[index].key;
++        hr = S_OK;
++    }
++    LeaveCriticalSection( &container->cs );
++    return hr;
++}
++
++static HRESULT WINAPI keys_Add( IPortableDeviceKeyCollection *iface, REFPROPERTYKEY key )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++    PROPVARIANT value;
++    HRESULT hr;
++
++    TRACE( "%p, %s\n", iface, debugstr_key( key ) );
++
++    if (!key) return E_POINTER;
++    PropVariantInit( &value );
++    EnterCriticalSection( &container->cs );
++    hr = container_append( container, key, &value, FALSE );
++    LeaveCriticalSection( &container->cs );
++    return hr;
++}
++
++static const IPortableDeviceKeyCollectionVtbl keys_vtbl =
++{
++    keys_QueryInterface,
++    keys_AddRef,
++    keys_Release,
++    keys_GetCount,
++    keys_GetAt,
++    keys_Add,
++    keys_Clear,
++    keys_RemoveAt,
++};
++
++/***********************************************************************
++ *  IPortableDevicePropVariantCollection: all values have the same type
++ */
++
++static HRESULT WINAPI variants_QueryInterface( IPortableDevicePropVariantCollection *iface, REFIID iid, void **obj )
++{
++    return container_QueryInterface( (IUnknown *)iface, iid, obj );
++}
++
++static ULONG WINAPI variants_AddRef( IPortableDevicePropVariantCollection *iface )
++{
++    return container_AddRef( (IUnknown *)iface );
++}
++
++static ULONG WINAPI variants_Release( IPortableDevicePropVariantCollection *iface )
++{
++    return container_Release( (IUnknown *)iface );
++}
++
++static HRESULT WINAPI variants_GetCount( IPortableDevicePropVariantCollection *iface, DWORD *count )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++
++    TRACE( "%p, %p\n", iface, count );
++
++    if (!count) return E_POINTER;
++    *count = container->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI variants_Clear( IPortableDevicePropVariantCollection *iface )
++{
++    TRACE( "%p\n", iface );
++    container_clear( impl_from_IUnknown( (IUnknown *)iface ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI variants_RemoveAt( IPortableDevicePropVariantCollection *iface, DWORD index )
++{
++    TRACE( "%p, %lu\n", iface, index );
++    return container_remove( impl_from_IUnknown( (IUnknown *)iface ), index );
++}
++
++static HRESULT WINAPI variants_GetAt( IPortableDevicePropVariantCollection *iface, DWORD index, PROPVARIANT *value )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++    HRESULT hr = E_INVALIDARG;
++
++    TRACE( "%p, %lu, %p\n", iface, index, value );
++
++    if (!value) return E_POINTER;
++    PropVariantInit( value );
++    EnterCriticalSection( &container->cs );
++    if (index < container->count) hr = PropVariantCopy( value, &container->items[index].value );
++    LeaveCriticalSection( &container->cs );
++    return hr;
++}
++
++static HRESULT WINAPI variants_Add( IPortableDevicePropVariantCollection *iface, const PROPVARIANT *value )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++    PROPVARIANT copy;
++    HRESULT hr;
++
++    TRACE( "%p, %p\n", iface, value );
++
++    if (!value) return E_POINTER;
++    PropVariantInit( &copy );
++    EnterCriticalSection( &container->cs );
++    if (container->type == VT_EMPTY || container->type == value->vt) hr = copy_value( &copy, value );
++    else hr = PropVariantChangeType( &copy, value, 0, container->type );
++    if (SUCCEEDED(hr) && SUCCEEDED(hr = container_append( container, NULL, &copy, FALSE )) && !container->type)
++        container->type = value->vt;
++    LeaveCriticalSection( &container->cs );
++    return hr;
++}
++
++static HRESULT WINAPI variants_GetType( IPortableDevicePropVariantCollection *iface, VARTYPE *type )
++{
++    TRACE( "%p, %p\n", iface, type );
++
++    if (!type) return E_POINTER;
++    *type = impl_from_IUnknown( (IUnknown *)iface )->type;
++    return S_OK;
++}
++
++static HRESULT WINAPI variants_ChangeType( IPortableDevicePropVariantCollection *iface, VARTYPE type )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++    PROPVARIANT *values;
++    HRESULT hr = S_OK;
++    ULONG i;
++
++    TRACE( "%p, %#x\n", iface, type );
++
++    EnterCriticalSection( &container->cs );
++    if ((values = calloc( max( 1, container->count ), sizeof(*values) )))
++    {
++        for (i = 0; i < container->count && SUCCEEDED(hr); i++)
++        {
++            if (container->items[i].value.vt == type) hr = PropVariantCopy( &values[i], &container->items[i].value );
++            else hr = PropVariantChangeType( &values[i], &container->items[i].value, 0, type );
++        }
++        if (SUCCEEDED(hr))
++        {
++            for (i = 0; i < container->count; i++)
++            {
++                PropVariantClear( &container->items[i].value );
++                container->items[i].value = values[i];
++            }
++            container->type = type;
++        }
++        else while (i--) PropVariantClear( &values[i] );
++        free( values );
++    }
++    else hr = E_OUTOFMEMORY;
++    LeaveCriticalSection( &container->cs );
++    return hr;
++}
++
++static const IPortableDevicePropVariantCollectionVtbl variants_vtbl =
++{
++    variants_QueryInterface,
++    variants_AddRef,
++    variants_Release,
++    variants_GetCount,
++    variants_GetAt,
++    variants_Add,
++    variants_GetType,
++    variants_ChangeType,
++    variants_Clear,
++    variants_RemoveAt,
++};
++
++/***********************************************************************
++ *  IPortableDeviceValuesCollection
++ */
++
++static HRESULT WINAPI list_QueryInterface( IPortableDeviceValuesCollection *iface, REFIID iid, void **obj )
++{
++    return container_QueryInterface( (IUnknown *)iface, iid, obj );
++}
++
++static ULONG WINAPI list_AddRef( IPortableDeviceValuesCollection *iface )
++{
++    return container_AddRef( (IUnknown *)iface );
++}
++
++static ULONG WINAPI list_Release( IPortableDeviceValuesCollection *iface )
++{
++    return container_Release( (IUnknown *)iface );
++}
++
++static HRESULT WINAPI list_GetCount( IPortableDeviceValuesCollection *iface, DWORD *count )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++
++    TRACE( "%p, %p\n", iface, count );
++
++    if (!count) return E_POINTER;
++    *count = container->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI list_Clear( IPortableDeviceValuesCollection *iface )
++{
++    TRACE( "%p\n", iface );
++    container_clear( impl_from_IUnknown( (IUnknown *)iface ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI list_RemoveAt( IPortableDeviceValuesCollection *iface, DWORD index )
++{
++    TRACE( "%p, %lu\n", iface, index );
++    return container_remove( impl_from_IUnknown( (IUnknown *)iface ), index );
++}
++
++static HRESULT WINAPI list_GetAt( IPortableDeviceValuesCollection *iface, DWORD index, IPortableDeviceValues **values )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++    HRESULT hr = E_INVALIDARG;
++
++    TRACE( "%p, %lu, %p\n", iface, index, values );
++
++    if (!values) return E_POINTER;
++    *values = NULL;
++    EnterCriticalSection( &container->cs );
++    if (index < container->count)
++    {
++        if ((*values = (IPortableDeviceValues *)container->items[index].value.punkVal))
++        {
++            IPortableDeviceValues_AddRef( *values );
++            hr = S_OK;
++        }
++        else hr = E_UNEXPECTED;
++    }
++    LeaveCriticalSection( &container->cs );
++    return hr;
++}
++
++static HRESULT WINAPI list_Add( IPortableDeviceValuesCollection *iface, IPortableDeviceValues *values )
++{
++    struct container *container = impl_from_IUnknown( (IUnknown *)iface );
++    PROPVARIANT value;
++    HRESULT hr;
++
++    TRACE( "%p, %p\n", iface, values );
++
++    value.vt = VT_UNKNOWN;
++    value.punkVal = (IUnknown *)values;
++    if (values) IPortableDeviceValues_AddRef( values );
++    EnterCriticalSection( &container->cs );
++    hr = container_append( container, NULL, &value, FALSE );
++    LeaveCriticalSection( &container->cs );
++    return hr;
++}
++
++static const IPortableDeviceValuesCollectionVtbl list_vtbl =
++{
++    list_QueryInterface,
++    list_AddRef,
++    list_Release,
++    list_GetCount,
++    list_GetAt,
++    list_Add,
++    list_Clear,
++    list_RemoveAt,
++};
++
++/***********************************************************************
++ *  Class objects
++ */
++
++static HRESULT container_create( const void *vtbl, REFIID own_iid, REFIID iid, void **obj )
++{
++    struct container *container;
++    HRESULT hr;
++
++    if (!(container = calloc( 1, sizeof(*container) ))) return E_OUTOFMEMORY;
++    container->IUnknown_iface.lpVtbl = vtbl;
++    container->iid = own_iid;
++    container->ref = 1;
++    if (FAILED(hr = CoCreateFreeThreadedMarshaler( &container->IUnknown_iface, &container->marshaler )))
++    {
++        free( container );
++        return hr;
++    }
++    InitializeCriticalSection( &container->cs );
++    hr = IUnknown_QueryInterface( &container->IUnknown_iface, iid, obj );
++    IUnknown_Release( &container->IUnknown_iface );
++    return hr;
++}
++
++static HRESULT values_create( REFIID iid, void **obj )
++{
++    return container_create( &values_vtbl, &IID_IPortableDeviceValues, iid, obj );
++}
++
++static HRESULT keys_create( REFIID iid, void **obj )
++{
++    return container_create( &keys_vtbl, &IID_IPortableDeviceKeyCollection, iid, obj );
++}
++
++static HRESULT variants_create( REFIID iid, void **obj )
++{
++    return container_create( &variants_vtbl, &IID_IPortableDevicePropVariantCollection, iid, obj );
++}
++
++static HRESULT list_create( REFIID iid, void **obj )
++{
++    return container_create( &list_vtbl, &IID_IPortableDeviceValuesCollection, iid, obj );
++}
++
++struct factory
++{
++    IClassFactory IClassFactory_iface;
++    HRESULT     (*create)( REFIID iid, void **obj );
++};
++
++static struct factory *impl_from_IClassFactory( IClassFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct factory, IClassFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IClassFactory *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IClassFactory ))
++    {
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IClassFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IClassFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_CreateInstance( IClassFactory *iface, IUnknown *outer, REFIID iid, void **obj )
++{
++    TRACE( "%p, %p, %s, %p\n", iface, outer, debugstr_guid( iid ), obj );
++
++    *obj = NULL;
++    if (outer) return CLASS_E_NOAGGREGATION;
++    return impl_from_IClassFactory( iface )->create( iid, obj );
++}
++
++static HRESULT WINAPI factory_LockServer( IClassFactory *iface, BOOL lock )
++{
++    TRACE( "%p, %d\n", iface, lock );
++    return S_OK;
++}
++
++static const IClassFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_CreateInstance,
++    factory_LockServer,
++};
++
++static struct factory values_factory = { { &factory_vtbl }, values_create };
++static struct factory keys_factory = { { &factory_vtbl }, keys_create };
++static struct factory variants_factory = { { &factory_vtbl }, variants_create };
++static struct factory list_factory = { { &factory_vtbl }, list_create };
++
++/***********************************************************************
++ *           DllGetClassObject  (portabledevicetypes.@)
++ */
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID iid, void **obj )
++{
++    struct factory *factory = NULL;
++
++    TRACE( "%s, %s, %p\n", debugstr_guid( clsid ), debugstr_guid( iid ), obj );
++
++    if (IsEqualCLSID( clsid, &CLSID_PortableDeviceValues )) factory = &values_factory;
++    else if (IsEqualCLSID( clsid, &CLSID_PortableDeviceKeyCollection )) factory = &keys_factory;
++    else if (IsEqualCLSID( clsid, &CLSID_PortableDevicePropVariantCollection )) factory = &variants_factory;
++    else if (IsEqualCLSID( clsid, &CLSID_PortableDeviceValuesCollection )) factory = &list_factory;
++
++    *obj = NULL;
++    return factory ? IClassFactory_QueryInterface( &factory->IClassFactory_iface, iid, obj ) : CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/portabledevicetypes/portabledevicetypes.spec b/dlls/portabledevicetypes/portabledevicetypes.spec
+new file mode 100644
+index 00000000..b16365d0
+--- /dev/null
++++ b/dlls/portabledevicetypes/portabledevicetypes.spec
+@@ -0,0 +1,4 @@
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall -private DllRegisterServer()
++@ stdcall -private DllUnregisterServer()
+diff --git a/dlls/portabledevicetypes/tests/Makefile.in b/dlls/portabledevicetypes/tests/Makefile.in
+new file mode 100644
+index 00000000..7f57eadd
+--- /dev/null
++++ b/dlls/portabledevicetypes/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = portabledevicetypes.dll
++IMPORTS   = uuid propsys ole32 oleaut32
++
++SOURCES = \
++	portabledevicetypes.c
+diff --git a/dlls/portabledevicetypes/tests/portabledevicetypes.c b/dlls/portabledevicetypes/tests/portabledevicetypes.c
+new file mode 100644
+index 00000000..ec1b988c
+--- /dev/null
++++ b/dlls/portabledevicetypes/tests/portabledevicetypes.c
+@@ -0,0 +1,308 @@
++/*
++ * Tests of the containers for portable devices
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "propsys.h"
++#include "propvarutil.h"
++#include "initguid.h"
++#include "portabledevicetypes.h"
++#include "wine/test.h"
++
++#define NOT_FOUND HRESULT_FROM_WIN32( ERROR_NOT_FOUND )
++
++static const PROPERTYKEY key1 = { { 0x11111111, 1, 2, { 1, 2, 3, 4, 5, 6, 7, 8 } }, 2 };
++static const PROPERTYKEY key2 = { { 0x11111111, 1, 2, { 1, 2, 3, 4, 5, 6, 7, 8 } }, 3 };
++static const PROPERTYKEY key3 = { { 0x22222222, 1, 2, { 1, 2, 3, 4, 5, 6, 7, 8 } }, 2 };
++
++static IPortableDeviceValues *create_values(void)
++{
++    IPortableDeviceValues *values = NULL;
++    HRESULT hr;
++
++    hr = CoCreateInstance( &CLSID_PortableDeviceValues, NULL, CLSCTX_INPROC_SERVER, &IID_IPortableDeviceValues, (void **)&values );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    return values;
++}
++
++static LONG get_refcount( void *obj )
++{
++    IUnknown_AddRef( (IUnknown *)obj );
++    return IUnknown_Release( (IUnknown *)obj );
++}
++
++#define check_count( obj, expect ) do { DWORD count = 0xdeadbeef; HRESULT hr2 = (obj)->lpVtbl->GetCount( obj, &count ); \
++    ok( hr2 == S_OK, "got %#lx\n", hr2 ); ok( count == (expect), "got %lu\n", count ); } while (0)
++
++static void test_values(void)
++{
++    static BYTE bytes[] = { 1, 2, 3, 4, 5 };
++    IPortableDeviceValuesCollection *collection;
++    IPortableDeviceKeyCollection *keys;
++    IPortableDeviceValues *values, *inner, *other;
++    IPropertyStore *store;
++    PROPVARIANT var;
++    IUnknown *unknown;
++    PROPERTYKEY key;
++    LONGLONG large;
++    ULONGLONG ularge;
++    HRESULT hr, error;
++    WCHAR *string;
++    BYTE *buffer;
++    DWORD size;
++    FLOAT real;
++    ULONG number;
++    LONG integer;
++    GUID guid;
++    BOOL flag;
++
++    if (!(values = create_values())) return;
++    check_count( values, 0 );
++    hr = IPortableDeviceValues_GetCount( values, NULL );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_GetAt( values, 0, &key, NULL );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_GetStringValue( values, &key1, &string );
++    ok( hr == NOT_FOUND, "got %#lx\n", hr );
++
++    hr = IPortableDeviceValues_SetStringValue( values, &key1, L"text" );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_count( values, 1 );
++    hr = IPortableDeviceValues_GetStringValue( values, &key1, &string );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !lstrcmpW( string, L"text" ), "got %s\n", wine_dbgstr_w( string ) );
++    CoTaskMemFree( string );
++    hr = IPortableDeviceValues_GetUnsignedIntegerValue( values, &key1, &number );
++    ok( hr == DISP_E_TYPEMISMATCH, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_GetStringValue( values, &key2, &string );
++    ok( hr == NOT_FOUND, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_GetStringValue( values, &key3, &string );
++    ok( hr == NOT_FOUND, "got %#lx\n", hr );
++
++    hr = IPortableDeviceValues_SetUnsignedIntegerValue( values, &key1, 0xffffffff );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_count( values, 1 );
++    hr = IPortableDeviceValues_GetUnsignedIntegerValue( values, &key1, &number );
++    ok( hr == S_OK && number == 0xffffffff, "got %#lx, %#lx\n", hr, number );
++    hr = IPortableDeviceValues_SetSignedIntegerValue( values, &key2, -7 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_count( values, 2 );
++    hr = IPortableDeviceValues_GetSignedIntegerValue( values, &key2, &integer );
++    ok( hr == S_OK && integer == -7, "got %#lx, %ld\n", hr, integer );
++    hr = IPortableDeviceValues_SetUnsignedLargeIntegerValue( values, &key3, ~(ULONGLONG)1 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_GetUnsignedLargeIntegerValue( values, &key3, &ularge );
++    ok( hr == S_OK && ularge == ~(ULONGLONG)1, "got %#lx, %I64u\n", hr, ularge );
++    hr = IPortableDeviceValues_SetSignedLargeIntegerValue( values, &key3, -((LONGLONG)1 << 40) );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_GetSignedLargeIntegerValue( values, &key3, &large );
++    ok( hr == S_OK && large == -((LONGLONG)1 << 40), "got %#lx, %I64d\n", hr, large );
++    hr = IPortableDeviceValues_SetFloatValue( values, &key3, 1.5f );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_GetFloatValue( values, &key3, &real );
++    ok( hr == S_OK && real == 1.5f, "got %#lx, %f\n", hr, real );
++    hr = IPortableDeviceValues_SetErrorValue( values, &key3, E_ACCESSDENIED );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_GetErrorValue( values, &key3, &error );
++    ok( hr == S_OK && error == E_ACCESSDENIED, "got %#lx, %#lx\n", hr, error );
++    hr = IPortableDeviceValues_SetBoolValue( values, &key3, 5 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_GetBoolValue( values, &key3, &flag );
++    ok( hr == S_OK && flag == TRUE, "got %#lx, %d\n", hr, flag );
++    PropVariantInit( &var );
++    hr = IPortableDeviceValues_GetValue( values, &key3, &var );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( var.vt == VT_BOOL && var.boolVal == VARIANT_TRUE, "got %#x, %d\n", var.vt, var.boolVal );
++    hr = IPortableDeviceValues_SetGuidValue( values, &key3, &key1.fmtid );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_GetGuidValue( values, &key3, &guid );
++    ok( hr == S_OK && IsEqualGUID( &guid, &key1.fmtid ), "got %#lx, %s\n", hr, wine_dbgstr_guid( &guid ) );
++    hr = IPortableDeviceValues_SetKeyValue( values, &key3, &key2 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    memset( &key, 0, sizeof(key) );
++    hr = IPortableDeviceValues_GetKeyValue( values, &key3, &key );
++    ok( hr == S_OK && !memcmp( &key, &key2, sizeof(key) ), "got %#lx, %s, %lu\n", hr, wine_dbgstr_guid( &key.fmtid ), key.pid );
++    hr = IPortableDeviceValues_GetGuidValue( values, &key3, &guid );
++    ok( hr == DISP_E_TYPEMISMATCH, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_SetBufferValue( values, &key3, bytes, sizeof(bytes) );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_GetKeyValue( values, &key3, &key );
++    ok( hr == DISP_E_TYPEMISMATCH, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_GetBufferValue( values, &key3, &buffer, &size );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( size == sizeof(bytes) && !memcmp( buffer, bytes, sizeof(bytes) ), "wrong data, %lu bytes\n", size );
++    ok( buffer != bytes, "not a copy\n" );
++    CoTaskMemFree( buffer );
++    check_count( values, 3 );
++
++    hr = IPortableDeviceValues_GetAt( values, 1, &key, &var );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( var.vt == VT_I4 && var.lVal == -7, "got %#x, %ld\n", var.vt, var.lVal );
++    ok( key.pid == key2.pid, "got %lu\n", key.pid );
++    hr = IPortableDeviceValues_GetAt( values, 1, NULL, NULL );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_RemoveValue( values, &key2 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_count( values, 2 );
++    hr = IPortableDeviceValues_GetSignedIntegerValue( values, &key2, &integer );
++    ok( hr == NOT_FOUND, "got %#lx\n", hr );
++
++    /* interfaces */
++    inner = create_values();
++    hr = IPortableDeviceValues_SetIPortableDeviceValuesValue( values, &key2, inner );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( get_refcount( inner ) == 2, "got %ld\n", get_refcount( inner ) );
++    hr = IPortableDeviceValues_GetIPortableDeviceValuesValue( values, &key2, &other );
++    ok( hr == S_OK && other == inner, "got %#lx, %p instead of %p\n", hr, other, inner );
++    IPortableDeviceValues_Release( other );
++    hr = IPortableDeviceValues_GetIUnknownValue( values, &key2, &unknown );
++    ok( hr == S_OK && unknown == (IUnknown *)inner, "got %#lx, %p instead of %p\n", hr, unknown, inner );
++    IUnknown_Release( unknown );
++    hr = IPortableDeviceValues_GetIPortableDeviceKeyCollectionValue( values, &key2, &keys );
++    ok( hr == DISP_E_TYPEMISMATCH, "got %#lx\n", hr );
++    hr = IPortableDeviceValues_Clear( values );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_count( values, 0 );
++    ok( get_refcount( inner ) == 1, "got %ld\n", get_refcount( inner ) );
++
++    /* property stores */
++    hr = PSCreateMemoryPropertyStore( &IID_IPropertyStore, (void **)&store );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    var.vt = VT_BSTR;
++    var.bstrVal = SysAllocString( L"from the store" );
++    hr = IPropertyStore_SetValue( store, &key1, &var );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    PropVariantClear( &var );
++    hr = IPortableDeviceValues_CopyValuesFromPropertyStore( values, store );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_count( values, 1 );
++    hr = IPortableDeviceValues_GetStringValue( values, &key1, &string );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !lstrcmpW( string, L"from the store" ), "got %s\n", wine_dbgstr_w( string ) );
++    CoTaskMemFree( string );
++    IPortableDeviceValues_SetUnsignedIntegerValue( values, &key2, 12 );
++    hr = IPortableDeviceValues_CopyValuesToPropertyStore( values, store );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPropertyStore_GetValue( store, &key2, &var );
++    ok( hr == S_OK && var.vt == VT_UI4 && var.ulVal == 12, "got %#lx, %#x, %lu\n", hr, var.vt, var.ulVal );
++    IPropertyStore_Release( store );
++
++    /* a list of values refers to them */
++    hr = CoCreateInstance( &CLSID_PortableDeviceValuesCollection, NULL, CLSCTX_INPROC_SERVER,
++                           &IID_IPortableDeviceValuesCollection, (void **)&collection );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDeviceValuesCollection_Add( collection, inner );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_count( collection, 1 );
++    hr = IPortableDeviceValuesCollection_GetAt( collection, 0, &other );
++    ok( hr == S_OK && other == inner, "got %#lx, %p instead of %p\n", hr, other, inner );
++    IPortableDeviceValues_Release( other );
++    hr = IPortableDeviceValuesCollection_GetAt( collection, 1, &other );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = IPortableDeviceValuesCollection_RemoveAt( collection, 0 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDeviceValuesCollection_RemoveAt( collection, 0 );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    ok( get_refcount( inner ) == 1, "got %ld\n", get_refcount( inner ) );
++    ok( !IPortableDeviceValuesCollection_Release( collection ), "object still referenced\n" );
++
++    ok( !IPortableDeviceValues_Release( inner ), "object still referenced\n" );
++    ok( !IPortableDeviceValues_Release( values ), "object still referenced\n" );
++}
++
++static void test_collections(void)
++{
++    IPortableDevicePropVariantCollection *variants;
++    IPortableDeviceKeyCollection *keys;
++    PROPVARIANT var;
++    PROPERTYKEY key;
++    VARTYPE type;
++    HRESULT hr;
++    DWORD i;
++
++    hr = CoCreateInstance( &CLSID_PortableDeviceKeyCollection, NULL, CLSCTX_INPROC_SERVER,
++                           &IID_IPortableDeviceKeyCollection, (void **)&keys );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    for (i = 0; i < 100; i++)
++    {
++        key = key1;
++        key.pid = i;
++        hr = IPortableDeviceKeyCollection_Add( keys, &key );
++        ok( hr == S_OK, "got %#lx\n", hr );
++    }
++    check_count( keys, 100 );
++    hr = IPortableDeviceKeyCollection_RemoveAt( keys, 50 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDeviceKeyCollection_GetAt( keys, 49, &key );
++    ok( hr == S_OK && key.pid == 49, "got %#lx, %lu\n", hr, key.pid );
++    hr = IPortableDeviceKeyCollection_GetAt( keys, 50, &key );
++    ok( hr == S_OK && key.pid == 51, "got %#lx, %lu\n", hr, key.pid );
++    hr = IPortableDeviceKeyCollection_GetAt( keys, 99, &key );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = IPortableDeviceKeyCollection_GetAt( keys, 0, NULL );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++    hr = IPortableDeviceKeyCollection_Clear( keys );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_count( keys, 0 );
++    ok( !IPortableDeviceKeyCollection_Release( keys ), "object still referenced\n" );
++
++    hr = CoCreateInstance( &CLSID_PortableDevicePropVariantCollection, NULL, CLSCTX_INPROC_SERVER,
++                           &IID_IPortableDevicePropVariantCollection, (void **)&variants );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    var.vt = VT_UI4;
++    var.ulVal = 5;
++    hr = IPortableDevicePropVariantCollection_Add( variants, &var );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDevicePropVariantCollection_GetType( variants, &type );
++    ok( hr == S_OK && type == VT_UI4, "got %#lx, %#x\n", hr, type );
++    var.vt = VT_UI8;
++    var.uhVal.QuadPart = 6;
++    hr = IPortableDevicePropVariantCollection_Add( variants, &var );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDevicePropVariantCollection_GetAt( variants, 1, &var );
++    ok( hr == S_OK && var.vt == VT_UI4 && var.ulVal == 6, "got %#lx, %#x, %lu\n", hr, var.vt, var.ulVal );
++    var.vt = VT_LPWSTR;
++    var.pwszVal = (WCHAR *)L"not a number";
++    hr = IPortableDevicePropVariantCollection_Add( variants, &var );
++    ok( FAILED(hr), "got %#lx\n", hr );
++    check_count( variants, 2 );
++    hr = IPortableDevicePropVariantCollection_ChangeType( variants, VT_UI8 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IPortableDevicePropVariantCollection_GetAt( variants, 0, &var );
++    ok( hr == S_OK && var.vt == VT_UI8 && var.uhVal.QuadPart == 5, "got %#lx, %#x\n", hr, var.vt );
++    hr = IPortableDevicePropVariantCollection_GetAt( variants, 2, &var );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = IPortableDevicePropVariantCollection_RemoveAt( variants, 0 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    check_count( variants, 1 );
++    ok( !IPortableDevicePropVariantCollection_Release( variants ), "object still referenced\n" );
++}
++
++START_TEST(portabledevicetypes)
++{
++    CoInitialize( NULL );
++    test_values();
++    test_collections();
++    CoUninitialize();
++}
+diff --git a/dlls/sensorsapi/Makefile.in b/dlls/sensorsapi/Makefile.in
+new file mode 100644
+index 00000000..5dd5d761
+--- /dev/null
++++ b/dlls/sensorsapi/Makefile.in
+@@ -0,0 +1,8 @@
++MODULE    = sensorsapi.dll
++IMPORTS   = uuid ole32
++
++EXTRADLLFLAGS = -Wb,--prefer-native
++
++SOURCES = \
++	classes.idl \
++	main.c
+diff --git a/dlls/sensorsapi/classes.idl b/dlls/sensorsapi/classes.idl
+new file mode 100644
+index 00000000..f8923f68
+--- /dev/null
++++ b/dlls/sensorsapi/classes.idl
+@@ -0,0 +1,35 @@
++/*
++ * Classes of sensorsapi.dll
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++[
++    helpstring("SensorManager"),
++    threading(both),
++    uuid(77a1c827-fcd2-4689-8915-9d613cc5fa3e)
++]
++coclass SensorManager { interface IUnknown; }
++
++[
++    helpstring("SensorCollection"),
++    threading(both),
++    uuid(79c43adb-a429-469f-aa39-2f2b74b75937)
++]
++coclass SensorCollection { interface IUnknown; }
+diff --git a/dlls/sensorsapi/main.c b/dlls/sensorsapi/main.c
+new file mode 100644
+index 00000000..e0dfe739
+--- /dev/null
++++ b/dlls/sensorsapi/main.c
+@@ -0,0 +1,422 @@
++/*
++ * Sensors
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "propsys.h"
++#include "initguid.h"
++#include "sensorsapi.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(sensors);
++
++/* There are no sensors. */
++
++/***********************************************************************
++ *  ISensorCollection
++ */
++
++struct collection
++{
++    ISensorCollection ISensorCollection_iface;
++    LONG              ref;
++    CRITICAL_SECTION  cs;
++    ISensor         **sensors;
++    ULONG             count;
++};
++
++static struct collection *impl_from_ISensorCollection( ISensorCollection *iface )
++{
++    return CONTAINING_RECORD( iface, struct collection, ISensorCollection_iface );
++}
++
++static HRESULT WINAPI collection_QueryInterface( ISensorCollection *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_ISensorCollection ))
++    {
++        ISensorCollection_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI collection_AddRef( ISensorCollection *iface )
++{
++    return InterlockedIncrement( &impl_from_ISensorCollection( iface )->ref );
++}
++
++static ULONG WINAPI collection_Release( ISensorCollection *iface )
++{
++    struct collection *collection = impl_from_ISensorCollection( iface );
++    ULONG ref = InterlockedDecrement( &collection->ref );
++
++    if (!ref)
++    {
++        ISensorCollection_Clear( iface );
++        DeleteCriticalSection( &collection->cs );
++        free( collection );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI collection_GetAt( ISensorCollection *iface, ULONG index, ISensor **sensor )
++{
++    struct collection *collection = impl_from_ISensorCollection( iface );
++    HRESULT hr = E_INVALIDARG;
++
++    TRACE( "%p, %lu, %p\n", iface, index, sensor );
++
++    if (!sensor) return E_POINTER;
++    *sensor = NULL;
++    EnterCriticalSection( &collection->cs );
++    if (index < collection->count)
++    {
++        *sensor = collection->sensors[index];
++        ISensor_AddRef( *sensor );
++        hr = S_OK;
++    }
++    LeaveCriticalSection( &collection->cs );
++    return hr;
++}
++
++static HRESULT WINAPI collection_GetCount( ISensorCollection *iface, ULONG *count )
++{
++    TRACE( "%p, %p\n", iface, count );
++
++    if (!count) return E_POINTER;
++    *count = impl_from_ISensorCollection( iface )->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI collection_Add( ISensorCollection *iface, ISensor *sensor )
++{
++    struct collection *collection = impl_from_ISensorCollection( iface );
++    ISensor **sensors;
++
++    TRACE( "%p, %p\n", iface, sensor );
++
++    if (!sensor) return E_POINTER;
++    EnterCriticalSection( &collection->cs );
++    if ((sensors = realloc( collection->sensors, (collection->count + 1) * sizeof(*sensors) )))
++    {
++        ISensor_AddRef( sensor );
++        sensors[collection->count++] = sensor;
++        collection->sensors = sensors;
++    }
++    LeaveCriticalSection( &collection->cs );
++    return sensors ? S_OK : E_OUTOFMEMORY;
++}
++
++/* removes a sensor by its address or its id */
++static HRESULT remove_sensor( struct collection *collection, const ISensor *sensor, const GUID *id )
++{
++    ISensor *found = NULL;
++    GUID guid;
++    ULONG i;
++
++    EnterCriticalSection( &collection->cs );
++    for (i = 0; i < collection->count; i++)
++    {
++        if (id)
++        {
++            if (FAILED(ISensor_GetID( collection->sensors[i], &guid )) || !IsEqualGUID( &guid, id )) continue;
++        }
++        else if (collection->sensors[i] != sensor) continue;
++        found = collection->sensors[i];
++        collection->count--;
++        memmove( collection->sensors + i, collection->sensors + i + 1, (collection->count - i) * sizeof(*collection->sensors) );
++        break;
++    }
++    LeaveCriticalSection( &collection->cs );
++    if (!found) return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++    ISensor_Release( found );
++    return S_OK;
++}
++
++static HRESULT WINAPI collection_Remove( ISensorCollection *iface, ISensor *sensor )
++{
++    TRACE( "%p, %p\n", iface, sensor );
++
++    if (!sensor) return E_POINTER;
++    return remove_sensor( impl_from_ISensorCollection( iface ), sensor, NULL );
++}
++
++static HRESULT WINAPI collection_RemoveByID( ISensorCollection *iface, REFGUID id )
++{
++    TRACE( "%p, %s\n", iface, debugstr_guid( id ) );
++    return remove_sensor( impl_from_ISensorCollection( iface ), NULL, id );
++}
++
++static HRESULT WINAPI collection_Clear( ISensorCollection *iface )
++{
++    struct collection *collection = impl_from_ISensorCollection( iface );
++    ISensor **sensors;
++    ULONG count;
++
++    TRACE( "%p\n", iface );
++
++    EnterCriticalSection( &collection->cs );
++    sensors = collection->sensors;
++    count = collection->count;
++    collection->sensors = NULL;
++    collection->count = 0;
++    LeaveCriticalSection( &collection->cs );
++    while (count--) ISensor_Release( sensors[count] );
++    free( sensors );
++    return S_OK;
++}
++
++static const ISensorCollectionVtbl collection_vtbl =
++{
++    collection_QueryInterface,
++    collection_AddRef,
++    collection_Release,
++    collection_GetAt,
++    collection_GetCount,
++    collection_Add,
++    collection_Remove,
++    collection_RemoveByID,
++    collection_Clear,
++};
++
++static HRESULT collection_create( REFIID iid, void **obj )
++{
++    struct collection *collection;
++    HRESULT hr;
++
++    if (!(collection = calloc( 1, sizeof(*collection) ))) return E_OUTOFMEMORY;
++    collection->ISensorCollection_iface.lpVtbl = &collection_vtbl;
++    collection->ref = 1;
++    InitializeCriticalSection( &collection->cs );
++    hr = ISensorCollection_QueryInterface( &collection->ISensorCollection_iface, iid, obj );
++    ISensorCollection_Release( &collection->ISensorCollection_iface );
++    return hr;
++}
++
++/***********************************************************************
++ *  ISensorManager
++ */
++
++struct manager
++{
++    ISensorManager        ISensorManager_iface;
++    LONG                  ref;
++    ISensorManagerEvents *events;
++};
++
++static struct manager *impl_from_ISensorManager( ISensorManager *iface )
++{
++    return CONTAINING_RECORD( iface, struct manager, ISensorManager_iface );
++}
++
++static HRESULT WINAPI manager_QueryInterface( ISensorManager *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_ISensorManager ))
++    {
++        ISensorManager_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI manager_AddRef( ISensorManager *iface )
++{
++    return InterlockedIncrement( &impl_from_ISensorManager( iface )->ref );
++}
++
++static ULONG WINAPI manager_Release( ISensorManager *iface )
++{
++    struct manager *manager = impl_from_ISensorManager( iface );
++    ULONG ref = InterlockedDecrement( &manager->ref );
++
++    if (!ref)
++    {
++        if (manager->events) ISensorManagerEvents_Release( manager->events );
++        free( manager );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI manager_GetSensorsByCategory( ISensorManager *iface, REFGUID category, ISensorCollection **sensors )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_guid( category ), sensors );
++
++    if (!sensors) return E_POINTER;
++    *sensors = NULL;
++    return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++}
++
++static HRESULT WINAPI manager_GetSensorsByType( ISensorManager *iface, REFGUID type, ISensorCollection **sensors )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_guid( type ), sensors );
++
++    if (!sensors) return E_POINTER;
++    *sensors = NULL;
++    return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++}
++
++static HRESULT WINAPI manager_GetSensorByID( ISensorManager *iface, REFGUID id, ISensor **sensor )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_guid( id ), sensor );
++
++    if (!sensor) return E_POINTER;
++    *sensor = NULL;
++    return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++}
++
++/* the sink is only kept: a sensor never arrives */
++static HRESULT WINAPI manager_SetEventSink( ISensorManager *iface, ISensorManagerEvents *events )
++{
++    struct manager *manager = impl_from_ISensorManager( iface );
++
++    TRACE( "%p, %p\n", iface, events );
++
++    if (events) ISensorManagerEvents_AddRef( events );
++    if ((events = InterlockedExchangePointer( (void **)&manager->events, events ))) ISensorManagerEvents_Release( events );
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_RequestPermissions( ISensorManager *iface, HWND parent, ISensorCollection *sensors, BOOL modal )
++{
++    ULONG count;
++    HRESULT hr;
++
++    TRACE( "%p, %p, %p, %d\n", iface, parent, sensors, modal );
++
++    if (!sensors) return E_POINTER;
++    if (FAILED(hr = ISensorCollection_GetCount( sensors, &count ))) return hr;
++    return count ? HRESULT_FROM_WIN32( ERROR_ACCESS_DENIED ) : E_INVALIDARG;
++}
++
++static const ISensorManagerVtbl manager_vtbl =
++{
++    manager_QueryInterface,
++    manager_AddRef,
++    manager_Release,
++    manager_GetSensorsByCategory,
++    manager_GetSensorsByType,
++    manager_GetSensorByID,
++    manager_SetEventSink,
++    manager_RequestPermissions,
++};
++
++static HRESULT manager_create( REFIID iid, void **obj )
++{
++    struct manager *manager;
++    HRESULT hr;
++
++    if (!(manager = calloc( 1, sizeof(*manager) ))) return E_OUTOFMEMORY;
++    manager->ISensorManager_iface.lpVtbl = &manager_vtbl;
++    manager->ref = 1;
++    hr = ISensorManager_QueryInterface( &manager->ISensorManager_iface, iid, obj );
++    ISensorManager_Release( &manager->ISensorManager_iface );
++    return hr;
++}
++
++/***********************************************************************
++ *  Class objects
++ */
++
++struct factory
++{
++    IClassFactory IClassFactory_iface;
++    HRESULT     (*create)( REFIID iid, void **obj );
++};
++
++static struct factory *impl_from_IClassFactory( IClassFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct factory, IClassFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IClassFactory *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IClassFactory ))
++    {
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IClassFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IClassFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_CreateInstance( IClassFactory *iface, IUnknown *outer, REFIID iid, void **obj )
++{
++    TRACE( "%p, %p, %s, %p\n", iface, outer, debugstr_guid( iid ), obj );
++
++    *obj = NULL;
++    if (outer) return CLASS_E_NOAGGREGATION;
++    return impl_from_IClassFactory( iface )->create( iid, obj );
++}
++
++static HRESULT WINAPI factory_LockServer( IClassFactory *iface, BOOL lock )
++{
++    TRACE( "%p, %d\n", iface, lock );
++    return S_OK;
++}
++
++static const IClassFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_CreateInstance,
++    factory_LockServer,
++};
++
++static struct factory manager_factory = { { &factory_vtbl }, manager_create };
++static struct factory collection_factory = { { &factory_vtbl }, collection_create };
++
++/***********************************************************************
++ *           DllGetClassObject  (sensorsapi.@)
++ */
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID iid, void **obj )
++{
++    struct factory *factory = NULL;
++
++    TRACE( "%s, %s, %p\n", debugstr_guid( clsid ), debugstr_guid( iid ), obj );
++
++    if (IsEqualCLSID( clsid, &CLSID_SensorManager )) factory = &manager_factory;
++    else if (IsEqualCLSID( clsid, &CLSID_SensorCollection )) factory = &collection_factory;
++
++    *obj = NULL;
++    return factory ? IClassFactory_QueryInterface( &factory->IClassFactory_iface, iid, obj ) : CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/sensorsapi/sensorsapi.spec b/dlls/sensorsapi/sensorsapi.spec
+new file mode 100644
+index 00000000..b16365d0
+--- /dev/null
++++ b/dlls/sensorsapi/sensorsapi.spec
+@@ -0,0 +1,4 @@
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall -private DllRegisterServer()
++@ stdcall -private DllUnregisterServer()
+diff --git a/dlls/sensorsapi/tests/Makefile.in b/dlls/sensorsapi/tests/Makefile.in
+new file mode 100644
+index 00000000..d7940ace
+--- /dev/null
++++ b/dlls/sensorsapi/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = sensorsapi.dll
++IMPORTS   = uuid ole32
++
++SOURCES = \
++	sensorsapi.c
+diff --git a/dlls/sensorsapi/tests/sensorsapi.c b/dlls/sensorsapi/tests/sensorsapi.c
+new file mode 100644
+index 00000000..e5dfee36
+--- /dev/null
++++ b/dlls/sensorsapi/tests/sensorsapi.c
+@@ -0,0 +1,120 @@
++/*
++ * Tests of sensors
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "propsys.h"
++#include "initguid.h"
++#include "sensorsapi.h"
++#include "sensors.h"
++#include "wine/test.h"
++
++#define NOT_FOUND HRESULT_FROM_WIN32( ERROR_NOT_FOUND )
++
++static LONG sink_ref = 1;
++
++static HRESULT WINAPI sink_QueryInterface( ISensorManagerEvents *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_ISensorManagerEvents ))
++    {
++        ISensorManagerEvents_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI sink_AddRef( ISensorManagerEvents *iface )
++{
++    return InterlockedIncrement( &sink_ref );
++}
++
++static ULONG WINAPI sink_Release( ISensorManagerEvents *iface )
++{
++    return InterlockedDecrement( &sink_ref );
++}
++
++static HRESULT WINAPI sink_OnSensorEnter( ISensorManagerEvents *iface, ISensor *sensor, SensorState state )
++{
++    return S_OK;
++}
++
++static ISensorManagerEventsVtbl sink_vtbl = { sink_QueryInterface, sink_AddRef, sink_Release, sink_OnSensorEnter };
++static ISensorManagerEvents sink = { &sink_vtbl };
++
++START_TEST(sensorsapi)
++{
++    ISensorCollection *sensors;
++    ISensorManager *manager;
++    ISensor *sensor;
++    ULONG count;
++    HRESULT hr;
++
++    CoInitialize( NULL );
++    hr = CoCreateInstance( &CLSID_SensorManager, NULL, CLSCTX_INPROC_SERVER, &IID_ISensorManager, (void **)&manager );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    if (hr != S_OK) return;
++
++    sensors = (void *)0xdeadbeef;
++    hr = ISensorManager_GetSensorsByCategory( manager, &SENSOR_CATEGORY_ALL, &sensors );
++    ok( hr == S_OK || hr == NOT_FOUND, "got %#lx\n", hr );
++    if (hr == S_OK)
++    {
++        ISensorCollection_GetCount( sensors, &count );
++        skip( "there are %lu sensors\n", count );
++        ISensorCollection_Release( sensors );
++    }
++    else ok( !sensors, "got %p\n", sensors );
++    hr = ISensorManager_GetSensorsByCategory( manager, &SENSOR_CATEGORY_ALL, NULL );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++    hr = ISensorManager_GetSensorsByType( manager, &IID_ISensorManager, &sensors );
++    ok( hr == NOT_FOUND, "got %#lx\n", hr );
++    hr = ISensorManager_GetSensorByID( manager, &IID_ISensorManager, &sensor );
++    ok( hr == NOT_FOUND, "got %#lx\n", hr );
++    hr = ISensorManager_GetSensorByID( manager, &IID_ISensorManager, NULL );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++
++    hr = ISensorManager_SetEventSink( manager, &sink );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( sink_ref > 1, "got %ld\n", sink_ref );
++    hr = ISensorManager_SetEventSink( manager, NULL );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( sink_ref == 1, "got %ld\n", sink_ref );
++    ISensorManager_SetEventSink( manager, &sink );
++    hr = ISensorManager_RequestPermissions( manager, NULL, NULL, TRUE );
++    ok( hr == E_POINTER || hr == E_INVALIDARG, "got %#lx\n", hr );
++    ISensorManager_Release( manager );
++    ok( sink_ref == 1, "got %ld\n", sink_ref );
++
++    hr = CoCreateInstance( &CLSID_SensorCollection, NULL, CLSCTX_INPROC_SERVER, &IID_ISensorCollection, (void **)&sensors );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    count = 0xdeadbeef;
++    hr = ISensorCollection_GetCount( sensors, &count );
++    ok( hr == S_OK && !count, "got %#lx, %lu\n", hr, count );
++    hr = ISensorCollection_GetAt( sensors, 0, &sensor );
++    ok( FAILED(hr), "got %#lx\n", hr );
++    ISensorCollection_Release( sensors );
++    CoUninitialize();
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 56a749ba..6e0433ef 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -718,6 +718,8 @@ SOURCES = \
+ 	physicalmonitorenumerationapi.h \
+ 	pktdef.h \
+ 	poppack.h \
++	portabledeviceapi.idl \
++	portabledevicetypes.idl \
+ 	powersetting.h \
+ 	powrprof.h \
+ 	prntvpt.h \
+@@ -803,6 +805,8 @@ SOURCES = \
+ 	security.h \
+ 	sensapi.h \
+ 	sensevts.idl \
++	sensors.h \
++	sensorsapi.idl \
+ 	servprov.idl \
+ 	sesprp.idl \
+ 	setupapi.h \
+diff --git a/include/portabledeviceapi.idl b/include/portabledeviceapi.idl
+new file mode 100644
+index 00000000..fe561955
+--- /dev/null
++++ b/include/portabledeviceapi.idl
+@@ -0,0 +1,175 @@
++/*
++ * Portable devices
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++import "oaidl.idl";
++import "propsys.idl";
++import "portabledevicetypes.idl";
++
++interface IEnumPortableDeviceObjectIDs;
++interface IPortableDeviceProperties;
++interface IPortableDeviceResources;
++interface IPortableDeviceManager;
++interface IPortableDeviceServiceManager;
++interface IPortableDevice;
++interface IPortableDeviceContent;
++interface IPortableDeviceCapabilities;
++interface IPortableDeviceEventCallback;
++
++cpp_quote("#define E_WPD_DEVICE_ALREADY_OPENED              _HRESULT_TYPEDEF_(0x802A0001)")
++cpp_quote("#define E_WPD_DEVICE_IS_HUNG                     _HRESULT_TYPEDEF_(0x802A0006)")
++cpp_quote("#define E_WPD_DEVICE_NOT_OPEN                    _HRESULT_TYPEDEF_(0x802A0002)")
++cpp_quote("#define E_WPD_OBJECT_ALREADY_ATTACHED_TO_DEVICE  _HRESULT_TYPEDEF_(0x802A0003)")
++cpp_quote("#define E_WPD_OBJECT_ALREADY_ATTACHED_TO_SERVICE _HRESULT_TYPEDEF_(0x802A00CA)")
++cpp_quote("#define E_WPD_OBJECT_NOT_ATTACHED_TO_DEVICE      _HRESULT_TYPEDEF_(0x802A0004)")
++cpp_quote("#define E_WPD_OBJECT_NOT_ATTACHED_TO_SERVICE     _HRESULT_TYPEDEF_(0x802A00CB)")
++cpp_quote("#define E_WPD_OBJECT_NOT_COMMITED                _HRESULT_TYPEDEF_(0x802A0005)")
++cpp_quote("#define E_WPD_SERVICE_ALREADY_OPENED             _HRESULT_TYPEDEF_(0x802A00C8)")
++cpp_quote("#define E_WPD_SERVICE_BAD_PARAMETER_ORDER        _HRESULT_TYPEDEF_(0x802A00CC)")
++cpp_quote("#define E_WPD_SERVICE_NOT_OPEN                   _HRESULT_TYPEDEF_(0x802A00C9)")
++cpp_quote("#define E_WPD_SMS_INVALID_MESSAGE_BODY           _HRESULT_TYPEDEF_(0x802A0065)")
++cpp_quote("#define E_WPD_SMS_INVALID_RECIPIENT              _HRESULT_TYPEDEF_(0x802A0064)")
++cpp_quote("#define E_WPD_SMS_SERVICE_UNAVAILABLE            _HRESULT_TYPEDEF_(0x802A0066)")
++
++[
++    object,
++    local,
++    uuid(a1567595-4c2f-4574-a6fa-ecef917b9a40),
++    pointer_default(unique)
++]
++interface IPortableDeviceManager : IUnknown
++{
++    HRESULT GetDevices([in, out, unique] LPWSTR *ids, [in, out] DWORD *count);
++    HRESULT RefreshDeviceList();
++    HRESULT GetDeviceFriendlyName([in] LPCWSTR id, [in, out, unique] WCHAR *name, [in, out] DWORD *len);
++    HRESULT GetDeviceDescription([in] LPCWSTR id, [in, out, unique] WCHAR *description, [in, out] DWORD *len);
++    HRESULT GetDeviceManufacturer([in] LPCWSTR id, [in, out, unique] WCHAR *manufacturer, [in, out] DWORD *len);
++    HRESULT GetDeviceProperty([in] LPCWSTR id, [in] LPCWSTR name, [in, out, unique] BYTE *data, [in, out, unique] DWORD *size, [in, out, unique] DWORD *type);
++    HRESULT GetPrivateDevices([in, out, unique] LPWSTR *ids, [in, out] DWORD *count);
++}
++
++[
++    object,
++    local,
++    uuid(a8abc4e9-a84a-47a9-80b3-c5d9b172a961),
++    pointer_default(unique)
++]
++interface IPortableDeviceServiceManager : IUnknown
++{
++    HRESULT GetDeviceServices([in] LPCWSTR id, [in] REFGUID category, [in, out, unique] LPWSTR *services, [in, out] DWORD *count);
++    HRESULT GetDeviceForService([in] LPCWSTR service, [out] LPWSTR *id);
++}
++
++[
++    object,
++    local,
++    uuid(625e2df8-6392-4cf0-9ad1-3cfa5f17775c),
++    pointer_default(unique)
++]
++interface IPortableDevice : IUnknown
++{
++    HRESULT Open([in] LPCWSTR id, [in] IPortableDeviceValues *client);
++    HRESULT SendCommand([in] DWORD flags, [in] IPortableDeviceValues *parameters, [out] IPortableDeviceValues **results);
++    HRESULT Content([out] IPortableDeviceContent **content);
++    HRESULT Capabilities([out] IPortableDeviceCapabilities **capabilities);
++    HRESULT Cancel();
++    HRESULT Close();
++    HRESULT Advise([in] DWORD flags, [in] IPortableDeviceEventCallback *callback, [in, unique] IPortableDeviceValues *parameters, [out] LPWSTR *cookie);
++    HRESULT Unadvise([in] LPCWSTR cookie);
++    HRESULT GetPnPDeviceID([out] LPWSTR *id);
++}
++
++[
++    object,
++    local,
++    uuid(6a96ed84-7c73-4480-9938-bf5af477d426),
++    pointer_default(unique)
++]
++interface IPortableDeviceContent : IUnknown
++{
++    HRESULT EnumObjects([in] DWORD flags, [in] LPCWSTR parent, [in, unique] IPortableDeviceValues *filter, [out] IEnumPortableDeviceObjectIDs **objects);
++    HRESULT Properties([out] IPortableDeviceProperties **props);
++    HRESULT Transfer([out] IPortableDeviceResources **resources);
++    HRESULT CreateObjectWithPropertiesOnly([in] IPortableDeviceValues *values, [in, out, unique] LPWSTR *id);
++    HRESULT CreateObjectWithPropertiesAndData([in] IPortableDeviceValues *values, [out] IStream **data, [in, out, unique] DWORD *size, [in, out, unique] LPWSTR *cookie);
++    HRESULT Delete([in] DWORD options, [in] IPortableDevicePropVariantCollection *ids, [in, out, unique] IPortableDevicePropVariantCollection **results);
++    HRESULT GetObjectIDsFromPersistentUniqueIDs([in] IPortableDevicePropVariantCollection *persistent, [out] IPortableDevicePropVariantCollection **ids);
++    HRESULT Cancel();
++    HRESULT Move([in] IPortableDevicePropVariantCollection *ids, [in] LPCWSTR folder, [in, out, unique] IPortableDevicePropVariantCollection **results);
++    HRESULT Copy([in] IPortableDevicePropVariantCollection *ids, [in] LPCWSTR folder, [in, out, unique] IPortableDevicePropVariantCollection **results);
++}
++
++[
++    object,
++    local,
++    uuid(2c8c6dbf-e3dc-4061-becc-8542e810d126),
++    pointer_default(unique)
++]
++interface IPortableDeviceCapabilities : IUnknown
++{
++    HRESULT GetSupportedCommands([out] IPortableDeviceKeyCollection **commands);
++    HRESULT GetCommandOptions([in] REFPROPERTYKEY command, [out] IPortableDeviceValues **options);
++    HRESULT GetFunctionalCategories([out] IPortableDevicePropVariantCollection **categories);
++    HRESULT GetFunctionalObjects([in] REFGUID category, [out] IPortableDevicePropVariantCollection **ids);
++    HRESULT GetSupportedContentTypes([in] REFGUID category, [out] IPortableDevicePropVariantCollection **types);
++    HRESULT GetSupportedFormats([in] REFGUID type, [out] IPortableDevicePropVariantCollection **formats);
++    HRESULT GetSupportedFormatProperties([in] REFGUID format, [out] IPortableDeviceKeyCollection **keys);
++    HRESULT GetFixedPropertyAttributes([in] REFGUID format, [in] REFPROPERTYKEY key, [out] IPortableDeviceValues **attributes);
++    HRESULT Cancel();
++    HRESULT GetSupportedEvents([out] IPortableDevicePropVariantCollection **events);
++    HRESULT GetEventOptions([in] REFGUID event, [out] IPortableDeviceValues **options);
++}
++
++[
++    object,
++    local,
++    uuid(a8792a31-f385-493c-a893-40f64eb45f6e),
++    pointer_default(unique)
++]
++interface IPortableDeviceEventCallback : IUnknown
++{
++    HRESULT OnEvent([in] IPortableDeviceValues *parameters);
++}
++
++[
++    uuid(728a21c5-3d9e-48d7-9810-864848f0f404),
++    threading(both)
++]
++coclass PortableDevice
++{
++    interface IPortableDevice;
++}
++
++[
++    uuid(f7c0039a-4762-488a-b4b3-760ef9a1ba9b),
++    threading(both)
++]
++coclass PortableDeviceFTM
++{
++    interface IPortableDevice;
++}
++
++[
++    uuid(0af10cec-2ecd-4b92-9581-34f6ae0637f3),
++    threading(both)
++]
++coclass PortableDeviceManager
++{
++    interface IPortableDeviceManager;
++}
+diff --git a/include/portabledevicetypes.idl b/include/portabledevicetypes.idl
+new file mode 100644
+index 00000000..83a554a4
+--- /dev/null
++++ b/include/portabledevicetypes.idl
+@@ -0,0 +1,160 @@
++/*
++ * Containers for portable devices and sensors
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++import "unknwn.idl";
++import "propsys.idl";
++
++interface IPortableDeviceValues;
++interface IPortableDeviceKeyCollection;
++interface IPortableDevicePropVariantCollection;
++interface IPortableDeviceValuesCollection;
++
++[
++    object,
++    local,
++    uuid(6848f6f2-3155-4f86-b6f5-263eeeab3143),
++    pointer_default(unique)
++]
++interface IPortableDeviceValues : IUnknown
++{
++    HRESULT GetCount([in] DWORD *count);
++    HRESULT GetAt([in] DWORD index, [in, out, unique] PROPERTYKEY *key, [in, out, unique] PROPVARIANT *value);
++    HRESULT SetValue([in] REFPROPERTYKEY key, [in] const PROPVARIANT *value);
++    HRESULT GetValue([in] REFPROPERTYKEY key, [out] PROPVARIANT *value);
++    HRESULT SetStringValue([in] REFPROPERTYKEY key, [in] LPCWSTR value);
++    HRESULT GetStringValue([in] REFPROPERTYKEY key, [out] LPWSTR *value);
++    HRESULT SetUnsignedIntegerValue([in] REFPROPERTYKEY key, [in] ULONG value);
++    HRESULT GetUnsignedIntegerValue([in] REFPROPERTYKEY key, [out] ULONG *value);
++    HRESULT SetSignedIntegerValue([in] REFPROPERTYKEY key, [in] LONG value);
++    HRESULT GetSignedIntegerValue([in] REFPROPERTYKEY key, [out] LONG *value);
++    HRESULT SetUnsignedLargeIntegerValue([in] REFPROPERTYKEY key, [in] ULONGLONG value);
++    HRESULT GetUnsignedLargeIntegerValue([in] REFPROPERTYKEY key, [out] ULONGLONG *value);
++    HRESULT SetSignedLargeIntegerValue([in] REFPROPERTYKEY key, [in] LONGLONG value);
++    HRESULT GetSignedLargeIntegerValue([in] REFPROPERTYKEY key, [out] LONGLONG *value);
++    HRESULT SetFloatValue([in] REFPROPERTYKEY key, [in] FLOAT value);
++    HRESULT GetFloatValue([in] REFPROPERTYKEY key, [out] FLOAT *value);
++    HRESULT SetErrorValue([in] REFPROPERTYKEY key, [in] HRESULT value);
++    HRESULT GetErrorValue([in] REFPROPERTYKEY key, [out] HRESULT *value);
++    HRESULT SetKeyValue([in] REFPROPERTYKEY key, [in] REFPROPERTYKEY value);
++    HRESULT GetKeyValue([in] REFPROPERTYKEY key, [out] PROPERTYKEY *value);
++    HRESULT SetBoolValue([in] REFPROPERTYKEY key, [in] BOOL value);
++    HRESULT GetBoolValue([in] REFPROPERTYKEY key, [out] BOOL *value);
++    HRESULT SetIUnknownValue([in] REFPROPERTYKEY key, [in] IUnknown *value);
++    HRESULT GetIUnknownValue([in] REFPROPERTYKEY key, [out] IUnknown **value);
++    HRESULT SetGuidValue([in] REFPROPERTYKEY key, [in] REFGUID value);
++    HRESULT GetGuidValue([in] REFPROPERTYKEY key, [out] GUID *value);
++    HRESULT SetBufferValue([in] REFPROPERTYKEY key, [in] BYTE *value, [in] DWORD size);
++    HRESULT GetBufferValue([in] REFPROPERTYKEY key, [out] BYTE **value, [out] DWORD *size);
++    HRESULT SetIPortableDeviceValuesValue([in] REFPROPERTYKEY key, [in] IPortableDeviceValues *value);
++    HRESULT GetIPortableDeviceValuesValue([in] REFPROPERTYKEY key, [out] IPortableDeviceValues **value);
++    HRESULT SetIPortableDevicePropVariantCollectionValue([in] REFPROPERTYKEY key, [in] IPortableDevicePropVariantCollection *value);
++    HRESULT GetIPortableDevicePropVariantCollectionValue([in] REFPROPERTYKEY key, [out] IPortableDevicePropVariantCollection **value);
++    HRESULT SetIPortableDeviceKeyCollectionValue([in] REFPROPERTYKEY key, [in] IPortableDeviceKeyCollection *value);
++    HRESULT GetIPortableDeviceKeyCollectionValue([in] REFPROPERTYKEY key, [out] IPortableDeviceKeyCollection **value);
++    HRESULT SetIPortableDeviceValuesCollectionValue([in] REFPROPERTYKEY key, [in] IPortableDeviceValuesCollection *value);
++    HRESULT GetIPortableDeviceValuesCollectionValue([in] REFPROPERTYKEY key, [out] IPortableDeviceValuesCollection **value);
++    HRESULT RemoveValue([in] REFPROPERTYKEY key);
++    HRESULT CopyValuesFromPropertyStore([in] IPropertyStore *store);
++    HRESULT CopyValuesToPropertyStore([in] IPropertyStore *store);
++    HRESULT Clear();
++}
++
++[
++    object,
++    local,
++    uuid(dada2357-e0ad-492e-98db-dd61c53ba353),
++    pointer_default(unique)
++]
++interface IPortableDeviceKeyCollection : IUnknown
++{
++    HRESULT GetCount([in] DWORD *count);
++    HRESULT GetAt([in] DWORD index, [in] PROPERTYKEY *key);
++    HRESULT Add([in] REFPROPERTYKEY key);
++    HRESULT Clear();
++    HRESULT RemoveAt([in] DWORD index);
++}
++
++[
++    object,
++    local,
++    uuid(89b2e422-4f1b-4316-bcef-a44afea83eb3),
++    pointer_default(unique)
++]
++interface IPortableDevicePropVariantCollection : IUnknown
++{
++    HRESULT GetCount([in] DWORD *count);
++    HRESULT GetAt([in] DWORD index, [in] PROPVARIANT *value);
++    HRESULT Add([in] const PROPVARIANT *value);
++    HRESULT GetType([out] VARTYPE *type);
++    HRESULT ChangeType([in] VARTYPE type);
++    HRESULT Clear();
++    HRESULT RemoveAt([in] DWORD index);
++}
++
++[
++    object,
++    local,
++    uuid(6e3f2d79-4e07-48c4-8208-d8c2e5af4a99),
++    pointer_default(unique)
++]
++interface IPortableDeviceValuesCollection : IUnknown
++{
++    HRESULT GetCount([in] DWORD *count);
++    HRESULT GetAt([in] DWORD index, [out] IPortableDeviceValues **values);
++    HRESULT Add([in] IPortableDeviceValues *values);
++    HRESULT Clear();
++    HRESULT RemoveAt([in] DWORD index);
++}
++
++[
++    uuid(0c15d503-d017-47ce-9016-7b3f978721cc),
++    threading(both)
++]
++coclass PortableDeviceValues
++{
++    interface IPortableDeviceValues;
++}
++
++[
++    uuid(de2d022d-2480-43be-97f0-d1fa2cf98f4f),
++    threading(both)
++]
++coclass PortableDeviceKeyCollection
++{
++    interface IPortableDeviceKeyCollection;
++}
++
++[
++    uuid(08a99e2f-6d6d-4b80-af5a-baf2bcbe4cb9),
++    threading(both)
++]
++coclass PortableDevicePropVariantCollection
++{
++    interface IPortableDevicePropVariantCollection;
++}
++
++[
++    uuid(3882134d-14cf-4220-9cb4-435f86d83f60),
++    threading(both)
++]
++coclass PortableDeviceValuesCollection
++{
++    interface IPortableDeviceValuesCollection;
++}
+diff --git a/include/sensors.h b/include/sensors.h
+new file mode 100644
+index 00000000..ea15508e
+--- /dev/null
++++ b/include/sensors.h
+@@ -0,0 +1,100 @@
++/*
++ * Constants of sensors
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_SENSORS_H
++#define __WINE_SENSORS_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++DEFINE_GUID( SENSOR_CATEGORY_ALL, 0xc317c286, 0xc468, 0x4288, 0x99, 0x75, 0xd4, 0xc4, 0x58, 0x7c, 0x44, 0x2c );
++DEFINE_GUID( SENSOR_CATEGORY_BIOMETRIC, 0xca19690f, 0xa2c7, 0x477d, 0xa9, 0x9e, 0x99, 0xec, 0x6e, 0x2b, 0x56, 0x48 );
++DEFINE_GUID( SENSOR_CATEGORY_ELECTRICAL, 0xfb73fcd8, 0xfc4a, 0x483c, 0xac, 0x58, 0x27, 0xb6, 0x91, 0xc6, 0xbe, 0xff );
++DEFINE_GUID( SENSOR_CATEGORY_ENVIRONMENTAL, 0x323439aa, 0x7f66, 0x492b, 0xba, 0x0c, 0x73, 0xe9, 0xaa, 0x0a, 0x65, 0xd5 );
++DEFINE_GUID( SENSOR_CATEGORY_LIGHT, 0x17a665c0, 0x9063, 0x4216, 0xb2, 0x02, 0x5c, 0x7a, 0x25, 0x5e, 0x18, 0xce );
++DEFINE_GUID( SENSOR_CATEGORY_LOCATION, 0xbfa794e4, 0xf964, 0x4fdb, 0x90, 0xf6, 0x51, 0x05, 0x6b, 0xfe, 0x4b, 0x44 );
++DEFINE_GUID( SENSOR_CATEGORY_MECHANICAL, 0x8d131d68, 0x8ef7, 0x4656, 0x80, 0xb5, 0xcc, 0xcb, 0xd9, 0x37, 0x91, 0xc5 );
++DEFINE_GUID( SENSOR_CATEGORY_MOTION, 0xcd09daf1, 0x3b2e, 0x4c3d, 0xb5, 0x98, 0xb5, 0xe5, 0xff, 0x93, 0xfd, 0x46 );
++DEFINE_GUID( SENSOR_CATEGORY_ORIENTATION, 0x9e6c04b6, 0x96fe, 0x4954, 0xb7, 0x26, 0x68, 0x68, 0x2a, 0x47, 0x3f, 0x69 );
++DEFINE_GUID( SENSOR_CATEGORY_OTHER, 0x2c90e7a9, 0xf4c9, 0x4fa2, 0xaf, 0x37, 0x56, 0xd4, 0x71, 0xfe, 0x5a, 0x3d );
++DEFINE_GUID( SENSOR_CATEGORY_SCANNER, 0xb000e77e, 0xf5b5, 0x420f, 0x81, 0x5d, 0x02, 0x70, 0xa7, 0x26, 0xf2, 0x70 );
++DEFINE_GUID( SENSOR_CATEGORY_UNSUPPORTED, 0x2beae7fa, 0x19b0, 0x48c5, 0xa1, 0xf6, 0xb5, 0x48, 0x0d, 0xc2, 0x06, 0xb0 );
++DEFINE_GUID( SENSOR_TYPE_ACCELEROMETER_1D, 0xc04d2387, 0x7340, 0x4cc2, 0x99, 0x1e, 0x3b, 0x18, 0xcb, 0x8e, 0xf2, 0xf4 );
++DEFINE_GUID( SENSOR_TYPE_ACCELEROMETER_2D, 0xb2c517a8, 0xf6b5, 0x4ba6, 0xa4, 0x23, 0x5d, 0xf5, 0x60, 0xb4, 0xcc, 0x07 );
++DEFINE_GUID( SENSOR_TYPE_ACCELEROMETER_3D, 0xc2fb0f5f, 0xe2d2, 0x4c78, 0xbc, 0xd0, 0x35, 0x2a, 0x95, 0x82, 0x81, 0x9d );
++DEFINE_GUID( SENSOR_TYPE_AGGREGATED_DEVICE_ORIENTATION, 0xcdb5d8f7, 0x3cfd, 0x41c8, 0x85, 0x42, 0xcc, 0xe6, 0x22, 0xcf, 0x5d, 0x6e );
++DEFINE_GUID( SENSOR_TYPE_AGGREGATED_QUADRANT_ORIENTATION, 0x9f81f1af, 0xc4ab, 0x4307, 0x99, 0x04, 0xc8, 0x28, 0xbf, 0xb9, 0x08, 0x29 );
++DEFINE_GUID( SENSOR_TYPE_AGGREGATED_SIMPLE_DEVICE_ORIENTATION, 0x86a19291, 0x0482, 0x402c, 0xbf, 0x4c, 0xad, 0xda, 0xc5, 0x2b, 0x1c, 0x39 );
++DEFINE_GUID( SENSOR_TYPE_AMBIENT_LIGHT, 0x97f115c8, 0x599a, 0x4153, 0x88, 0x94, 0xd2, 0xd1, 0x28, 0x99, 0x91, 0x8a );
++DEFINE_GUID( SENSOR_TYPE_BARCODE_SCANNER, 0x990b3d8f, 0x85bb, 0x45ff, 0x91, 0x4d, 0x99, 0x8c, 0x04, 0xf3, 0x72, 0xdf );
++DEFINE_GUID( SENSOR_TYPE_BOOLEAN_SWITCH, 0x9c7e371f, 0x1041, 0x460b, 0x8d, 0x5c, 0x71, 0xe4, 0x75, 0x2e, 0x35, 0x0c );
++DEFINE_GUID( SENSOR_TYPE_BOOLEAN_SWITCH_ARRAY, 0x545c8ba5, 0xb143, 0x4545, 0x86, 0x8f, 0xca, 0x7f, 0xd9, 0x86, 0xb4, 0xf6 );
++DEFINE_GUID( SENSOR_TYPE_CAPACITANCE, 0xca2ffb1c, 0x2317, 0x49c0, 0xa0, 0xb4, 0xb6, 0x3c, 0xe6, 0x34, 0x61, 0xa0 );
++DEFINE_GUID( SENSOR_TYPE_COMPASS_1D, 0xa415f6c5, 0xcb50, 0x49d0, 0x8e, 0x62, 0xa8, 0x27, 0x0b, 0xd7, 0xa2, 0x6c );
++DEFINE_GUID( SENSOR_TYPE_COMPASS_2D, 0x15655cc0, 0x997a, 0x4d30, 0x84, 0xdb, 0x57, 0xca, 0xba, 0x36, 0x48, 0xbb );
++DEFINE_GUID( SENSOR_TYPE_COMPASS_3D, 0x76b5ce0d, 0x17dd, 0x414d, 0x93, 0xa1, 0xe1, 0x27, 0xf4, 0x0b, 0xdf, 0x6e );
++DEFINE_GUID( SENSOR_TYPE_CURRENT, 0x5adc9fce, 0x15a0, 0x4bbe, 0xa1, 0xad, 0x2d, 0x38, 0xa9, 0xae, 0x83, 0x1c );
++DEFINE_GUID( SENSOR_TYPE_CUSTOM, 0xe83af229, 0x8640, 0x4d18, 0xa2, 0x13, 0xe2, 0x26, 0x75, 0xeb, 0xb2, 0xc3 );
++DEFINE_GUID( SENSOR_TYPE_DISTANCE_1D, 0x5f14ab2f, 0x1407, 0x4306, 0xa9, 0x3f, 0xb1, 0xdb, 0xab, 0xe4, 0xf9, 0xc0 );
++DEFINE_GUID( SENSOR_TYPE_DISTANCE_2D, 0x5cf9a46c, 0xa9a2, 0x4e55, 0xb6, 0xa1, 0xa0, 0x4a, 0xaf, 0xa9, 0x5a, 0x92 );
++DEFINE_GUID( SENSOR_TYPE_DISTANCE_3D, 0xa20cae31, 0x0e25, 0x4772, 0x9f, 0xe5, 0x96, 0x60, 0x8a, 0x13, 0x54, 0xb2 );
++DEFINE_GUID( SENSOR_TYPE_ELECTRICAL_POWER, 0x212f10f5, 0x14ab, 0x4376, 0x9a, 0x43, 0xa7, 0x79, 0x40, 0x98, 0xc2, 0xfe );
++DEFINE_GUID( SENSOR_TYPE_ENVIRONMENTAL_ATMOSPHERIC_PRESSURE, 0x0e903829, 0xff8a, 0x4a93, 0x97, 0xdf, 0x3d, 0xcb, 0xde, 0x40, 0x22, 0x88 );
++DEFINE_GUID( SENSOR_TYPE_ENVIRONMENTAL_HUMIDITY, 0x5c72bf67, 0xbd7e, 0x4257, 0x99, 0x0b, 0x98, 0xa3, 0xba, 0x3b, 0x40, 0x0a );
++DEFINE_GUID( SENSOR_TYPE_ENVIRONMENTAL_TEMPERATURE, 0x04fd0ec4, 0xd5da, 0x45fa, 0x95, 0xa9, 0x5d, 0xb3, 0x8e, 0xe1, 0x93, 0x06 );
++DEFINE_GUID( SENSOR_TYPE_ENVIRONMENTAL_WIND_DIRECTION, 0x9ef57a35, 0x9306, 0x434d, 0xaf, 0x09, 0x37, 0xfa, 0x5a, 0x9c, 0x00, 0xbd );
++DEFINE_GUID( SENSOR_TYPE_ENVIRONMENTAL_WIND_SPEED, 0xdd50607b, 0xa45f, 0x42cd, 0x8e, 0xfd, 0xec, 0x61, 0x76, 0x1c, 0x42, 0x26 );
++DEFINE_GUID( SENSOR_TYPE_FORCE, 0xc2ab2b02, 0x1a1c, 0x4778, 0xa8, 0x1b, 0x95, 0x4a, 0x17, 0x88, 0xcc, 0x75 );
++DEFINE_GUID( SENSOR_TYPE_FREQUENCY, 0x8cd2cbb6, 0x73e6, 0x4640, 0xa7, 0x09, 0x72, 0xae, 0x8f, 0xb6, 0x0d, 0x7f );
++DEFINE_GUID( SENSOR_TYPE_GYROMETER_1D, 0xfa088734, 0xf552, 0x4584, 0x83, 0x24, 0xed, 0xfa, 0xf6, 0x49, 0x65, 0x2c );
++DEFINE_GUID( SENSOR_TYPE_GYROMETER_2D, 0x31ef4f83, 0x919b, 0x48bf, 0x8d, 0xe0, 0x5d, 0x7a, 0x9d, 0x24, 0x05, 0x56 );
++DEFINE_GUID( SENSOR_TYPE_GYROMETER_3D, 0x09485f5a, 0x759e, 0x42c2, 0xbd, 0x4b, 0xa3, 0x49, 0xb7, 0x5c, 0x86, 0x43 );
++DEFINE_GUID( SENSOR_TYPE_HUMAN_PRESENCE, 0xc138c12b, 0xad52, 0x451c, 0x93, 0x75, 0x87, 0xf5, 0x18, 0xff, 0x10, 0xc6 );
++DEFINE_GUID( SENSOR_TYPE_HUMAN_PROXIMITY, 0x5220dae9, 0x3179, 0x4430, 0x9f, 0x90, 0x06, 0x26, 0x6d, 0x2a, 0x34, 0xde );
++DEFINE_GUID( SENSOR_TYPE_INCLINOMETER_1D, 0xb96f98c5, 0x7a75, 0x4ba7, 0x94, 0xe9, 0xac, 0x86, 0x8c, 0x96, 0x6d, 0xd8 );
++DEFINE_GUID( SENSOR_TYPE_INCLINOMETER_2D, 0xab140f6d, 0x83eb, 0x4264, 0xb7, 0x0b, 0xb1, 0x6a, 0x5b, 0x25, 0x6a, 0x01 );
++DEFINE_GUID( SENSOR_TYPE_INCLINOMETER_3D, 0xb84919fb, 0xea85, 0x4976, 0x84, 0x44, 0x6f, 0x6f, 0x5c, 0x6d, 0x31, 0xdb );
++DEFINE_GUID( SENSOR_TYPE_INDUCTANCE, 0xdc1d933f, 0xc435, 0x4c7d, 0xa2, 0xfe, 0x60, 0x71, 0x92, 0xa5, 0x24, 0xd3 );
++DEFINE_GUID( SENSOR_TYPE_LOCATION_BROADCAST, 0xd26988cf, 0x5162, 0x4039, 0xbb, 0x17, 0x4c, 0x58, 0xb6, 0x98, 0xe4, 0x4a );
++DEFINE_GUID( SENSOR_TYPE_LOCATION_DEAD_RECKONING, 0x1a37d538, 0xf28b, 0x42da, 0x9f, 0xce, 0xa9, 0xd0, 0xa2, 0xa6, 0xd8, 0x29 );
++DEFINE_GUID( SENSOR_TYPE_LOCATION_GPS, 0xed4ca589, 0x327a, 0x4ff9, 0xa5, 0x60, 0x91, 0xda, 0x4b, 0x48, 0x27, 0x5e );
++DEFINE_GUID( SENSOR_TYPE_LOCATION_LOOKUP, 0x3b2eae4a, 0x72ce, 0x436d, 0x96, 0xd2, 0x3c, 0x5b, 0x85, 0x70, 0xe9, 0x87 );
++DEFINE_GUID( SENSOR_TYPE_LOCATION_OTHER, 0x9b2d0566, 0x0368, 0x4f71, 0xb8, 0x8d, 0x53, 0x3f, 0x13, 0x20, 0x31, 0xde );
++DEFINE_GUID( SENSOR_TYPE_LOCATION_STATIC, 0x095f8184, 0x0fa9, 0x4445, 0x8e, 0x6e, 0xb7, 0x0f, 0x32, 0x0b, 0x6b, 0x4c );
++DEFINE_GUID( SENSOR_TYPE_LOCATION_TRIANGULATION, 0x691c341a, 0x5406, 0x4fe1, 0x94, 0x2f, 0x22, 0x46, 0xcb, 0xeb, 0x39, 0xe0 );
++DEFINE_GUID( SENSOR_TYPE_MOTION_DETECTOR, 0x5c7c1a12, 0x30a5, 0x43b9, 0xa4, 0xb2, 0xcf, 0x09, 0xec, 0x5b, 0x7b, 0xe8 );
++DEFINE_GUID( SENSOR_TYPE_MULTIVALUE_SWITCH, 0xb3ee4d76, 0x37a4, 0x4402, 0xb2, 0x5e, 0x99, 0xc6, 0x0a, 0x77, 0x5f, 0xa1 );
++DEFINE_GUID( SENSOR_TYPE_POTENTIOMETER, 0x2b3681a9, 0xcadc, 0x45aa, 0xa6, 0xff, 0x54, 0x95, 0x7c, 0x8b, 0xb4, 0x40 );
++DEFINE_GUID( SENSOR_TYPE_PRESSURE, 0x26d31f34, 0x6352, 0x41cf, 0xb7, 0x93, 0xea, 0x07, 0x13, 0xd5, 0x3d, 0x77 );
++DEFINE_GUID( SENSOR_TYPE_RESISTANCE, 0x9993d2c8, 0xc157, 0x4a52, 0xa7, 0xb5, 0x19, 0x5c, 0x76, 0x03, 0x72, 0x31 );
++DEFINE_GUID( SENSOR_TYPE_RFID_SCANNER, 0x44328ef5, 0x02dd, 0x4e8d, 0xad, 0x5d, 0x92, 0x49, 0x83, 0x2b, 0x2e, 0xca );
++DEFINE_GUID( SENSOR_TYPE_SCALE, 0xc06dd92c, 0x7feb, 0x438e, 0x9b, 0xf6, 0x82, 0x20, 0x7f, 0xff, 0x5b, 0xb8 );
++DEFINE_GUID( SENSOR_TYPE_SPEEDOMETER, 0x6bd73c1f, 0x0bb4, 0x4310, 0x81, 0xb2, 0xdf, 0xc1, 0x8a, 0x52, 0xbf, 0x94 );
++DEFINE_GUID( SENSOR_TYPE_STRAIN, 0xc6d1ec0e, 0x6803, 0x4361, 0xad, 0x3d, 0x85, 0xbc, 0xc5, 0x8c, 0x6d, 0x29 );
++DEFINE_GUID( SENSOR_TYPE_TOUCH, 0x17db3018, 0x06c4, 0x4f7d, 0x81, 0xaf, 0x92, 0x74, 0xb7, 0x59, 0x9c, 0x27 );
++DEFINE_GUID( SENSOR_TYPE_UNKNOWN, 0x10ba83e3, 0xef4f, 0x41ed, 0x98, 0x85, 0xa8, 0x7d, 0x64, 0x35, 0xa8, 0xe1 );
++DEFINE_GUID( SENSOR_TYPE_VOLTAGE, 0xc5484637, 0x4fb7, 0x4953, 0x98, 0xb8, 0xa5, 0x6d, 0x8a, 0xa1, 0xfb, 0x1e );
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __WINE_SENSORS_H */
+diff --git a/include/sensorsapi.idl b/include/sensorsapi.idl
+new file mode 100644
+index 00000000..348b42cb
+--- /dev/null
++++ b/include/sensorsapi.idl
+@@ -0,0 +1,154 @@
++/*
++ * Sensors
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++import "unknwn.idl";
++import "propsys.idl";
++import "portabledevicetypes.idl";
++
++typedef [v1_enum] enum SensorState
++{
++    SENSOR_STATE_MIN,
++    SENSOR_STATE_READY = SENSOR_STATE_MIN,
++    SENSOR_STATE_NOT_AVAILABLE,
++    SENSOR_STATE_NO_DATA,
++    SENSOR_STATE_INITIALIZING,
++    SENSOR_STATE_ACCESS_DENIED,
++    SENSOR_STATE_ERROR,
++    SENSOR_STATE_MAX = SENSOR_STATE_ERROR
++} SensorState;
++
++interface ISensorManager;
++interface ISensorCollection;
++interface ISensor;
++interface ISensorDataReport;
++interface ISensorManagerEvents;
++interface ISensorEvents;
++
++[
++    object,
++    local,
++    uuid(bd77db67-45a8-42dc-8d00-6dcf15f8377a),
++    pointer_default(unique)
++]
++interface ISensorManager : IUnknown
++{
++    HRESULT GetSensorsByCategory([in] REFGUID category, [out] ISensorCollection **sensors);
++    HRESULT GetSensorsByType([in] REFGUID type, [out] ISensorCollection **sensors);
++    HRESULT GetSensorByID([in] REFGUID id, [out] ISensor **sensor);
++    HRESULT SetEventSink([in, unique] ISensorManagerEvents *events);
++    HRESULT RequestPermissions([in, unique] HWND parent, [in, unique] ISensorCollection *sensors, [in] BOOL modal);
++}
++
++[
++    object,
++    local,
++    uuid(23571e11-e545-4dd8-a337-b89bf44b10df),
++    pointer_default(unique)
++]
++interface ISensorCollection : IUnknown
++{
++    HRESULT GetAt([in] ULONG index, [out] ISensor **sensor);
++    HRESULT GetCount([out] ULONG *count);
++    HRESULT Add([in, unique] ISensor *sensor);
++    HRESULT Remove([in] ISensor *sensor);
++    HRESULT RemoveByID([in] REFGUID id);
++    HRESULT Clear();
++}
++
++[
++    object,
++    local,
++    uuid(5fa08f80-2657-458e-af75-46f73fa6ac5c),
++    pointer_default(unique)
++]
++interface ISensor : IUnknown
++{
++    HRESULT GetID([out] GUID *id);
++    HRESULT GetCategory([out] GUID *category);
++    HRESULT GetType([out] GUID *type);
++    HRESULT GetFriendlyName([out] BSTR *name);
++    HRESULT GetProperty([in] REFPROPERTYKEY key, [out] PROPVARIANT *value);
++    HRESULT GetProperties([in] IPortableDeviceKeyCollection *keys, [out] IPortableDeviceValues **values);
++    HRESULT GetSupportedDataFields([out] IPortableDeviceKeyCollection **fields);
++    HRESULT SetProperties([in] IPortableDeviceValues *values, [out] IPortableDeviceValues **results);
++    HRESULT SupportsDataField([in] REFPROPERTYKEY key, [out] VARIANT_BOOL *supported);
++    HRESULT GetState([out] SensorState *state);
++    HRESULT GetData([out] ISensorDataReport **report);
++    HRESULT SupportsEvent([in] REFGUID event, [out] VARIANT_BOOL *supported);
++    HRESULT GetEventInterest([out] GUID **events, [out] ULONG *count);
++    HRESULT SetEventInterest([in] GUID *events, [in] ULONG count);
++    HRESULT SetEventSink([in, unique] ISensorEvents *events);
++}
++
++[
++    object,
++    local,
++    uuid(0ab9df9b-c4b5-4796-8898-0470706a2e1d),
++    pointer_default(unique)
++]
++interface ISensorDataReport : IUnknown
++{
++    HRESULT GetTimestamp([out] SYSTEMTIME *time);
++    HRESULT GetSensorValue([in] REFPROPERTYKEY key, [out] PROPVARIANT *value);
++    HRESULT GetSensorValues([in, unique] IPortableDeviceKeyCollection *keys, [out] IPortableDeviceValues **values);
++}
++
++[
++    object,
++    local,
++    uuid(9b3b0b86-266a-4aad-b21f-fde5501001b7),
++    pointer_default(unique)
++]
++interface ISensorManagerEvents : IUnknown
++{
++    HRESULT OnSensorEnter([in] ISensor *sensor, [in] SensorState state);
++}
++
++[
++    object,
++    local,
++    uuid(5d8dcc91-4641-47e7-b7c3-b74f48a6c391),
++    pointer_default(unique)
++]
++interface ISensorEvents : IUnknown
++{
++    HRESULT OnStateChanged([in] ISensor *sensor, [in] SensorState state);
++    HRESULT OnDataUpdated([in] ISensor *sensor, [in] ISensorDataReport *report);
++    HRESULT OnEvent([in] ISensor *sensor, [in] REFGUID event, [in] IPortableDeviceValues *data);
++    HRESULT OnLeave([in] REFGUID id);
++}
++
++[
++    uuid(77a1c827-fcd2-4689-8915-9d613cc5fa3e),
++    threading(both)
++]
++coclass SensorManager
++{
++    interface ISensorManager;
++}
++
++[
++    uuid(79c43adb-a429-469f-aa39-2f2b74b75937),
++    threading(both)
++]
++coclass SensorCollection
++{
++    interface ISensorCollection;
++}
+-- 
+2.43.0
+

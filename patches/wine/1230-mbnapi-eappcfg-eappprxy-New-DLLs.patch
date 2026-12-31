@@ -1,0 +1,1683 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 00:26:17 +0000
+Subject: [PATCH] mbnapi, eappcfg, eappprxy: New DLLs.
+
+They report that there are no mobile broadband devices and no methods for the
+Extensible Authentication Protocol.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac                    |   6 +
+ dlls/eappcfg/Makefile.in        |   7 +
+ dlls/eappcfg/eappcfg.spec       |  20 +++
+ dlls/eappcfg/main.c             | 227 ++++++++++++++++++++++++
+ dlls/eappcfg/tests/Makefile.in  |   5 +
+ dlls/eappcfg/tests/eappcfg.c    |  47 +++++
+ dlls/eappprxy/Makefile.in       |   8 +
+ dlls/eappprxy/eappprxy.spec     |  20 +++
+ dlls/eappprxy/main.c            | 250 ++++++++++++++++++++++++++
+ dlls/eappprxy/tests/Makefile.in |   5 +
+ dlls/eappprxy/tests/eappprxy.c  |  46 +++++
+ dlls/mbnapi/Makefile.in         |   8 +
+ dlls/mbnapi/classes.idl         |  42 +++++
+ dlls/mbnapi/main.c              | 303 ++++++++++++++++++++++++++++++++
+ dlls/mbnapi/mbnapi.spec         |   4 +
+ dlls/mbnapi/tests/Makefile.in   |   5 +
+ dlls/mbnapi/tests/mbnapi.c      |  64 +++++++
+ include/Makefile.in             |   5 +
+ include/eaphosterror.h          |  65 +++++++
+ include/eaphostpeerconfigapis.h |  59 +++++++
+ include/eappapis.h              |  86 +++++++++
+ include/eaptypes.h              |  90 ++++++++++
+ include/mbnapi.idl              |  89 ++++++++++
+ 23 files changed, 1461 insertions(+)
+ create mode 100644 dlls/eappcfg/Makefile.in
+ create mode 100644 dlls/eappcfg/eappcfg.spec
+ create mode 100644 dlls/eappcfg/main.c
+ create mode 100644 dlls/eappcfg/tests/Makefile.in
+ create mode 100644 dlls/eappcfg/tests/eappcfg.c
+ create mode 100644 dlls/eappprxy/Makefile.in
+ create mode 100644 dlls/eappprxy/eappprxy.spec
+ create mode 100644 dlls/eappprxy/main.c
+ create mode 100644 dlls/eappprxy/tests/Makefile.in
+ create mode 100644 dlls/eappprxy/tests/eappprxy.c
+ create mode 100644 dlls/mbnapi/Makefile.in
+ create mode 100644 dlls/mbnapi/classes.idl
+ create mode 100644 dlls/mbnapi/main.c
+ create mode 100644 dlls/mbnapi/mbnapi.spec
+ create mode 100644 dlls/mbnapi/tests/Makefile.in
+ create mode 100644 dlls/mbnapi/tests/mbnapi.c
+ create mode 100644 include/eaphosterror.h
+ create mode 100644 include/eaphostpeerconfigapis.h
+ create mode 100644 include/eappapis.h
+ create mode 100644 include/eaptypes.h
+ create mode 100644 include/mbnapi.idl
+
+diff --git a/configure.ac b/configure.ac
+index 6fe87273..641816d9 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2844,6 +2844,10 @@ WINE_CONFIG_MAKEFILE(dlls/dxgi/tests)
+ WINE_CONFIG_MAKEFILE(dlls/dxtrans)
+ WINE_CONFIG_MAKEFILE(dlls/dxva2)
+ WINE_CONFIG_MAKEFILE(dlls/dxva2/tests)
++WINE_CONFIG_MAKEFILE(dlls/eappcfg)
++WINE_CONFIG_MAKEFILE(dlls/eappcfg/tests)
++WINE_CONFIG_MAKEFILE(dlls/eappprxy)
++WINE_CONFIG_MAKEFILE(dlls/eappprxy/tests)
+ WINE_CONFIG_MAKEFILE(dlls/elscore)
+ WINE_CONFIG_MAKEFILE(dlls/esent)
+ WINE_CONFIG_MAKEFILE(dlls/esent/tests)
+@@ -2981,6 +2985,8 @@ WINE_CONFIG_MAKEFILE(dlls/magnification/tests)
+ WINE_CONFIG_MAKEFILE(dlls/mapi32)
+ WINE_CONFIG_MAKEFILE(dlls/mapi32/tests)
+ WINE_CONFIG_MAKEFILE(dlls/mapistub)
++WINE_CONFIG_MAKEFILE(dlls/mbnapi)
++WINE_CONFIG_MAKEFILE(dlls/mbnapi/tests)
+ WINE_CONFIG_MAKEFILE(dlls/mciavi32)
+ WINE_CONFIG_MAKEFILE(dlls/mcicda)
+ WINE_CONFIG_MAKEFILE(dlls/mciqtz32)
+diff --git a/dlls/eappcfg/Makefile.in b/dlls/eappcfg/Makefile.in
+new file mode 100644
+index 00000000..cb03c3f5
+--- /dev/null
++++ b/dlls/eappcfg/Makefile.in
+@@ -0,0 +1,7 @@
++MODULE    = eappcfg.dll
++IMPORTLIB = eappcfg
++
++EXTRADLLFLAGS = -Wb,--prefer-native
++
++SOURCES = \
++	main.c
+diff --git a/dlls/eappcfg/eappcfg.spec b/dlls/eappcfg/eappcfg.spec
+new file mode 100644
+index 00000000..56c94b96
+--- /dev/null
++++ b/dlls/eappcfg/eappcfg.spec
+@@ -0,0 +1,20 @@
++@ stdcall -arch=i386 EapHostPeerConfigBlob2Xml(long int128 long ptr ptr ptr)
++@ stdcall -arch=!i386 EapHostPeerConfigBlob2Xml(long ptr long ptr ptr ptr)
++@ stdcall EapHostPeerConfigXml2Blob(long ptr ptr ptr ptr ptr)
++@ stdcall EapHostPeerCredentialsXml2Blob(long ptr long ptr ptr ptr ptr ptr)
++@ stdcall EapHostPeerFreeErrorMemory(ptr)
++@ stdcall EapHostPeerFreeMemory(ptr)
++@ stdcall -arch=i386 EapHostPeerGetMethodProperties(long long int128 long long ptr long ptr ptr ptr)
++@ stdcall -arch=!i386 EapHostPeerGetMethodProperties(long long ptr long long ptr long ptr ptr ptr)
++@ stdcall EapHostPeerGetMethods(ptr ptr)
++@ stdcall -arch=i386 EapHostPeerInvokeConfigUI(long long int128 long ptr ptr ptr ptr)
++@ stdcall -arch=!i386 EapHostPeerInvokeConfigUI(long long ptr long ptr ptr ptr ptr)
++@ stdcall -arch=i386 EapHostPeerInvokeIdentityUI(long int128 long long long ptr long ptr ptr ptr ptr ptr ptr)
++@ stdcall -arch=!i386 EapHostPeerInvokeIdentityUI(long ptr long long long ptr long ptr ptr ptr ptr ptr ptr)
++@ stdcall EapHostPeerInvokeInteractiveUI(long long ptr ptr ptr ptr)
++@ stdcall -arch=i386 EapHostPeerQueryCredentialInputFields(long int128 long long ptr ptr ptr)
++@ stdcall -arch=!i386 EapHostPeerQueryCredentialInputFields(long ptr long long ptr ptr ptr)
++@ stdcall EapHostPeerQueryInteractiveUIInputFields(long long long ptr ptr ptr ptr)
++@ stdcall EapHostPeerQueryUIBlobFromInteractiveUIInputFields(long long long ptr ptr ptr ptr ptr ptr)
++@ stdcall -arch=i386 EapHostPeerQueryUserBlobFromCredentialInputFields(long int128 long long ptr ptr ptr ptr ptr)
++@ stdcall -arch=!i386 EapHostPeerQueryUserBlobFromCredentialInputFields(long ptr long long ptr ptr ptr ptr ptr)
+diff --git a/dlls/eappcfg/main.c b/dlls/eappcfg/main.c
+new file mode 100644
+index 00000000..73a61bc4
+--- /dev/null
++++ b/dlls/eappcfg/main.c
+@@ -0,0 +1,227 @@
++/*
++ * Configuration of EAP methods
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "eaphostpeerconfigapis.h"
++#include "eaphosterror.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(eap);
++
++/* There are no EAP methods. */
++
++/***********************************************************************
++ *           EapHostPeerConfigBlob2Xml  (eappcfg.@)
++ */
++DWORD WINAPI EapHostPeerConfigBlob2Xml( DWORD dwflags, EAP_METHOD_TYPE eapmethodtype, DWORD dwsizeofconfigin,
++                                        const BYTE *pconfigin, IUnknown **ppconfigdoc, EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppconfigdoc) *ppconfigdoc = NULL;
++    if (ppeaperror) *ppeaperror = NULL;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
++
++/***********************************************************************
++ *           EapHostPeerConfigXml2Blob  (eappcfg.@)
++ */
++DWORD WINAPI EapHostPeerConfigXml2Blob( DWORD dwflags, IUnknown *pconfigdoc, DWORD *pdwsizeofconfigout,
++                                        BYTE **ppconfigout, EAP_METHOD_TYPE *peapmethodtype, EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppconfigout) *ppconfigout = NULL;
++    if (ppeaperror) *ppeaperror = NULL;
++    if (pdwsizeofconfigout) *pdwsizeofconfigout = 0;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
++
++/***********************************************************************
++ *           EapHostPeerCredentialsXml2Blob  (eappcfg.@)
++ */
++DWORD WINAPI EapHostPeerCredentialsXml2Blob( DWORD dwflags, IUnknown *pcredentialsdoc, DWORD dwsizeofconfigin,
++                                             const BYTE *pconfigin, DWORD *pdwsizeofcredentialsout,
++                                             BYTE **ppcredentialsout, EAP_METHOD_TYPE *peapmethodtype,
++                                             EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppcredentialsout) *ppcredentialsout = NULL;
++    if (ppeaperror) *ppeaperror = NULL;
++    if (pdwsizeofcredentialsout) *pdwsizeofcredentialsout = 0;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
++
++/***********************************************************************
++ *           EapHostPeerFreeErrorMemory  (eappcfg.@)
++ */
++void WINAPI EapHostPeerFreeErrorMemory( EAP_ERROR *peaperror )
++{
++    TRACE( "%p\n", peaperror );
++
++    if (!peaperror) return;
++    free( peaperror->pRootCauseString );
++    free( peaperror->pRepairString );
++    free( peaperror );
++}
++
++/***********************************************************************
++ *           EapHostPeerFreeMemory  (eappcfg.@)
++ */
++void WINAPI EapHostPeerFreeMemory( BYTE *pdata )
++{
++    TRACE( "%p\n", pdata );
++    free( pdata );
++}
++
++/***********************************************************************
++ *           EapHostPeerGetMethodProperties  (eappcfg.@)
++ */
++DWORD WINAPI EapHostPeerGetMethodProperties( DWORD dwversion, DWORD dwflags, EAP_METHOD_TYPE eapmethodtype,
++                                             HANDLE huserimpersonationtoken, DWORD dweapconndatasize,
++                                             const BYTE *pbeapconndata, DWORD dwuserdatasize, const BYTE *pbuserdata,
++                                             EAP_METHOD_PROPERTY_ARRAY *pmethodpropertyarray, EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppeaperror) *ppeaperror = NULL;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
++
++/***********************************************************************
++ *           EapHostPeerGetMethods  (eappcfg.@)
++ */
++DWORD WINAPI EapHostPeerGetMethods( EAP_METHOD_INFO_ARRAY *peapmethodinfoarray, EAP_ERROR **ppeaperror )
++{
++    TRACE( "%p, %p\n", peapmethodinfoarray, ppeaperror );
++
++    if (!peapmethodinfoarray || !ppeaperror) return ERROR_INVALID_PARAMETER;
++    peapmethodinfoarray->dwNumberOfMethods = 0;
++    peapmethodinfoarray->pEapMethods = NULL;
++    *ppeaperror = NULL;
++    return ERROR_SUCCESS;
++}
++
++/***********************************************************************
++ *           EapHostPeerInvokeConfigUI  (eappcfg.@)
++ */
++DWORD WINAPI EapHostPeerInvokeConfigUI( HWND hwndparent, DWORD dwflags, EAP_METHOD_TYPE eapmethodtype,
++                                        DWORD dwsizeofconfigin, const BYTE *pconfigin, DWORD *pdwsizeofconfigout,
++                                        BYTE **ppconfigout, EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppconfigout) *ppconfigout = NULL;
++    if (ppeaperror) *ppeaperror = NULL;
++    if (pdwsizeofconfigout) *pdwsizeofconfigout = 0;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
++
++/***********************************************************************
++ *           EapHostPeerInvokeIdentityUI  (eappcfg.@)
++ */
++DWORD WINAPI EapHostPeerInvokeIdentityUI( DWORD dwversion, EAP_METHOD_TYPE eapmethodtype, DWORD dwflags,
++                                          HWND hwndparent, DWORD dwsizeofconnectiondata, const BYTE *pconnectiondata,
++                                          DWORD dwsizeofuserdata, const BYTE *puserdata, DWORD *pdwsizeofuserdataout,
++                                          BYTE **ppuserdataout, WCHAR **ppwszidentity, EAP_ERROR **ppeaperror,
++                                          void **ppvreserved )
++{
++    TRACE( "\n" );
++    if (ppuserdataout) *ppuserdataout = NULL;
++    if (ppwszidentity) *ppwszidentity = NULL;
++    if (ppeaperror) *ppeaperror = NULL;
++    if (pdwsizeofuserdataout) *pdwsizeofuserdataout = 0;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
++
++/***********************************************************************
++ *           EapHostPeerInvokeInteractiveUI  (eappcfg.@)
++ */
++DWORD WINAPI EapHostPeerInvokeInteractiveUI( HWND hwndparent, DWORD dwsizeofuicontextdata, const BYTE *puicontextdata,
++                                             DWORD *pdwsizeofdatafrominteractiveui, BYTE **ppdatafrominteractiveui,
++                                             EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppdatafrominteractiveui) *ppdatafrominteractiveui = NULL;
++    if (ppeaperror) *ppeaperror = NULL;
++    if (pdwsizeofdatafrominteractiveui) *pdwsizeofdatafrominteractiveui = 0;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
++
++/***********************************************************************
++ *           EapHostPeerQueryCredentialInputFields  (eappcfg.@)
++ */
++DWORD WINAPI EapHostPeerQueryCredentialInputFields( HANDLE huserimpersonationtoken, EAP_METHOD_TYPE eapmethodtype,
++                                                    DWORD dwflags, DWORD dweapconndatasize, const BYTE *pbeapconndata,
++                                                    EAP_CONFIG_INPUT_FIELD_ARRAY *peapconfiginputfieldarray,
++                                                    EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppeaperror) *ppeaperror = NULL;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
++
++/***********************************************************************
++ *           EapHostPeerQueryInteractiveUIInputFields  (eappcfg.@)
++ */
++DWORD WINAPI EapHostPeerQueryInteractiveUIInputFields( DWORD dwversion, DWORD dwflags, DWORD dwsizeofuicontextdata,
++                                                       const BYTE *puicontextdata,
++                                                       EAP_INTERACTIVE_UI_DATA *peapinteractiveuidata,
++                                                       EAP_ERROR **ppeaperror, void **ppvreserved )
++{
++    TRACE( "\n" );
++    if (ppeaperror) *ppeaperror = NULL;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
++
++/***********************************************************************
++ *           EapHostPeerQueryUIBlobFromInteractiveUIInputFields  (eappcfg.@)
++ */
++DWORD WINAPI EapHostPeerQueryUIBlobFromInteractiveUIInputFields( DWORD dwversion, DWORD dwflags,
++                                                                 DWORD dwsizeofuicontextdata,
++                                                                 const BYTE *puicontextdata,
++                                                                 const EAP_INTERACTIVE_UI_DATA *peapinteractiveuidata,
++                                                                 DWORD *pdwsizeofdatafrominteractiveui,
++                                                                 BYTE **ppdatafrominteractiveui,
++                                                                 EAP_ERROR **ppeaperror, void **ppvreserved )
++{
++    TRACE( "\n" );
++    if (ppdatafrominteractiveui) *ppdatafrominteractiveui = NULL;
++    if (ppeaperror) *ppeaperror = NULL;
++    if (pdwsizeofdatafrominteractiveui) *pdwsizeofdatafrominteractiveui = 0;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
++
++/***********************************************************************
++ *           EapHostPeerQueryUserBlobFromCredentialInputFields  (eappcfg.@)
++ */
++DWORD WINAPI EapHostPeerQueryUserBlobFromCredentialInputFields( HANDLE huserimpersonationtoken,
++                                                                EAP_METHOD_TYPE eapmethodtype, DWORD dwflags,
++                                                                DWORD dweapconndatasize, const BYTE *pbeapconndata,
++                                                                const EAP_CONFIG_INPUT_FIELD_ARRAY *peapconfiginputfieldarray,
++                                                                DWORD *pdwuserblobsize, BYTE **ppbuserblob,
++                                                                EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppbuserblob) *ppbuserblob = NULL;
++    if (ppeaperror) *ppeaperror = NULL;
++    if (pdwuserblobsize) *pdwuserblobsize = 0;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
+diff --git a/dlls/eappcfg/tests/Makefile.in b/dlls/eappcfg/tests/Makefile.in
+new file mode 100644
+index 00000000..9efab264
+--- /dev/null
++++ b/dlls/eappcfg/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = eappcfg.dll
++IMPORTS   = eappcfg
++
++SOURCES = \
++	eappcfg.c
+diff --git a/dlls/eappcfg/tests/eappcfg.c b/dlls/eappcfg/tests/eappcfg.c
+new file mode 100644
+index 00000000..1da3b28d
+--- /dev/null
++++ b/dlls/eappcfg/tests/eappcfg.c
+@@ -0,0 +1,47 @@
++/*
++ * Tests of the configuration of EAP methods
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "eaphostpeerconfigapis.h"
++#include "eaphosterror.h"
++#include "wine/test.h"
++
++START_TEST(eappcfg)
++{
++    EAP_METHOD_INFO_ARRAY methods = { 0xdeadbeef, NULL };
++    EAP_METHOD_TYPE type = { { 77, 0, 0 }, 0x12345678 };
++    EAP_ERROR *error = NULL;
++    BYTE *config = NULL;
++    DWORD ret, size = 0;
++
++    ret = EapHostPeerGetMethods( &methods, &error );
++    ok( !ret, "got %#lx\n", ret );
++    ok( methods.dwNumberOfMethods != 0xdeadbeef, "got %lu\n", methods.dwNumberOfMethods );
++    if (methods.pEapMethods) EapHostPeerFreeMemory( (BYTE *)methods.pEapMethods );
++
++    /* the type is passed by value */
++    ret = EapHostPeerInvokeConfigUI( NULL, 0, type, 0, NULL, &size, &config, &error );
++    ok( ret == EAP_E_EAPHOST_METHOD_NOT_INSTALLED, "got %#lx\n", ret );
++    ok( !config, "got %p\n", config );
++    if (error) EapHostPeerFreeErrorMemory( error );
++}
+diff --git a/dlls/eappprxy/Makefile.in b/dlls/eappprxy/Makefile.in
+new file mode 100644
+index 00000000..fd68388f
+--- /dev/null
++++ b/dlls/eappprxy/Makefile.in
+@@ -0,0 +1,8 @@
++MODULE    = eappprxy.dll
++IMPORTLIB = eappprxy
++IMPORTS   = ole32
++
++EXTRADLLFLAGS = -Wb,--prefer-native
++
++SOURCES = \
++	main.c
+diff --git a/dlls/eappprxy/eappprxy.spec b/dlls/eappprxy/eappprxy.spec
+new file mode 100644
+index 00000000..8b63f6ac
+--- /dev/null
++++ b/dlls/eappprxy/eappprxy.spec
+@@ -0,0 +1,20 @@
++@ stdcall -arch=i386 EapHostPeerBeginSession(long int128 ptr long long ptr long ptr long ptr ptr ptr ptr ptr)
++@ stdcall -arch=!i386 EapHostPeerBeginSession(long ptr ptr long long ptr long ptr long ptr ptr ptr ptr ptr)
++@ stdcall EapHostPeerClearConnection(ptr ptr)
++@ stdcall EapHostPeerEndSession(long ptr)
++@ stdcall EapHostPeerFreeEapError(ptr)
++@ stdcall EapHostPeerFreeRuntimeMemory(ptr)
++@ stdcall EapHostPeerGetAuthStatus(long long ptr ptr ptr)
++@ stdcall EapHostPeerGetDataToUnplumbCredentials(ptr ptr long ptr ptr)
++@ stdcall EapHostPeerGetEncryptedPassword(long ptr ptr)
++@ stdcall -arch=i386 EapHostPeerGetIdentity(long long int128 long ptr long ptr long ptr ptr ptr ptr ptr ptr)
++@ stdcall -arch=!i386 EapHostPeerGetIdentity(long long ptr long ptr long ptr long ptr ptr ptr ptr ptr ptr)
++@ stdcall EapHostPeerGetResponseAttributes(long ptr ptr)
++@ stdcall EapHostPeerGetResult(long long ptr ptr)
++@ stdcall EapHostPeerGetSendPacket(long ptr ptr ptr)
++@ stdcall EapHostPeerGetUIContext(long ptr ptr ptr)
++@ stdcall EapHostPeerInitialize()
++@ stdcall EapHostPeerProcessReceivedPacket(long long ptr ptr ptr)
++@ stdcall EapHostPeerSetResponseAttributes(long ptr ptr ptr)
++@ stdcall EapHostPeerSetUIContext(long long ptr ptr ptr)
++@ stdcall EapHostPeerUninitialize()
+diff --git a/dlls/eappprxy/main.c b/dlls/eappprxy/main.c
+new file mode 100644
+index 00000000..61f679d4
+--- /dev/null
++++ b/dlls/eappprxy/main.c
+@@ -0,0 +1,250 @@
++/*
++ * Authentication with EAP
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "objbase.h"
++#include "eappapis.h"
++#include "eaphosterror.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(eap);
++
++/* There are no EAP methods, so that no session can begin. */
++
++/***********************************************************************
++ *           EapHostPeerBeginSession  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerBeginSession( DWORD dwflags, EAP_METHOD_TYPE eaptype, const EAP_ATTRIBUTES *pattributearray,
++                                      HANDLE htokenimpersonateuser, DWORD dwsizeofconnectiondata,
++                                      const BYTE *pconnectiondata, DWORD dwsizeofuserdata, const BYTE *puserdata,
++                                      DWORD dwmaxsendpacketsize, const GUID *pconnectionid, NotificationHandler func,
++                                      void *pcontextdata, DWORD *psessionid, EAP_ERROR **ppeaperror )
++{
++    TRACE( "%#lx, type %u, %p\n", dwflags, eaptype.eapType.type, psessionid );
++
++    if (psessionid) *psessionid = 0;
++    if (ppeaperror) *ppeaperror = NULL;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
++
++/***********************************************************************
++ *           EapHostPeerClearConnection  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerClearConnection( GUID *pconnectionid, EAP_ERROR **ppeaperror )
++{
++    TRACE( "%s\n", debugstr_guid( pconnectionid ) );
++    if (ppeaperror) *ppeaperror = NULL;
++    return ERROR_SUCCESS;
++}
++
++/***********************************************************************
++ *           EapHostPeerEndSession  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerEndSession( DWORD sessionhandle, EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppeaperror) *ppeaperror = NULL;
++    return ERROR_INVALID_HANDLE;
++}
++
++/***********************************************************************
++ *           EapHostPeerFreeEapError  (eappprxy.@)
++ */
++void WINAPI EapHostPeerFreeEapError( EAP_ERROR *peaperror )
++{
++    TRACE( "%p\n", peaperror );
++
++    if (!peaperror) return;
++    free( peaperror->pRootCauseString );
++    free( peaperror->pRepairString );
++    free( peaperror );
++}
++
++/***********************************************************************
++ *           EapHostPeerFreeRuntimeMemory  (eappprxy.@)
++ */
++void WINAPI EapHostPeerFreeRuntimeMemory( BYTE *pdata )
++{
++    TRACE( "%p\n", pdata );
++    free( pdata );
++}
++
++/***********************************************************************
++ *           EapHostPeerGetAuthStatus  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerGetAuthStatus( DWORD sessionhandle, EapHostPeerAuthParams authparam, DWORD *pcbauthdata,
++                                       BYTE **ppauthdata, EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppauthdata) *ppauthdata = NULL;
++    if (ppeaperror) *ppeaperror = NULL;
++    if (pcbauthdata) *pcbauthdata = 0;
++    return ERROR_INVALID_HANDLE;
++}
++
++/***********************************************************************
++ *           EapHostPeerGetDataToUnplumbCredentials  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerGetDataToUnplumbCredentials( GUID *pconnectionidthatlastsavedcreds,
++                                                     LONG_PTR *phcredentialimpersonationtoken, DWORD sessionhandle,
++                                                     EAP_ERROR **ppeaperror, BOOL *fsavetocredman )
++{
++    TRACE( "\n" );
++    if (ppeaperror) *ppeaperror = NULL;
++    return ERROR_INVALID_HANDLE;
++}
++
++/***********************************************************************
++ *           EapHostPeerGetEncryptedPassword  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerGetEncryptedPassword( DWORD dwsizeofpassword, const WCHAR *szpassword,
++                                              WCHAR **ppszencpassword )
++{
++    TRACE( "\n" );
++
++    if (!ppszencpassword) return ERROR_INVALID_PARAMETER;
++    *ppszencpassword = NULL;
++    return ERROR_NOT_SUPPORTED;
++}
++
++/***********************************************************************
++ *           EapHostPeerGetIdentity  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerGetIdentity( DWORD dwversion, DWORD dwflags, EAP_METHOD_TYPE eapmethodtype,
++                                     DWORD dwsizeofconnectiondata, const BYTE *pconnectiondata,
++                                     DWORD dwsizeofuserdata, const BYTE *puserdata, HANDLE htokenimpersonateuser,
++                                     BOOL *pfinvokeui, DWORD *pdwsizeofuserdataout, BYTE **ppuserdataout,
++                                     WCHAR **ppwszidentity, EAP_ERROR **ppeaperror, BYTE **ppvreserved )
++{
++    TRACE( "%#lx, type %u, %p\n", dwflags, eapmethodtype.eapType.type, ppwszidentity );
++
++    if (pfinvokeui) *pfinvokeui = FALSE;
++    if (pdwsizeofuserdataout) *pdwsizeofuserdataout = 0;
++    if (ppuserdataout) *ppuserdataout = NULL;
++    if (ppwszidentity) *ppwszidentity = NULL;
++    if (ppeaperror) *ppeaperror = NULL;
++    return EAP_E_EAPHOST_METHOD_NOT_INSTALLED;
++}
++
++/***********************************************************************
++ *           EapHostPeerGetResponseAttributes  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerGetResponseAttributes( DWORD sessionhandle, EAP_ATTRIBUTES *pattribs, EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppeaperror) *ppeaperror = NULL;
++    return ERROR_INVALID_HANDLE;
++}
++
++/***********************************************************************
++ *           EapHostPeerGetResult  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerGetResult( DWORD sessionhandle, EapHostPeerMethodResultReason reason,
++                                   EapHostPeerMethodResult *ppresult, EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppeaperror) *ppeaperror = NULL;
++    return ERROR_INVALID_HANDLE;
++}
++
++/***********************************************************************
++ *           EapHostPeerGetSendPacket  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerGetSendPacket( DWORD sessionhandle, DWORD *pcbsendpacket, BYTE **ppsendpacket,
++                                       EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppsendpacket) *ppsendpacket = NULL;
++    if (ppeaperror) *ppeaperror = NULL;
++    if (pcbsendpacket) *pcbsendpacket = 0;
++    return ERROR_INVALID_HANDLE;
++}
++
++/***********************************************************************
++ *           EapHostPeerGetUIContext  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerGetUIContext( DWORD sessionhandle, DWORD *pdwsizeofuicontextdata, BYTE **ppuicontextdata,
++                                      EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppuicontextdata) *ppuicontextdata = NULL;
++    if (ppeaperror) *ppeaperror = NULL;
++    if (pdwsizeofuicontextdata) *pdwsizeofuicontextdata = 0;
++    return ERROR_INVALID_HANDLE;
++}
++
++/***********************************************************************
++ *           EapHostPeerInitialize  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerInitialize(void)
++{
++    HRESULT hr;
++
++    TRACE( "\n" );
++
++    hr = CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    return FAILED(hr) ? hr : ERROR_SUCCESS;
++}
++
++/***********************************************************************
++ *           EapHostPeerProcessReceivedPacket  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerProcessReceivedPacket( DWORD sessionhandle, DWORD cbreceivepacket, const BYTE *preceivepacket,
++                                               EapHostPeerResponseAction *peapoutput, EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppeaperror) *ppeaperror = NULL;
++    return ERROR_INVALID_HANDLE;
++}
++
++/***********************************************************************
++ *           EapHostPeerSetResponseAttributes  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerSetResponseAttributes( DWORD sessionhandle, const EAP_ATTRIBUTES *pattribs,
++                                               EapHostPeerResponseAction *peapoutput, EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppeaperror) *ppeaperror = NULL;
++    return ERROR_INVALID_HANDLE;
++}
++
++/***********************************************************************
++ *           EapHostPeerSetUIContext  (eappprxy.@)
++ */
++DWORD WINAPI EapHostPeerSetUIContext( DWORD sessionhandle, DWORD dwsizeofuicontextdata, const BYTE *puicontextdata,
++                                      EapHostPeerResponseAction *peapoutput, EAP_ERROR **ppeaperror )
++{
++    TRACE( "\n" );
++    if (ppeaperror) *ppeaperror = NULL;
++    return ERROR_INVALID_HANDLE;
++}
++
++/***********************************************************************
++ *           EapHostPeerUninitialize  (eappprxy.@)
++ */
++void WINAPI EapHostPeerUninitialize(void)
++{
++    TRACE( "\n" );
++    CoUninitialize();
++}
+diff --git a/dlls/eappprxy/tests/Makefile.in b/dlls/eappprxy/tests/Makefile.in
+new file mode 100644
+index 00000000..fb3b4cac
+--- /dev/null
++++ b/dlls/eappprxy/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = eappprxy.dll
++IMPORTS   = eappprxy
++
++SOURCES = \
++	eappprxy.c
+diff --git a/dlls/eappprxy/tests/eappprxy.c b/dlls/eappprxy/tests/eappprxy.c
+new file mode 100644
+index 00000000..19820270
+--- /dev/null
++++ b/dlls/eappprxy/tests/eappprxy.c
+@@ -0,0 +1,46 @@
++/*
++ * Tests of authentication with EAP
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "eappapis.h"
++#include "eaphosterror.h"
++#include "wine/test.h"
++
++START_TEST(eappprxy)
++{
++    EAP_METHOD_TYPE type = { { 77, 0, 0 }, 0x12345678 };
++    EAP_ERROR *error = NULL;
++    DWORD ret, session = 0xdeadbeef, size;
++    BYTE *packet;
++
++    ret = EapHostPeerInitialize();
++    ok( !ret, "got %#lx\n", ret );
++    ret = EapHostPeerBeginSession( 0, type, NULL, NULL, 0, NULL, 0, NULL, 1500, NULL, NULL, NULL, &session, &error );
++    ok( ret == EAP_E_EAPHOST_METHOD_NOT_INSTALLED, "got %#lx\n", ret );
++    if (error) EapHostPeerFreeEapError( error );
++    error = NULL;
++    ret = EapHostPeerGetSendPacket( 0xdeadbeef, &size, &packet, &error );
++    ok( ret, "unexpected success\n" );
++    if (error) EapHostPeerFreeEapError( error );
++    EapHostPeerUninitialize();
++}
+diff --git a/dlls/mbnapi/Makefile.in b/dlls/mbnapi/Makefile.in
+new file mode 100644
+index 00000000..284ebd23
+--- /dev/null
++++ b/dlls/mbnapi/Makefile.in
+@@ -0,0 +1,8 @@
++MODULE    = mbnapi.dll
++IMPORTS   = uuid ole32
++
++EXTRADLLFLAGS = -Wb,--prefer-native
++
++SOURCES = \
++	classes.idl \
++	main.c
+diff --git a/dlls/mbnapi/classes.idl b/dlls/mbnapi/classes.idl
+new file mode 100644
+index 00000000..c46e971a
+--- /dev/null
++++ b/dlls/mbnapi/classes.idl
+@@ -0,0 +1,42 @@
++/*
++ * Classes of mbnapi.dll
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#pragma makedep register
++
++[
++    helpstring("MbnInterfaceManager"),
++    threading(both),
++    uuid(bdfee05b-4418-11dd-90ed-001c257ccff1)
++]
++coclass MbnInterfaceManager { interface IUnknown; }
++
++[
++    helpstring("MbnConnectionManager"),
++    threading(both),
++    uuid(bdfee05c-4418-11dd-90ed-001c257ccff1)
++]
++coclass MbnConnectionManager { interface IUnknown; }
++
++[
++    helpstring("MbnConnectionProfileManager"),
++    threading(both),
++    uuid(bdfee05a-4418-11dd-90ed-001c257ccff1)
++]
++coclass MbnConnectionProfileManager { interface IUnknown; }
+diff --git a/dlls/mbnapi/main.c b/dlls/mbnapi/main.c
+new file mode 100644
+index 00000000..af253573
+--- /dev/null
++++ b/dlls/mbnapi/main.c
+@@ -0,0 +1,303 @@
++/*
++ * Mobile broadband
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "initguid.h"
++#include "mbnapi.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(mbnapi);
++
++/* There are no modems. The managers don't have a state, so that one object of each kind is enough. */
++
++/***********************************************************************
++ *  IMbnInterfaceManager
++ */
++
++static HRESULT WINAPI interfaces_QueryInterface( IMbnInterfaceManager *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IMbnInterfaceManager ))
++    {
++        *obj = iface;
++        return S_OK;
++    }
++    FIXME( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI interfaces_AddRef( IMbnInterfaceManager *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI interfaces_Release( IMbnInterfaceManager *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI interfaces_GetInterface( IMbnInterfaceManager *iface, LPCWSTR id, IMbnInterface **ret )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_w( id ), ret );
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++}
++
++static HRESULT WINAPI interfaces_GetInterfaces( IMbnInterfaceManager *iface, SAFEARRAY **rets )
++{
++    TRACE( "%p, %p\n", iface, rets );
++
++    if (!rets) return E_POINTER;
++    *rets = NULL;
++    return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++}
++
++static const IMbnInterfaceManagerVtbl interfaces_vtbl =
++{
++    interfaces_QueryInterface,
++    interfaces_AddRef,
++    interfaces_Release,
++    interfaces_GetInterface,
++    interfaces_GetInterfaces,
++};
++
++static IMbnInterfaceManager interfaces = { &interfaces_vtbl };
++
++static HRESULT interfaces_create( REFIID iid, void **obj )
++{
++    return IMbnInterfaceManager_QueryInterface( &interfaces, iid, obj );
++}
++
++/***********************************************************************
++ *  IMbnConnectionManager
++ */
++
++static HRESULT WINAPI connections_QueryInterface( IMbnConnectionManager *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IMbnConnectionManager ))
++    {
++        *obj = iface;
++        return S_OK;
++    }
++    FIXME( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI connections_AddRef( IMbnConnectionManager *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI connections_Release( IMbnConnectionManager *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI connections_GetConnection( IMbnConnectionManager *iface, LPCWSTR id, IMbnConnection **ret )
++{
++    TRACE( "%p, %s, %p\n", iface, debugstr_w( id ), ret );
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++}
++
++static HRESULT WINAPI connections_GetConnections( IMbnConnectionManager *iface, SAFEARRAY **rets )
++{
++    TRACE( "%p, %p\n", iface, rets );
++
++    if (!rets) return E_POINTER;
++    *rets = NULL;
++    return HRESULT_FROM_WIN32( ERROR_NOT_FOUND );
++}
++
++static const IMbnConnectionManagerVtbl connections_vtbl =
++{
++    connections_QueryInterface,
++    connections_AddRef,
++    connections_Release,
++    connections_GetConnection,
++    connections_GetConnections,
++};
++
++static IMbnConnectionManager connections = { &connections_vtbl };
++
++static HRESULT connections_create( REFIID iid, void **obj )
++{
++    return IMbnConnectionManager_QueryInterface( &connections, iid, obj );
++}
++
++/***********************************************************************
++ *  IMbnConnectionProfileManager
++ */
++
++static HRESULT WINAPI profiles_QueryInterface( IMbnConnectionProfileManager *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IMbnConnectionProfileManager ))
++    {
++        *obj = iface;
++        return S_OK;
++    }
++    FIXME( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI profiles_AddRef( IMbnConnectionProfileManager *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI profiles_Release( IMbnConnectionProfileManager *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI profiles_GetConnectionProfiles( IMbnConnectionProfileManager *iface, IMbnInterface *mbn, SAFEARRAY **ret )
++{
++    TRACE( "%p, %p, %p\n", iface, mbn, ret );
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    return E_HANDLE;
++}
++
++static HRESULT WINAPI profiles_GetConnectionProfile( IMbnConnectionProfileManager *iface, IMbnInterface *mbn, LPCWSTR name,
++                                                     IMbnConnectionProfile **ret )
++{
++    TRACE( "%p, %p, %s, %p\n", iface, mbn, debugstr_w( name ), ret );
++
++    if (!ret) return E_POINTER;
++    *ret = NULL;
++    return E_HANDLE;
++}
++
++static HRESULT WINAPI profiles_CreateConnectionProfile( IMbnConnectionProfileManager *iface, LPCWSTR xml )
++{
++    TRACE( "%p, %s\n", iface, debugstr_w( xml ) );
++    return xml ? HRESULT_FROM_WIN32( ERROR_SERVICE_NOT_ACTIVE ) : E_POINTER;
++}
++
++static const IMbnConnectionProfileManagerVtbl profiles_vtbl =
++{
++    profiles_QueryInterface,
++    profiles_AddRef,
++    profiles_Release,
++    profiles_GetConnectionProfiles,
++    profiles_GetConnectionProfile,
++    profiles_CreateConnectionProfile,
++};
++
++static IMbnConnectionProfileManager profiles = { &profiles_vtbl };
++
++static HRESULT profiles_create( REFIID iid, void **obj )
++{
++    return IMbnConnectionProfileManager_QueryInterface( &profiles, iid, obj );
++}
++
++/***********************************************************************
++ *  Class objects
++ */
++
++struct factory
++{
++    IClassFactory IClassFactory_iface;
++    HRESULT     (*create)( REFIID iid, void **obj );
++};
++
++static struct factory *impl_from_IClassFactory( IClassFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct factory, IClassFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IClassFactory *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IClassFactory ))
++    {
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IClassFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IClassFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_CreateInstance( IClassFactory *iface, IUnknown *outer, REFIID iid, void **obj )
++{
++    TRACE( "%p, %p, %s, %p\n", iface, outer, debugstr_guid( iid ), obj );
++
++    *obj = NULL;
++    if (outer) return CLASS_E_NOAGGREGATION;
++    return impl_from_IClassFactory( iface )->create( iid, obj );
++}
++
++static HRESULT WINAPI factory_LockServer( IClassFactory *iface, BOOL lock )
++{
++    TRACE( "%p, %d\n", iface, lock );
++    return S_OK;
++}
++
++static const IClassFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_CreateInstance,
++    factory_LockServer,
++};
++
++static struct factory interfaces_factory = { { &factory_vtbl }, interfaces_create };
++static struct factory connections_factory = { { &factory_vtbl }, connections_create };
++static struct factory profiles_factory = { { &factory_vtbl }, profiles_create };
++
++/***********************************************************************
++ *           DllGetClassObject  (mbnapi.@)
++ */
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID iid, void **obj )
++{
++    struct factory *factory = NULL;
++
++    TRACE( "%s, %s, %p\n", debugstr_guid( clsid ), debugstr_guid( iid ), obj );
++
++    if (IsEqualCLSID( clsid, &CLSID_MbnInterfaceManager )) factory = &interfaces_factory;
++    else if (IsEqualCLSID( clsid, &CLSID_MbnConnectionManager )) factory = &connections_factory;
++    else if (IsEqualCLSID( clsid, &CLSID_MbnConnectionProfileManager )) factory = &profiles_factory;
++
++    *obj = NULL;
++    return factory ? IClassFactory_QueryInterface( &factory->IClassFactory_iface, iid, obj ) : CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/mbnapi/mbnapi.spec b/dlls/mbnapi/mbnapi.spec
+new file mode 100644
+index 00000000..b16365d0
+--- /dev/null
++++ b/dlls/mbnapi/mbnapi.spec
+@@ -0,0 +1,4 @@
++@ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall -private DllRegisterServer()
++@ stdcall -private DllUnregisterServer()
+diff --git a/dlls/mbnapi/tests/Makefile.in b/dlls/mbnapi/tests/Makefile.in
+new file mode 100644
+index 00000000..40deb215
+--- /dev/null
++++ b/dlls/mbnapi/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = mbnapi.dll
++IMPORTS   = uuid ole32 oleaut32
++
++SOURCES = \
++	mbnapi.c
+diff --git a/dlls/mbnapi/tests/mbnapi.c b/dlls/mbnapi/tests/mbnapi.c
+new file mode 100644
+index 00000000..cc6c49d7
+--- /dev/null
++++ b/dlls/mbnapi/tests/mbnapi.c
+@@ -0,0 +1,64 @@
++/*
++ * Tests of mobile broadband
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "initguid.h"
++#include "mbnapi.h"
++#include "wine/test.h"
++
++START_TEST(mbnapi)
++{
++    IMbnConnectionManager *connections;
++    IMbnInterfaceManager *interfaces;
++    IMbnConnection *connection;
++    IMbnInterface *iface;
++    SAFEARRAY *array;
++    HRESULT hr;
++
++    CoInitialize( NULL );
++    hr = CoCreateInstance( &CLSID_MbnInterfaceManager, NULL, CLSCTX_ALL, &IID_IMbnInterfaceManager, (void **)&interfaces );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    if (hr == S_OK)
++    {
++        hr = IMbnInterfaceManager_GetInterfaces( interfaces, NULL );
++        ok( hr == E_POINTER, "got %#lx\n", hr );
++        array = (void *)0xdeadbeef;
++        hr = IMbnInterfaceManager_GetInterfaces( interfaces, &array );
++        ok( hr == S_OK || hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got %#lx\n", hr );
++        if (hr == S_OK) SafeArrayDestroy( array );
++        hr = IMbnInterfaceManager_GetInterface( interfaces, L"{00000000-1111-2222-3333-444444444444}", &iface );
++        ok( hr == HRESULT_FROM_WIN32( ERROR_NOT_FOUND ), "got %#lx\n", hr );
++        IMbnInterfaceManager_Release( interfaces );
++    }
++    hr = CoCreateInstance( &CLSID_MbnConnectionManager, NULL, CLSCTX_ALL, &IID_IMbnConnectionManager, (void **)&connections );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    if (hr == S_OK)
++    {
++        hr = IMbnConnectionManager_GetConnection( connections, L"no such connection", &connection );
++        ok( FAILED(hr), "got %#lx\n", hr );
++        IMbnConnectionManager_Release( connections );
++    }
++    CoUninitialize();
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 6e0433ef..987a4108 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -343,6 +343,10 @@ SOURCES = \
+ 	dxva2api.idl \
+ 	dxvahd.idl \
+ 	dyngraph.idl \
++	eaphosterror.h \
++	eaphostpeerconfigapis.h \
++	eappapis.h \
++	eaptypes.h \
+ 	endpointvolume.idl \
+ 	errhandlingapi.h \
+ 	errlup.idl \
+@@ -496,6 +500,7 @@ SOURCES = \
+ 	mapiutil.h \
+ 	mapival.h \
+ 	mapix.h \
++	mbnapi.idl \
+ 	mciavi.h \
+ 	mcx.h \
+ 	mediaerr.h \
+diff --git a/include/eaphosterror.h b/include/eaphosterror.h
+new file mode 100644
+index 00000000..e81eda11
+--- /dev/null
++++ b/include/eaphosterror.h
+@@ -0,0 +1,65 @@
++/*
++ * Errors of the Extensible Authentication Protocol host
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_EAPHOSTERROR_H
++#define __WINE_EAPHOSTERROR_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define EAP_E_AUTHENTICATION_FAILED                    0x80420015
++#define EAP_E_CERT_STORE_INACCESSIBLE                  0x80420010
++#define EAP_E_EAPHOST_EAPQEC_INACCESSIBLE              0x80420013
++#define EAP_E_EAPHOST_IDENTITY_UNKNOWN                 0x80420014
++#define EAP_E_EAPHOST_METHOD_INVALID_PACKET            0x80420017
++#define EAP_E_EAPHOST_METHOD_NOT_INSTALLED             0x80420011
++#define EAP_E_EAPHOST_METHOD_OPERATION_NOT_SUPPORTED   0x80420020
++#define EAP_E_EAPHOST_REMOTE_INVALID_PACKET            0x80420018
++#define EAP_E_EAPHOST_THIRDPARTY_METHOD_HOST_RESET     0x80420012
++#define EAP_E_EAPHOST_XML_MALFORMED                    0x80420019
++#define EAP_E_METHOD_CONFIG_DOES_NOT_SUPPORT_SSO       0x8042001a
++#define EAP_E_NO_SMART_CARD_READER                     0x80420113
++#define EAP_E_SERVER_CERT_EXPIRED                      0x80420202
++#define EAP_E_SERVER_CERT_INVALID                      0x80420201
++#define EAP_E_SERVER_CERT_NOT_FOUND                    0x80420200
++#define EAP_E_SERVER_CERT_OTHER_ERROR                  0x80420204
++#define EAP_E_SERVER_CERT_REVOKED                      0x80420203
++#define EAP_E_SERVER_ROOT_CERT_INVALID                 0x80420401
++#define EAP_E_SERVER_ROOT_CERT_NAME_REQUIRED           0x80420406
++#define EAP_E_SERVER_ROOT_CERT_NOT_FOUND               0x80420400
++#define EAP_E_SIM_NOT_VALID                            0x80420500
++#define EAP_E_USER_CERT_EXPIRED                        0x80420102
++#define EAP_E_USER_CERT_INVALID                        0x80420101
++#define EAP_E_USER_CERT_NOT_FOUND                      0x80420100
++#define EAP_E_USER_CERT_OTHER_ERROR                    0x80420104
++#define EAP_E_USER_CERT_REJECTED                       0x80420105
++#define EAP_E_USER_CERT_REVOKED                        0x80420103
++#define EAP_E_USER_CREDENTIALS_REJECTED                0x80420111
++#define EAP_E_USER_NAME_PASSWORD_REJECTED              0x80420112
++#define EAP_E_USER_ROOT_CERT_EXPIRED                   0x80420302
++#define EAP_E_USER_ROOT_CERT_INVALID                   0x80420301
++#define EAP_E_USER_ROOT_CERT_NOT_FOUND                 0x80420300
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __WINE_EAPHOSTERROR_H */
+diff --git a/include/eaphostpeerconfigapis.h b/include/eaphostpeerconfigapis.h
+new file mode 100644
+index 00000000..122ba572
+--- /dev/null
++++ b/include/eaphostpeerconfigapis.h
+@@ -0,0 +1,59 @@
++/*
++ * Configuration of EAP methods
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_EAPHOSTPEERCONFIGAPIS_H
++#define __WINE_EAPHOSTPEERCONFIGAPIS_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <eaptypes.h>
++#include <unknwn.h>
++
++DWORD WINAPI EapHostPeerConfigBlob2Xml(DWORD,EAP_METHOD_TYPE,DWORD,const BYTE*,IUnknown**,EAP_ERROR**);
++DWORD WINAPI EapHostPeerConfigXml2Blob(DWORD,IUnknown*,DWORD*,BYTE**,EAP_METHOD_TYPE*,EAP_ERROR**);
++DWORD WINAPI EapHostPeerCredentialsXml2Blob(DWORD,IUnknown*,DWORD,const BYTE*,DWORD*,BYTE**,EAP_METHOD_TYPE*,
++                                            EAP_ERROR**);
++void WINAPI EapHostPeerFreeErrorMemory(EAP_ERROR*);
++void WINAPI EapHostPeerFreeMemory(BYTE*);
++DWORD WINAPI EapHostPeerGetMethodProperties(DWORD,DWORD,EAP_METHOD_TYPE,HANDLE,DWORD,const BYTE*,DWORD,const BYTE*,
++                                            EAP_METHOD_PROPERTY_ARRAY*,EAP_ERROR**);
++DWORD WINAPI EapHostPeerGetMethods(EAP_METHOD_INFO_ARRAY*,EAP_ERROR**);
++DWORD WINAPI EapHostPeerInvokeConfigUI(HWND,DWORD,EAP_METHOD_TYPE,DWORD,const BYTE*,DWORD*,BYTE**,EAP_ERROR**);
++DWORD WINAPI EapHostPeerInvokeIdentityUI(DWORD,EAP_METHOD_TYPE,DWORD,HWND,DWORD,const BYTE*,DWORD,const BYTE*,DWORD*,
++                                         BYTE**,WCHAR**,EAP_ERROR**,void**);
++DWORD WINAPI EapHostPeerInvokeInteractiveUI(HWND,DWORD,const BYTE*,DWORD*,BYTE**,EAP_ERROR**);
++DWORD WINAPI EapHostPeerQueryCredentialInputFields(HANDLE,EAP_METHOD_TYPE,DWORD,DWORD,const BYTE*,
++                                                   EAP_CONFIG_INPUT_FIELD_ARRAY*,EAP_ERROR**);
++DWORD WINAPI EapHostPeerQueryInteractiveUIInputFields(DWORD,DWORD,DWORD,const BYTE*,EAP_INTERACTIVE_UI_DATA*,
++                                                      EAP_ERROR**,void**);
++DWORD WINAPI EapHostPeerQueryUIBlobFromInteractiveUIInputFields(DWORD,DWORD,DWORD,const BYTE*,
++                                                                const EAP_INTERACTIVE_UI_DATA*,DWORD*,BYTE**,
++                                                                EAP_ERROR**,void**);
++DWORD WINAPI EapHostPeerQueryUserBlobFromCredentialInputFields(HANDLE,EAP_METHOD_TYPE,DWORD,DWORD,const BYTE*,
++                                                               const EAP_CONFIG_INPUT_FIELD_ARRAY*,DWORD*,BYTE**,
++                                                               EAP_ERROR**);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __WINE_EAPHOSTPEERCONFIGAPIS_H */
+diff --git a/include/eappapis.h b/include/eappapis.h
+new file mode 100644
+index 00000000..0bbe7e28
+--- /dev/null
++++ b/include/eappapis.h
+@@ -0,0 +1,86 @@
++/*
++ * Authentication with EAP
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_EAPPAPIS_H
++#define __WINE_EAPPAPIS_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <eaptypes.h>
++
++typedef DWORD EAP_SESSIONID;
++
++typedef enum _EapHostPeerMethodResultReason
++{
++    EapHostPeerMethodResultAltSuccessReceived = 1,
++    EapHostPeerMethodResultTimeout,
++    EapHostPeerMethodResultFromMethod
++} EapHostPeerMethodResultReason;
++
++typedef enum _EapHostPeerResponseAction
++{
++    EapHostPeerResponseDiscard,
++    EapHostPeerResponseSend,
++    EapHostPeerResponseResult,
++    EapHostPeerResponseInvokeUi,
++    EapHostPeerResponseRespond,
++    EapHostPeerResponseStartAuthentication,
++    EapHostPeerResponseNone
++} EapHostPeerResponseAction;
++
++typedef enum _EapHostPeerAuthParams
++{
++    EapHostPeerAuthStatus = 1,
++    EapHostPeerIdentity,
++    EapHostPeerIdentityExtendedInfo,
++    EapHostNapInfo
++} EapHostPeerAuthParams;
++
++typedef struct _EapHostPeerMethodResult EapHostPeerMethodResult;
++typedef void (WINAPI *NotificationHandler)(GUID,void*);
++
++DWORD WINAPI EapHostPeerBeginSession(DWORD,EAP_METHOD_TYPE,const EAP_ATTRIBUTES*,HANDLE,DWORD,const BYTE*,DWORD,
++                                     const BYTE*,DWORD,const GUID*,NotificationHandler,void*,DWORD*,EAP_ERROR**);
++DWORD WINAPI EapHostPeerClearConnection(GUID*,EAP_ERROR**);
++DWORD WINAPI EapHostPeerEndSession(DWORD,EAP_ERROR**);
++void WINAPI EapHostPeerFreeEapError(EAP_ERROR*);
++void WINAPI EapHostPeerFreeRuntimeMemory(BYTE*);
++DWORD WINAPI EapHostPeerGetAuthStatus(DWORD,EapHostPeerAuthParams,DWORD*,BYTE**,EAP_ERROR**);
++DWORD WINAPI EapHostPeerGetDataToUnplumbCredentials(GUID*,LONG_PTR*,DWORD,EAP_ERROR**,BOOL*);
++DWORD WINAPI EapHostPeerGetEncryptedPassword(DWORD,const WCHAR*,WCHAR**);
++DWORD WINAPI EapHostPeerGetIdentity(DWORD,DWORD,EAP_METHOD_TYPE,DWORD,const BYTE*,DWORD,const BYTE*,HANDLE,BOOL*,
++                                    DWORD*,BYTE**,WCHAR**,EAP_ERROR**,BYTE**);
++DWORD WINAPI EapHostPeerGetResponseAttributes(DWORD,EAP_ATTRIBUTES*,EAP_ERROR**);
++DWORD WINAPI EapHostPeerGetResult(DWORD,EapHostPeerMethodResultReason,EapHostPeerMethodResult*,EAP_ERROR**);
++DWORD WINAPI EapHostPeerGetSendPacket(DWORD,DWORD*,BYTE**,EAP_ERROR**);
++DWORD WINAPI EapHostPeerGetUIContext(DWORD,DWORD*,BYTE**,EAP_ERROR**);
++DWORD WINAPI EapHostPeerInitialize(void);
++DWORD WINAPI EapHostPeerProcessReceivedPacket(DWORD,DWORD,const BYTE*,EapHostPeerResponseAction*,EAP_ERROR**);
++DWORD WINAPI EapHostPeerSetResponseAttributes(DWORD,const EAP_ATTRIBUTES*,EapHostPeerResponseAction*,EAP_ERROR**);
++DWORD WINAPI EapHostPeerSetUIContext(DWORD,DWORD,const BYTE*,EapHostPeerResponseAction*,EAP_ERROR**);
++void WINAPI EapHostPeerUninitialize(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __WINE_EAPPAPIS_H */
+diff --git a/include/eaptypes.h b/include/eaptypes.h
+new file mode 100644
+index 00000000..d2e6718f
+--- /dev/null
++++ b/include/eaptypes.h
+@@ -0,0 +1,90 @@
++/*
++ * Extensible Authentication Protocol types
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_EAPTYPES_H
++#define __WINE_EAPTYPES_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct _EAP_TYPE
++{
++    BYTE  type;
++    DWORD dwVendorId;
++    DWORD dwVendorType;
++} EAP_TYPE;
++
++typedef struct _EAP_METHOD_TYPE
++{
++    EAP_TYPE eapType;
++    DWORD    dwAuthorId;
++} EAP_METHOD_TYPE;
++
++typedef struct _EAP_METHOD_INFO
++{
++    EAP_METHOD_TYPE          eaptype;
++    WCHAR                   *pwszAuthorName;
++    WCHAR                   *pwszFriendlyName;
++    DWORD                    eapProperties;
++    struct _EAP_METHOD_INFO *pInnerMethodInfo;
++} EAP_METHOD_INFO;
++
++typedef struct _EAP_METHOD_INFO_ARRAY
++{
++    DWORD            dwNumberOfMethods;
++    EAP_METHOD_INFO *pEapMethods;
++} EAP_METHOD_INFO_ARRAY;
++
++typedef struct _EAP_ERROR
++{
++    DWORD           dwWinError;
++    EAP_METHOD_TYPE type;
++    DWORD           dwReasonCode;
++    GUID            rootCauseGuid;
++    GUID            repairGuid;
++    GUID            helpLinkGuid;
++    WCHAR          *pRootCauseString;
++    WCHAR          *pRepairString;
++} EAP_ERROR;
++
++typedef struct _EAP_ATTRIBUTES               EAP_ATTRIBUTES;
++typedef struct _EAP_METHOD_PROPERTY          EAP_METHOD_PROPERTY;
++typedef struct _EAP_CONFIG_INPUT_FIELD_DATA  EAP_CONFIG_INPUT_FIELD_DATA;
++typedef struct _EAP_INTERACTIVE_UI_DATA      EAP_INTERACTIVE_UI_DATA;
++
++typedef struct _EAP_METHOD_PROPERTY_ARRAY
++{
++    DWORD                dwNumberOfProperties;
++    EAP_METHOD_PROPERTY *pMethodProperty;
++} EAP_METHOD_PROPERTY_ARRAY;
++
++typedef struct _EAP_CONFIG_INPUT_FIELD_ARRAY
++{
++    DWORD                        dwVersion;
++    DWORD                        dwNumberOfFields;
++    EAP_CONFIG_INPUT_FIELD_DATA *pFields;
++} EAP_CONFIG_INPUT_FIELD_ARRAY, EAP_CRED_INPUT_FIELD_ARRAY;
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __WINE_EAPTYPES_H */
+diff --git a/include/mbnapi.idl b/include/mbnapi.idl
+new file mode 100644
+index 00000000..bddc357c
+--- /dev/null
++++ b/include/mbnapi.idl
+@@ -0,0 +1,89 @@
++/*
++ * Mobile broadband
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++import "oaidl.idl";
++
++interface IMbnInterface;
++interface IMbnConnection;
++interface IMbnConnectionProfile;
++
++[
++    object,
++    local,
++    uuid(dcbbbab6-201b-4bbb-aaee-338e368af6fa),
++    pointer_default(unique)
++]
++interface IMbnInterfaceManager : IUnknown
++{
++    HRESULT GetInterface([in] LPCWSTR id, [out] IMbnInterface **iface);
++    HRESULT GetInterfaces([out] SAFEARRAY(IUnknown) *ifaces);
++}
++
++[
++    object,
++    local,
++    uuid(dcbbbab6-201d-4bbb-aaee-338e368af6fa),
++    pointer_default(unique)
++]
++interface IMbnConnectionManager : IUnknown
++{
++    HRESULT GetConnection([in] LPCWSTR id, [out] IMbnConnection **connection);
++    HRESULT GetConnections([out] SAFEARRAY(IUnknown) *connections);
++}
++
++[
++    object,
++    local,
++    uuid(dcbbbab6-200f-4bbb-aaee-338e368af6fa),
++    pointer_default(unique)
++]
++interface IMbnConnectionProfileManager : IUnknown
++{
++    HRESULT GetConnectionProfiles([in] IMbnInterface *iface, [out] SAFEARRAY(IUnknown) *profiles);
++    HRESULT GetConnectionProfile([in] IMbnInterface *iface, [in] LPCWSTR name, [out] IMbnConnectionProfile **profile);
++    HRESULT CreateConnectionProfile([in] LPCWSTR xml);
++}
++
++[
++    uuid(bdfee05b-4418-11dd-90ed-001c257ccff1),
++    threading(both)
++]
++coclass MbnInterfaceManager
++{
++    interface IMbnInterfaceManager;
++}
++
++[
++    uuid(bdfee05c-4418-11dd-90ed-001c257ccff1),
++    threading(both)
++]
++coclass MbnConnectionManager
++{
++    interface IMbnConnectionManager;
++}
++
++[
++    uuid(bdfee05a-4418-11dd-90ed-001c257ccff1),
++    threading(both)
++]
++coclass MbnConnectionProfileManager
++{
++    interface IMbnConnectionProfileManager;
++}
+-- 
+2.43.0
+

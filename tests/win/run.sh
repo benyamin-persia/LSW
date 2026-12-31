@@ -48,7 +48,7 @@ check() {	# name expected-status expected-output command...
 # A prefix of another version is updated by the first program, which takes minutes under emulation.
 timeout 1500 "$bin/args64.exe" > /dev/null 2>&1 < /dev/null
 
-tests=${*:-exec console sync handles closing iocp sockets alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files projfs unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk ddi ci signing audio ks driver services swdevice objsec registry regstore hkcr wdf umdf umdf1 wdfhid idd filter disks diskinfo stor scsi vdisk stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
+tests=${*:-exec console sync handles closing iocp sockets alpc winrt mui sideload container syscalls win7 fonts gesture d2d d2draw d2effect d2builtin d2custom d2list d2stroke uianim buffer dwm transparent display wic api times propsys listgroup tasks files projfs cloudfiles unixsock conpty firewall wfp callout protocol netfilter netconfig miniport netcx netmux connections streams wsk ddi ci signing audio ks driver services swdevice objsec registry regstore hkcr wdf umdf umdf1 wdfhid idd filter disks diskinfo stor scsi vdisk stdio toast msix hotkey inputfilter commands hardware d3d8 d3d9 d3d11 d3d12 vulkan dxgi duplication dcomp usb}
 for t in $tests; do
 	case $t in
 	exec)
@@ -327,14 +327,14 @@ for t in $tests; do
 		"$top/build/tools/lsw" kill
 		rm -f "/tmp/lsw-usbip.$$"
 		;;
-	projfs)
+	projfs | cloudfiles)
 		# the files have to be the same after a restart, when nobody remembers anything
 		for a in 64 32; do
 			opts=(-seed "${SEED:-1}" -ops "${OPS:-300}")
-			TIMEOUT=${TIMEOUT:-900} check projfs$a 0 "0 failures" "$bin/projfs$a.exe" "${opts[@]}" -keep
+			TIMEOUT=${TIMEOUT:-900} check $t$a 0 "0 failures" "$bin/$t$a.exe" "${opts[@]}" -keep
 			"$top/build/tools/lsw" kill
-			check "projfs$a after a restart" 0 "0 failures" "$bin/projfs$a.exe" "${opts[@]}" -verify
-			"$bin/projfs$a.exe" -delete
+			check "$t$a after a restart" 0 "0 failures" "$bin/$t$a.exe" "${opts[@]}" -verify
+			"$bin/$t$a.exe" -delete
 		done
 		;;
 	tasks)

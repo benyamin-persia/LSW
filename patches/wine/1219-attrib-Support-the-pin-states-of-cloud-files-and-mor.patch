@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 23:25:36 +0000
+Subject: [PATCH] attrib: Support the pin states of cloud files, and more than
+ one attribute.
+
+Only the last one of several attributes was used before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ programs/attrib/attrib.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/programs/attrib/attrib.c b/programs/attrib/attrib.c
+index ac370fd6..d286992a 100644
+--- a/programs/attrib/attrib.c
++++ b/programs/attrib/attrib.c
+@@ -265,13 +265,15 @@ int __cdecl wmain(int argc, WCHAR *argv[])
+             case 'S': case 's': attrib |= FILE_ATTRIBUTE_SYSTEM; break;
+             case 'R': case 'r': attrib |= FILE_ATTRIBUTE_READONLY; break;
+             case 'A': case 'a': attrib |= FILE_ATTRIBUTE_ARCHIVE; break;
++            case 'P': case 'p': attrib |= FILE_ATTRIBUTE_PINNED; break;
++            case 'U': case 'u': attrib |= FILE_ATTRIBUTE_UNPINNED; break;
+             default:
+                 ATTRIB_wprintf(ATTRIB_LoadMessage(STRING_NYI));
+                 return 0;
+             }
+             switch (param[0]) {
+-            case '+': attrib_set = attrib; break;
+-            case '-': attrib_clear = attrib; break;
++            case '+': attrib_set |= attrib; break;
++            case '-': attrib_clear |= attrib; break;
+             }
+         } else if (param[0] == '/') {
+             if (((param[1] == 'D') || (param[1] == 'd')) && !param[2]) {
+-- 
+2.43.0
+

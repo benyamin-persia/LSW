@@ -1,0 +1,1648 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 00:14:58 +0000
+Subject: [PATCH] vssapi: Implement the requester's interface for a system
+ without providers.
+
+Backup programs get empty lists of providers, snapshots and writers and are
+told that no volume supports snapshots, so that they can go on without them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac                  |    1 +
+ dlls/vssapi/Makefile.in       |    5 +-
+ dlls/vssapi/main.c            |    8 -
+ dlls/vssapi/requester.c       | 1044 +++++++++++++++++++++++++++++++++
+ dlls/vssapi/tests/Makefile.in |    5 +
+ dlls/vssapi/tests/vssapi.c    |  284 +++++++++
+ dlls/vssapi/vssapi.spec       |   12 +-
+ include/vsbackup.idl          |   11 +
+ include/vss.idl               |  159 +++++
+ 9 files changed, 1514 insertions(+), 15 deletions(-)
+ create mode 100644 dlls/vssapi/requester.c
+ create mode 100644 dlls/vssapi/tests/Makefile.in
+ create mode 100644 dlls/vssapi/tests/vssapi.c
+
+diff --git a/configure.ac b/configure.ac
+index a7317a17..82d51034 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3447,6 +3447,7 @@ WINE_CONFIG_MAKEFILE(dlls/vmm.vxd)
+ WINE_CONFIG_MAKEFILE(dlls/vnbt.vxd)
+ WINE_CONFIG_MAKEFILE(dlls/vnetbios.vxd)
+ WINE_CONFIG_MAKEFILE(dlls/vssapi)
++WINE_CONFIG_MAKEFILE(dlls/vssapi/tests)
+ WINE_CONFIG_MAKEFILE(dlls/vtdapi.vxd)
+ WINE_CONFIG_MAKEFILE(dlls/vulkan-1)
+ WINE_CONFIG_MAKEFILE(dlls/vulkan-1/tests)
+diff --git a/dlls/vssapi/Makefile.in b/dlls/vssapi/Makefile.in
+index 15d5bc85..b6b80435 100644
+--- a/dlls/vssapi/Makefile.in
++++ b/dlls/vssapi/Makefile.in
+@@ -1,4 +1,7 @@
+ MODULE    = vssapi.dll
++IMPORTLIB = vssapi
++IMPORTS   = uuid ole32 oleaut32
+ 
+ SOURCES = \
+-	main.c
++	main.c \
++	requester.c
+diff --git a/dlls/vssapi/main.c b/dlls/vssapi/main.c
+index c6abead7..b5953a05 100644
+--- a/dlls/vssapi/main.c
++++ b/dlls/vssapi/main.c
+@@ -87,18 +87,10 @@ HRESULT __thiscall VSSAPI_CVssWriter_Unsubscribe( struct CVssWriter *writer )
+     return S_OK;
+ }
+ 
+-HRESULT WINAPI CreateVssBackupComponentsInternal(IVssBackupComponents **backup)
+-{
+-    FIXME("%p\n", backup);
+-    return E_NOTIMPL;
+-}
+-
+ /******************************************************************
+  *  ?CreateVssBackupComponents@@YGJPAPAVIVssBackupComponents@@@Z
+  */
+ HRESULT WINAPI VSSAPI_CreateVssBackupComponents( IVssBackupComponents **backup )
+ {
+-    FIXME( "%p\n", backup );
+-
+     return CreateVssBackupComponentsInternal(backup);
+ }
+diff --git a/dlls/vssapi/requester.c b/dlls/vssapi/requester.c
+new file mode 100644
+index 00000000..1a2c8c57
+--- /dev/null
++++ b/dlls/vssapi/requester.c
+@@ -0,0 +1,1044 @@
++/*
++ * Volume shadow copy requesters
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "cguid.h"
++#include "initguid.h"
++#include "vss.h"
++#include "vswriter.h"
++#include "vsbackup.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL( vssapi );
++
++/* There are no providers, no snapshots and no writers. */
++
++/***********************************************************************
++ *  IVssAsync: all operations are finished when they return
++ */
++
++struct async
++{
++    IVssAsync IVssAsync_iface;
++    LONG      ref;
++};
++
++static struct async *impl_from_IVssAsync( IVssAsync *iface )
++{
++    return CONTAINING_RECORD( iface, struct async, IVssAsync_iface );
++}
++
++static HRESULT WINAPI async_QueryInterface( IVssAsync *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IVssAsync ))
++    {
++        IVssAsync_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI async_AddRef( IVssAsync *iface )
++{
++    return InterlockedIncrement( &impl_from_IVssAsync( iface )->ref );
++}
++
++static ULONG WINAPI async_Release( IVssAsync *iface )
++{
++    struct async *async = impl_from_IVssAsync( iface );
++    ULONG ref = InterlockedDecrement( &async->ref );
++
++    if (!ref) free( async );
++    return ref;
++}
++
++static HRESULT WINAPI async_Cancel( IVssAsync *iface )
++{
++    TRACE( "%p\n", iface );
++    return VSS_S_ASYNC_FINISHED;
++}
++
++static HRESULT WINAPI async_Wait( IVssAsync *iface, DWORD timeout )
++{
++    TRACE( "%p, %lu\n", iface, timeout );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_QueryStatus( IVssAsync *iface, HRESULT *result, INT *reserved )
++{
++    TRACE( "%p, %p, %p\n", iface, result, reserved );
++
++    if (!result) return E_INVALIDARG;
++    *result = VSS_S_ASYNC_FINISHED;
++    if (reserved) *reserved = 0;
++    return S_OK;
++}
++
++static const IVssAsyncVtbl async_vtbl =
++{
++    async_QueryInterface,
++    async_AddRef,
++    async_Release,
++    async_Cancel,
++    async_Wait,
++    async_QueryStatus,
++};
++
++static HRESULT create_async( IVssAsync **ret )
++{
++    struct async *async;
++
++    if (!(async = malloc( sizeof(*async) ))) return E_OUTOFMEMORY;
++    async->IVssAsync_iface.lpVtbl = &async_vtbl;
++    async->ref = 1;
++    *ret = &async->IVssAsync_iface;
++    return S_OK;
++}
++
++/***********************************************************************
++ *  IVssEnumObject: an empty list
++ */
++
++struct enum_object
++{
++    IVssEnumObject IVssEnumObject_iface;
++    LONG           ref;
++};
++
++static HRESULT create_enum( IVssEnumObject **ret );
++
++static struct enum_object *impl_from_IVssEnumObject( IVssEnumObject *iface )
++{
++    return CONTAINING_RECORD( iface, struct enum_object, IVssEnumObject_iface );
++}
++
++static HRESULT WINAPI enum_object_QueryInterface( IVssEnumObject *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IVssEnumObject ))
++    {
++        IVssEnumObject_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    WARN( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI enum_object_AddRef( IVssEnumObject *iface )
++{
++    return InterlockedIncrement( &impl_from_IVssEnumObject( iface )->ref );
++}
++
++static ULONG WINAPI enum_object_Release( IVssEnumObject *iface )
++{
++    struct enum_object *object = impl_from_IVssEnumObject( iface );
++    ULONG ref = InterlockedDecrement( &object->ref );
++
++    if (!ref) free( object );
++    return ref;
++}
++
++static HRESULT WINAPI enum_object_Next( IVssEnumObject *iface, ULONG count, VSS_OBJECT_PROP *props, ULONG *fetched )
++{
++    TRACE( "%p, %lu, %p, %p\n", iface, count, props, fetched );
++
++    if (!props || !fetched) return E_POINTER;
++    *fetched = 0;
++    return count ? S_FALSE : S_OK;
++}
++
++static HRESULT WINAPI enum_object_Skip( IVssEnumObject *iface, ULONG count )
++{
++    TRACE( "%p, %lu\n", iface, count );
++    return count ? S_FALSE : S_OK;
++}
++
++static HRESULT WINAPI enum_object_Reset( IVssEnumObject *iface )
++{
++    TRACE( "%p\n", iface );
++    return S_OK;
++}
++
++static HRESULT WINAPI enum_object_Clone( IVssEnumObject *iface, IVssEnumObject **ret )
++{
++    TRACE( "%p, %p\n", iface, ret );
++
++    if (!ret) return E_POINTER;
++    return create_enum( ret );
++}
++
++static const IVssEnumObjectVtbl enum_object_vtbl =
++{
++    enum_object_QueryInterface,
++    enum_object_AddRef,
++    enum_object_Release,
++    enum_object_Next,
++    enum_object_Skip,
++    enum_object_Reset,
++    enum_object_Clone,
++};
++
++static HRESULT create_enum( IVssEnumObject **ret )
++{
++    struct enum_object *object;
++
++    if (!(object = malloc( sizeof(*object) ))) return E_OUTOFMEMORY;
++    object->IVssEnumObject_iface.lpVtbl = &enum_object_vtbl;
++    object->ref = 1;
++    *ret = &object->IVssEnumObject_iface;
++    return S_OK;
++}
++
++/***********************************************************************
++ *  IVssBackupComponents
++ */
++
++struct requester
++{
++    IVssBackupComponents IVssBackupComponents_iface;
++    LONG                 ref;
++    enum { STATE_NONE, STATE_BACKUP, STATE_RESTORE } state;
++    BOOL                 context_used;       /* the context can't be changed anymore */
++    BOOL                 metadata;           /* the metadata of the writers were gathered */
++    BOOL                 status;             /* the status of the writers was gathered */
++    BOOL                 select_components;
++    BOOL                 bootable;
++    BOOL                 partial;
++    VSS_BACKUP_TYPE      type;
++    VSS_ID               set_id;             /* the set that is being created */
++};
++
++static struct requester *impl_from_IVssBackupComponents( IVssBackupComponents *iface )
++{
++    return CONTAINING_RECORD( iface, struct requester, IVssBackupComponents_iface );
++}
++
++/* Programs only store the document and hand it back. As there are no writers, it doesn't contain any components. */
++
++static const WCHAR document_format[] =
++    L"<BACKUP_COMPONENTS xmlns=\"x-schema:#VssComponentMetadata\" version=\"1.0\" selectComponents=\"%d\" "
++    L"bootableSystemStateBackup=\"%d\" partialFileSupport=\"%d\" backupType=\"%d\"/>";
++
++static HRESULT save_document( struct requester *requester, BSTR *xml )
++{
++    WCHAR buffer[ARRAY_SIZE(document_format) + 40];
++
++    swprintf( buffer, ARRAY_SIZE(buffer), document_format, requester->select_components, requester->bootable,
++              requester->partial, requester->type );
++    return (*xml = SysAllocString( buffer )) ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT load_document( struct requester *requester, const WCHAR *xml )
++{
++    WCHAR buffer[ARRAY_SIZE(document_format) + 40];
++    int select_components, bootable, partial, type;
++
++    if (!xml || swscanf( xml, document_format, &select_components, &bootable, &partial, &type ) != 4)
++    {
++        FIXME( "not a document of this implementation: %s\n", debugstr_w( xml ) );
++        return VSS_E_INVALID_XML_DOCUMENT;
++    }
++    swprintf( buffer, ARRAY_SIZE(buffer), document_format, !!select_components, !!bootable, !!partial, type );
++    if (wcscmp( xml, buffer ) || type < VSS_BT_UNDEFINED || type > VSS_BT_OTHER) return VSS_E_INVALID_XML_DOCUMENT;
++    requester->select_components = select_components;
++    requester->bootable = bootable;
++    requester->partial = partial;
++    requester->type = type;
++    return S_OK;
++}
++
++static BOOL valid_context( LONG context )
++{
++    switch (context & ~(VSS_VOLSNAP_ATTR_TRANSPORTABLE | VSS_VOLSNAP_ATTR_DIFFERENTIAL | VSS_VOLSNAP_ATTR_PLEX))
++    {
++    case VSS_CTX_BACKUP:
++    case VSS_CTX_FILE_SHARE_BACKUP:
++    case VSS_CTX_NAS_ROLLBACK:
++    case VSS_CTX_APP_ROLLBACK:
++    case VSS_CTX_CLIENT_ACCESSIBLE:
++    case VSS_CTX_CLIENT_ACCESSIBLE_WRITERS:
++        return TRUE;
++    }
++    return context == VSS_CTX_ALL;
++}
++
++/* volumes are "x:\", the directory of a mount point or "\\?\Volume{guid}\" */
++static HRESULT check_volume( const WCHAR *volume )
++{
++    WCHAR name[50];
++    SIZE_T len = wcslen( volume );
++
++    if (!len || volume[len - 1] != '\\') return E_INVALIDARG;
++    if (!GetVolumeNameForVolumeMountPointW( volume, name, ARRAY_SIZE(name) )) return VSS_E_OBJECT_NOT_FOUND;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_QueryInterface( IVssBackupComponents *iface, REFIID iid, void **obj )
++{
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IVssBackupComponents ))
++    {
++        IVssBackupComponents_AddRef( iface );
++        *obj = iface;
++        return S_OK;
++    }
++    FIXME( "unknown interface %s\n", debugstr_guid( iid ) );
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI requester_AddRef( IVssBackupComponents *iface )
++{
++    return InterlockedIncrement( &impl_from_IVssBackupComponents( iface )->ref );
++}
++
++static ULONG WINAPI requester_Release( IVssBackupComponents *iface )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++    ULONG ref = InterlockedDecrement( &requester->ref );
++
++    if (!ref) free( requester );
++    return ref;
++}
++
++static HRESULT WINAPI requester_GetWriterComponentsCount( IVssBackupComponents *iface, UINT *components )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %p\n", iface, components );
++
++    if (!components) return E_INVALIDARG;
++    *components = 0;
++    if (requester->state == STATE_NONE) return VSS_E_BAD_STATE;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_GetWriterComponents( IVssBackupComponents *iface, UINT index,
++                                                     IVssWriterComponentsExt **writer )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %u, %p\n", iface, index, writer );
++
++    if (!writer) return E_INVALIDARG;
++    *writer = NULL;
++    if (requester->state == STATE_NONE) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_InitializeForBackup( IVssBackupComponents *iface, BSTR bstrXML )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %s\n", iface, debugstr_w( bstrXML ) );
++
++    if (requester->state != STATE_NONE) return VSS_E_BAD_STATE;
++    if (bstrXML && FAILED(hr = load_document( requester, bstrXML ))) return hr;
++    requester->state = STATE_BACKUP;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_SetBackupState( IVssBackupComponents *iface, BOOL select_components, BOOL state,
++                                                VSS_BACKUP_TYPE type, BOOL partial_support )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %d, %d, %d, %d\n", iface, select_components, state, type, partial_support );
++
++    if (type <= VSS_BT_UNDEFINED || type > VSS_BT_OTHER) return E_INVALIDARG;
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    requester->select_components = !!select_components;
++    requester->bootable = !!state;
++    requester->partial = !!partial_support;
++    requester->type = type;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_InitializeForRestore( IVssBackupComponents *iface, BSTR xml )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %s\n", iface, debugstr_w( xml ) );
++
++    if (requester->state != STATE_NONE) return VSS_E_BAD_STATE;
++    if (FAILED(hr = load_document( requester, xml ))) return hr;
++    requester->state = STATE_RESTORE;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_SetRestoreState( IVssBackupComponents *iface, VSS_RESTORE_TYPE restore )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %d\n", iface, restore );
++
++    if (restore < VSS_RTYPE_UNDEFINED || restore > VSS_RTYPE_OTHER) return E_INVALIDARG;
++    if (requester->state != STATE_RESTORE) return VSS_E_BAD_STATE;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_GatherWriterMetadata( IVssBackupComponents *iface, IVssAsync **async )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %p\n", iface, async );
++
++    if (!async) return E_INVALIDARG;
++    *async = NULL;
++    if (requester->state == STATE_NONE) return VSS_E_BAD_STATE;
++    if (FAILED(hr = create_async( async ))) return hr;
++    requester->metadata = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_GetWriterMetadataCount( IVssBackupComponents *iface, UINT *count )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %p\n", iface, count );
++
++    if (!count) return E_INVALIDARG;
++    *count = 0;
++    return requester->metadata ? S_OK : VSS_E_BAD_STATE;
++}
++
++static HRESULT WINAPI requester_GetWriterMetadata( IVssBackupComponents *iface, UINT index, VSS_ID *instance,
++                                                   IVssExamineWriterMetadata **metadata )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %u, %p, %p\n", iface, index, instance, metadata );
++
++    if (!instance || !metadata) return E_INVALIDARG;
++    *metadata = NULL;
++    return requester->metadata ? VSS_E_OBJECT_NOT_FOUND : VSS_E_BAD_STATE;
++}
++
++static HRESULT WINAPI requester_FreeWriterMetadata( IVssBackupComponents *iface )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p\n", iface );
++
++    if (!requester->metadata) return VSS_E_BAD_STATE;
++    requester->metadata = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_AddComponent( IVssBackupComponents *iface, VSS_ID instance, VSS_ID id,
++                                              VSS_COMPONENT_TYPE ct, LPCWSTR wszLogicalPath, LPCWSTR name )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %s, %d, %s, %s\n", iface, debugstr_guid( &instance ), debugstr_guid( &id ), ct,
++           debugstr_w( wszLogicalPath ), debugstr_w( name ) );
++
++    if (!name) return E_INVALIDARG;
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    return E_INVALIDARG;  /* there are no writers */
++}
++
++static HRESULT WINAPI requester_PrepareForBackup( IVssBackupComponents *iface, IVssAsync **async )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %p\n", iface, async );
++
++    if (!async) return E_INVALIDARG;
++    *async = NULL;
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    return create_async( async );
++}
++
++static HRESULT WINAPI requester_AbortBackup( IVssBackupComponents *iface )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p\n", iface );
++
++    if (requester->state == STATE_NONE) return VSS_E_BAD_STATE;
++    requester->set_id = GUID_NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_GatherWriterStatus( IVssBackupComponents *iface, IVssAsync **async )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %p\n", iface, async );
++
++    if (!async) return E_INVALIDARG;
++    *async = NULL;
++    if (requester->state == STATE_NONE) return VSS_E_BAD_STATE;
++    if (FAILED(hr = create_async( async ))) return hr;
++    requester->status = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_GetWriterStatusCount( IVssBackupComponents *iface, UINT *count )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %p\n", iface, count );
++
++    if (!count) return E_INVALIDARG;
++    *count = 0;
++    return requester->status ? S_OK : VSS_E_BAD_STATE;
++}
++
++static HRESULT WINAPI requester_FreeWriterStatus( IVssBackupComponents *iface )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p\n", iface );
++
++    if (!requester->status) return VSS_E_BAD_STATE;
++    requester->status = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_GetWriterStatus( IVssBackupComponents *iface, UINT index, VSS_ID *instance,
++                                                 VSS_ID *id, BSTR *writer, VSS_WRITER_STATE *status,
++                                                 HRESULT *failure )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %u, %p, %p, %p, %p, %p\n", iface, index, instance, id, writer, status, failure );
++
++    if (!instance || !id || !writer || !status || !failure) return E_INVALIDARG;
++    *writer = NULL;
++    return requester->status ? VSS_E_OBJECT_NOT_FOUND : VSS_E_BAD_STATE;
++}
++
++static HRESULT WINAPI requester_SetBackupSucceeded( IVssBackupComponents *iface, VSS_ID instance, VSS_ID id,
++                                                    VSS_COMPONENT_TYPE ct, LPCWSTR path, LPCWSTR name,
++                                                    BOOL succeeded )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %s, %d, %s, %s, %d\n", iface, debugstr_guid( &instance ), debugstr_guid( &id ), ct,
++           debugstr_w( path ), debugstr_w( name ), succeeded );
++
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_SetBackupOptions( IVssBackupComponents *iface, VSS_ID id, VSS_COMPONENT_TYPE ct,
++                                                  LPCWSTR path, LPCWSTR name, LPCWSTR options )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %d, %s, %s, %s\n", iface, debugstr_guid( &id ), ct, debugstr_w( path ), debugstr_w( name ),
++           debugstr_w( options ) );
++
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_SetSelectedForRestore( IVssBackupComponents *iface, VSS_ID id, VSS_COMPONENT_TYPE ct,
++                                                       LPCWSTR path, LPCWSTR name, BOOL selected_restore )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %d, %s, %s, %d\n", iface, debugstr_guid( &id ), ct, debugstr_w( path ), debugstr_w( name ),
++           selected_restore );
++
++    if (requester->state != STATE_RESTORE) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_SetRestoreOptions( IVssBackupComponents *iface, VSS_ID id, VSS_COMPONENT_TYPE ct,
++                                                   LPCWSTR path, LPCWSTR name, LPCWSTR options )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %d, %s, %s, %s\n", iface, debugstr_guid( &id ), ct, debugstr_w( path ), debugstr_w( name ),
++           debugstr_w( options ) );
++
++    if (requester->state != STATE_RESTORE) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_SetAdditionalRestores( IVssBackupComponents *iface, VSS_ID id, VSS_COMPONENT_TYPE ct,
++                                                       LPCWSTR path, LPCWSTR name, BOOL additional )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %d, %s, %s, %d\n", iface, debugstr_guid( &id ), ct, debugstr_w( path ), debugstr_w( name ),
++           additional );
++
++    if (requester->state != STATE_RESTORE) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_SetPreviousBackupStamp( IVssBackupComponents *iface, VSS_ID id,
++                                                        VSS_COMPONENT_TYPE ct, LPCWSTR path, LPCWSTR name,
++                                                        LPCWSTR stamp )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %d, %s, %s, %s\n", iface, debugstr_guid( &id ), ct, debugstr_w( path ), debugstr_w( name ),
++           debugstr_w( stamp ) );
++
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_SaveAsXML( IVssBackupComponents *iface, BSTR *xml )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %p\n", iface, xml );
++
++    if (!xml) return E_INVALIDARG;
++    *xml = NULL;
++    if (requester->state == STATE_NONE) return VSS_E_BAD_STATE;
++    return save_document( requester, xml );
++}
++
++static HRESULT WINAPI requester_BackupComplete( IVssBackupComponents *iface, IVssAsync **async )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %p\n", iface, async );
++
++    if (!async) return E_INVALIDARG;
++    *async = NULL;
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    return create_async( async );
++}
++
++static HRESULT WINAPI requester_AddAlternativeLocationMapping( IVssBackupComponents *iface, VSS_ID id,
++                                                               VSS_COMPONENT_TYPE type, LPCWSTR logical,
++                                                               LPCWSTR name, LPCWSTR path, LPCWSTR filespec,
++                                                               BOOL recursive, LPCWSTR destination )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %d, %s, %s, %s, %s, %d, %s\n", iface, debugstr_guid( &id ), type, debugstr_w( logical ),
++           debugstr_w( name ), debugstr_w( path ), debugstr_w( filespec ), recursive, debugstr_w( destination ) );
++
++    if (requester->state != STATE_RESTORE) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_AddRestoreSubcomponent( IVssBackupComponents *iface, VSS_ID id,
++                                                        VSS_COMPONENT_TYPE type, LPCWSTR logical, LPCWSTR name,
++                                                        LPCWSTR path, LPCWSTR sub_name, BOOL repair )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %d, %s, %s, %s, %s, %d\n", iface, debugstr_guid( &id ), type, debugstr_w( logical ),
++           debugstr_w( name ), debugstr_w( path ), debugstr_w( sub_name ), repair );
++
++    if (requester->state != STATE_RESTORE) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_SetFileRestoreStatus( IVssBackupComponents *iface, VSS_ID id, VSS_COMPONENT_TYPE ct,
++                                                      LPCWSTR path, LPCWSTR name, VSS_FILE_RESTORE_STATUS status )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %d, %s, %s, %d\n", iface, debugstr_guid( &id ), ct, debugstr_w( path ), debugstr_w( name ),
++           status );
++
++    if (requester->state != STATE_RESTORE) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_AddNewTarget( IVssBackupComponents *iface, VSS_ID id, VSS_COMPONENT_TYPE ct,
++                                              LPCWSTR logical, LPCWSTR component, LPCWSTR path, LPCWSTR filename,
++                                              BOOL recursive, LPCWSTR alternate )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %d, %s, %s, %s, %s, %d, %s\n", iface, debugstr_guid( &id ), ct, debugstr_w( logical ),
++           debugstr_w( component ), debugstr_w( path ), debugstr_w( filename ), recursive, debugstr_w( alternate ) );
++
++    if (requester->state != STATE_RESTORE) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_SetRangesFilePath( IVssBackupComponents *iface, VSS_ID id, VSS_COMPONENT_TYPE ct,
++                                                   LPCWSTR logical, LPCWSTR component, UINT partial, LPCWSTR ranges )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %d, %s, %s, %u, %s\n", iface, debugstr_guid( &id ), ct, debugstr_w( logical ),
++           debugstr_w( component ), partial, debugstr_w( ranges ) );
++
++    if (requester->state != STATE_RESTORE) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_PreRestore( IVssBackupComponents *iface, IVssAsync **async )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %p\n", iface, async );
++
++    if (!async) return E_INVALIDARG;
++    *async = NULL;
++    if (requester->state != STATE_RESTORE) return VSS_E_BAD_STATE;
++    return create_async( async );
++}
++
++static HRESULT WINAPI requester_PostRestore( IVssBackupComponents *iface, IVssAsync **async )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %p\n", iface, async );
++
++    if (!async) return E_INVALIDARG;
++    *async = NULL;
++    if (requester->state != STATE_RESTORE) return VSS_E_BAD_STATE;
++    return create_async( async );
++}
++
++static HRESULT WINAPI requester_SetContext( IVssBackupComponents *iface, LONG context )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %#lx\n", iface, context );
++
++    if (requester->state != STATE_BACKUP || requester->context_used) return VSS_E_BAD_STATE;
++    if (!valid_context( context )) return E_INVALIDARG;
++    requester->context_used = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_StartSnapshotSet( IVssBackupComponents *iface, VSS_ID *id )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %p\n", iface, id );
++
++    if (!id) return E_INVALIDARG;
++    *id = GUID_NULL;
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    if (!IsEqualGUID( &requester->set_id, &GUID_NULL )) return VSS_E_SNAPSHOT_SET_IN_PROGRESS;
++    if (FAILED(hr = CoCreateGuid( &requester->set_id ))) return hr;
++    requester->context_used = TRUE;
++    *id = requester->set_id;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_AddToSnapshotSet( IVssBackupComponents *iface, VSS_PWSZ volume, VSS_ID id,
++                                                  VSS_ID *snapshot )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %s, %s, %p\n", iface, debugstr_w( volume ), debugstr_guid( &id ), snapshot );
++
++    if (!volume || !snapshot) return E_INVALIDARG;
++    *snapshot = GUID_NULL;
++    if (requester->state != STATE_BACKUP || IsEqualGUID( &requester->set_id, &GUID_NULL )) return VSS_E_BAD_STATE;
++    if (FAILED(hr = check_volume( volume ))) return hr;
++    if (!IsEqualGUID( &id, &GUID_NULL )) return VSS_E_PROVIDER_NOT_REGISTERED;
++    return VSS_E_VOLUME_NOT_SUPPORTED;
++}
++
++static HRESULT WINAPI requester_DoSnapshotSet( IVssBackupComponents *iface, IVssAsync ** async )
++{
++    TRACE( "%p, %p\n", iface, async );
++
++    if (!async) return E_INVALIDARG;
++    *async = NULL;
++    return VSS_E_BAD_STATE;  /* a set can't contain any volumes */
++}
++
++static HRESULT WINAPI requester_DeleteSnapshots( IVssBackupComponents *iface, VSS_ID object, VSS_OBJECT_TYPE type,
++                                                 BOOL force, LONG *snapshots, VSS_ID *id )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %d, %d, %p, %p\n", iface, debugstr_guid( &object ), type, force, snapshots, id );
++
++    if (snapshots) *snapshots = 0;
++    if (id) *id = GUID_NULL;
++    if (type != VSS_OBJECT_SNAPSHOT && type != VSS_OBJECT_SNAPSHOT_SET) return E_INVALIDARG;
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_ImportSnapshots( IVssBackupComponents *iface, IVssAsync **async )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %p\n", iface, async );
++
++    if (!async) return E_INVALIDARG;
++    *async = NULL;
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    return create_async( async );
++}
++
++static HRESULT WINAPI requester_BreakSnapshotSet( IVssBackupComponents *iface, VSS_ID snapshot )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s\n", iface, debugstr_guid( &snapshot ) );
++
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_GetSnapshotProperties( IVssBackupComponents *iface, VSS_ID snapshot,
++                                                       VSS_SNAPSHOT_PROP *prop )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_guid( &snapshot ), prop );
++
++    if (!prop) return E_INVALIDARG;
++    memset( prop, 0, sizeof(*prop) );
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_Query( IVssBackupComponents *iface, VSS_ID queried, VSS_OBJECT_TYPE queried_type,
++                                       VSS_OBJECT_TYPE returned_type, IVssEnumObject **enums )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %d, %d, %p\n", iface, debugstr_guid( &queried ), queried_type, returned_type, enums );
++
++    if (!enums) return E_INVALIDARG;
++    *enums = NULL;
++    if (!IsEqualGUID( &queried, &GUID_NULL ) || queried_type != VSS_OBJECT_NONE) return E_INVALIDARG;
++    if (returned_type != VSS_OBJECT_SNAPSHOT && returned_type != VSS_OBJECT_PROVIDER) return E_INVALIDARG;
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    return create_enum( enums );
++}
++
++static HRESULT WINAPI requester_IsVolumeSupported( IVssBackupComponents *iface, VSS_ID provider, VSS_PWSZ volume,
++                                                   BOOL *supported )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %s, %s, %p\n", iface, debugstr_guid( &provider ), debugstr_w( volume ), supported );
++
++    if (!volume || !supported) return E_INVALIDARG;
++    *supported = FALSE;
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    if (FAILED(hr = check_volume( volume ))) return hr;
++    return IsEqualGUID( &provider, &GUID_NULL ) ? S_OK : VSS_E_PROVIDER_NOT_REGISTERED;
++}
++
++static HRESULT WINAPI requester_DisableWriterClasses( IVssBackupComponents *iface, const VSS_ID *writer_id,
++                                                      UINT class_id )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %p, %u\n", iface, writer_id, class_id );
++
++    if (!writer_id && class_id) return E_INVALIDARG;
++    if (requester->state == STATE_NONE) return VSS_E_BAD_STATE;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_EnableWriterClasses( IVssBackupComponents *iface, const VSS_ID *classid, UINT id )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %p, %u\n", iface, classid, id );
++
++    if (!classid && id) return E_INVALIDARG;
++    if (requester->state == STATE_NONE) return VSS_E_BAD_STATE;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_DisableWriterInstances( IVssBackupComponents *iface, const VSS_ID *instance, UINT id )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %p, %u\n", iface, instance, id );
++
++    if (!instance && id) return E_INVALIDARG;
++    if (requester->state == STATE_NONE) return VSS_E_BAD_STATE;
++    return S_OK;
++}
++
++static HRESULT WINAPI requester_ExposeSnapshot( IVssBackupComponents *iface, VSS_ID snapshot, VSS_PWSZ path,
++                                                LONG attributes, VSS_PWSZ expose, VSS_PWSZ *exposed )
++{
++    struct requester *requester = impl_from_IVssBackupComponents( iface );
++
++    TRACE( "%p, %s, %s, %#lx, %s, %p\n", iface, debugstr_guid( &snapshot ), debugstr_w( path ), attributes,
++           debugstr_w( expose ), exposed );
++
++    if (!exposed) return E_INVALIDARG;
++    *exposed = NULL;
++    if (requester->state != STATE_BACKUP) return VSS_E_BAD_STATE;
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_RevertToSnapshot( IVssBackupComponents *iface, VSS_ID snapshot, BOOL force )
++{
++    TRACE( "%p, %s, %d\n", iface, debugstr_guid( &snapshot ), force );
++
++    return VSS_E_OBJECT_NOT_FOUND;
++}
++
++static HRESULT WINAPI requester_QueryRevertStatus( IVssBackupComponents *iface, VSS_PWSZ volume, IVssAsync **async )
++{
++    HRESULT hr;
++
++    TRACE( "%p, %s, %p\n", iface, debugstr_w( volume ), async );
++
++    if (!volume || !async) return E_POINTER;
++    *async = NULL;
++    if (FAILED(hr = check_volume( volume ))) return hr;
++    return VSS_E_VOLUME_NOT_SUPPORTED;
++}
++
++static const IVssBackupComponentsVtbl requester_vtbl =
++{
++    requester_QueryInterface,
++    requester_AddRef,
++    requester_Release,
++    requester_GetWriterComponentsCount,
++    requester_GetWriterComponents,
++    requester_InitializeForBackup,
++    requester_SetBackupState,
++    requester_InitializeForRestore,
++    requester_SetRestoreState,
++    requester_GatherWriterMetadata,
++    requester_GetWriterMetadataCount,
++    requester_GetWriterMetadata,
++    requester_FreeWriterMetadata,
++    requester_AddComponent,
++    requester_PrepareForBackup,
++    requester_AbortBackup,
++    requester_GatherWriterStatus,
++    requester_GetWriterStatusCount,
++    requester_FreeWriterStatus,
++    requester_GetWriterStatus,
++    requester_SetBackupSucceeded,
++    requester_SetBackupOptions,
++    requester_SetSelectedForRestore,
++    requester_SetRestoreOptions,
++    requester_SetAdditionalRestores,
++    requester_SetPreviousBackupStamp,
++    requester_SaveAsXML,
++    requester_BackupComplete,
++    requester_AddAlternativeLocationMapping,
++    requester_AddRestoreSubcomponent,
++    requester_SetFileRestoreStatus,
++    requester_AddNewTarget,
++    requester_SetRangesFilePath,
++    requester_PreRestore,
++    requester_PostRestore,
++    requester_SetContext,
++    requester_StartSnapshotSet,
++    requester_AddToSnapshotSet,
++    requester_DoSnapshotSet,
++    requester_DeleteSnapshots,
++    requester_ImportSnapshots,
++    requester_BreakSnapshotSet,
++    requester_GetSnapshotProperties,
++    requester_Query,
++    requester_IsVolumeSupported,
++    requester_DisableWriterClasses,
++    requester_EnableWriterClasses,
++    requester_DisableWriterInstances,
++    requester_ExposeSnapshot,
++    requester_RevertToSnapshot,
++    requester_QueryRevertStatus,
++};
++
++/***********************************************************************
++ *           CreateVssBackupComponentsInternal  (VSSAPI.@)
++ */
++HRESULT WINAPI CreateVssBackupComponentsInternal( IVssBackupComponents **backup )
++{
++    struct requester *requester;
++
++    TRACE( "%p\n", backup );
++
++    if (!backup) return E_INVALIDARG;
++    *backup = NULL;
++    if (!(requester = calloc( 1, sizeof(*requester) ))) return E_OUTOFMEMORY;
++    requester->IVssBackupComponents_iface.lpVtbl = &requester_vtbl;
++    requester->ref = 1;
++    *backup = &requester->IVssBackupComponents_iface;
++    return S_OK;
++}
++
++/***********************************************************************
++ *           IsVolumeSnapshottedInternal  (VSSAPI.@)
++ */
++HRESULT WINAPI IsVolumeSnapshottedInternal( VSS_PWSZ volume, BOOL *present, LONG *capability )
++{
++    TRACE( "%s, %p, %p\n", debugstr_w( volume ), present, capability );
++
++    if (!volume || !present || !capability) return E_INVALIDARG;
++    *present = FALSE;
++    *capability = 0;
++    return check_volume( volume );
++}
++
++/***********************************************************************
++ *           ShouldBlockRevertInternal  (VSSAPI.@)
++ */
++HRESULT WINAPI ShouldBlockRevertInternal( const WCHAR *volume, boolean *block )
++{
++    TRACE( "%s, %p\n", debugstr_w( volume ), block );
++
++    if (!volume || !block) return E_INVALIDARG;
++    *block = FALSE;
++    return S_OK;
++}
++
++/***********************************************************************
++ *           VssFreeSnapshotPropertiesInternal  (VSSAPI.@)
++ */
++void WINAPI VssFreeSnapshotPropertiesInternal( VSS_SNAPSHOT_PROP *prop )
++{
++    TRACE( "%p\n", prop );
++
++    if (!prop) return;
++    CoTaskMemFree( prop->m_pwszSnapshotDeviceObject );
++    CoTaskMemFree( prop->m_pwszOriginalVolumeName );
++    CoTaskMemFree( prop->m_pwszOriginatingMachine );
++    CoTaskMemFree( prop->m_pwszServiceMachine );
++    CoTaskMemFree( prop->m_pwszExposedName );
++    CoTaskMemFree( prop->m_pwszExposedPath );
++    memset( prop, 0, sizeof(*prop) );
++}
+diff --git a/dlls/vssapi/tests/Makefile.in b/dlls/vssapi/tests/Makefile.in
+new file mode 100644
+index 00000000..87c64142
+--- /dev/null
++++ b/dlls/vssapi/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = vssapi.dll
++IMPORTS   = vssapi uuid ole32 oleaut32
++
++SOURCES = \
++	vssapi.c
+diff --git a/dlls/vssapi/tests/vssapi.c b/dlls/vssapi/tests/vssapi.c
+new file mode 100644
+index 00000000..15d99cd3
+--- /dev/null
++++ b/dlls/vssapi/tests/vssapi.c
+@@ -0,0 +1,284 @@
++/*
++ * Tests of volume shadow copy requesters
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "ole2.h"
++#include "cguid.h"
++#include "initguid.h"
++#include "vss.h"
++#include "vswriter.h"
++#include "vsbackup.h"
++#include "wine/test.h"
++
++static void check_async_( unsigned int line, HRESULT hr, IVssAsync *async )
++{
++    HRESULT result = 0xdeadbeef;
++
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    ok_(__FILE__, line)( !!async, "no object\n" );
++    if (hr != S_OK || !async) return;
++    hr = IVssAsync_Wait( async, INFINITE );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    hr = IVssAsync_QueryStatus( async, &result, NULL );
++    ok_(__FILE__, line)( hr == S_OK, "got %#lx\n", hr );
++    ok_(__FILE__, line)( result == VSS_S_ASYNC_FINISHED, "got %#lx\n", result );
++    hr = IVssAsync_QueryStatus( async, NULL, NULL );
++    ok_(__FILE__, line)( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = IVssAsync_Cancel( async );
++    ok_(__FILE__, line)( hr == VSS_S_ASYNC_FINISHED, "got %#lx\n", hr );
++    IVssAsync_Release( async );
++}
++#define check_async( hr, async ) check_async_( __LINE__, hr, async )
++
++/* the sequence of a program that makes a backup */
++static void test_backup( BSTR *document )
++{
++    IVssBackupComponents *backup;
++    WCHAR volume[] = L"C:\\", missing[] = L"C:\\no such directory\\", bad[] = L"C:";
++    VSS_ID set_id, snapshot_id, id;
++    VSS_SNAPSHOT_PROP snapshot;
++    IVssEnumObject *objects;
++    VSS_OBJECT_PROP prop;
++    BOOL supported, has_providers;
++    IVssAsync *async;
++    ULONG fetched;
++    LONG deleted;
++    HRESULT hr;
++    UINT count;
++    ULONG ref;
++
++    hr = CreateVssBackupComponents( NULL );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = CreateVssBackupComponents( &backup );
++    ok( hr == S_OK, "got %#lx\n", hr );
++
++    hr = IVssBackupComponents_GatherWriterMetadata( backup, &async );
++    ok( hr == VSS_E_BAD_STATE, "got %#lx\n", hr );
++    hr = IVssBackupComponents_StartSnapshotSet( backup, &set_id );
++    ok( hr == VSS_E_BAD_STATE, "got %#lx\n", hr );
++
++    hr = IVssBackupComponents_InitializeForBackup( backup, NULL );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IVssBackupComponents_InitializeForBackup( backup, NULL );
++    ok( hr == VSS_E_BAD_STATE, "got %#lx\n", hr );
++    hr = IVssBackupComponents_SetContext( backup, 0x55555555 );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = IVssBackupComponents_SetContext( backup, VSS_CTX_BACKUP );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IVssBackupComponents_SetBackupState( backup, FALSE, TRUE, VSS_BT_FULL, FALSE );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IVssBackupComponents_SetBackupState( backup, FALSE, TRUE, 77, FALSE );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++
++    hr = IVssBackupComponents_GetWriterMetadataCount( backup, &count );
++    ok( hr == VSS_E_BAD_STATE, "got %#lx\n", hr );
++    hr = IVssBackupComponents_GatherWriterMetadata( backup, NULL );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    async = NULL;
++    hr = IVssBackupComponents_GatherWriterMetadata( backup, &async );
++    check_async( hr, async );
++    count = 0xdeadbeef;
++    hr = IVssBackupComponents_GetWriterMetadataCount( backup, &count );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( count != 0xdeadbeef, "got %u\n", count );
++    hr = IVssBackupComponents_FreeWriterMetadata( backup );
++    ok( hr == S_OK, "got %#lx\n", hr );
++
++    objects = (void *)0xdeadbeef;
++    hr = IVssBackupComponents_Query( backup, GUID_NULL, VSS_OBJECT_NONE, VSS_OBJECT_PROVIDER, &objects );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    fetched = 0xdeadbeef;
++    hr = IVssEnumObject_Next( objects, 1, &prop, &fetched );
++    has_providers = hr == S_OK;
++    ok( hr == S_OK || (hr == S_FALSE && !fetched), "got %#lx, %lu\n", hr, fetched );
++    IVssEnumObject_Release( objects );
++    hr = IVssBackupComponents_Query( backup, GUID_NULL, VSS_OBJECT_NONE, VSS_OBJECT_NONE, &objects );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = IVssBackupComponents_Query( backup, GUID_NULL, VSS_OBJECT_NONE, VSS_OBJECT_SNAPSHOT, &objects );
++    ok( hr == S_OK || broken( hr == VSS_E_OBJECT_NOT_FOUND ), "got %#lx\n", hr );
++    if (hr == S_OK) IVssEnumObject_Release( objects );
++
++    supported = 0xdeadbeef;
++    hr = IVssBackupComponents_IsVolumeSupported( backup, GUID_NULL, volume, &supported );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( supported == has_providers, "got %d\n", supported );
++    hr = IVssBackupComponents_IsVolumeSupported( backup, GUID_NULL, missing, &supported );
++    ok( hr == VSS_E_OBJECT_NOT_FOUND, "got %#lx\n", hr );
++
++    if (has_providers)
++    {
++        skip( "this system has snapshot providers\n" );
++        IVssBackupComponents_Release( backup );
++        return;
++    }
++
++    async = NULL;
++    hr = IVssBackupComponents_DoSnapshotSet( backup, &async );
++    ok( hr == VSS_E_BAD_STATE, "got %#lx\n", hr );
++    hr = IVssBackupComponents_AddToSnapshotSet( backup, volume, GUID_NULL, &snapshot_id );
++    ok( hr == VSS_E_BAD_STATE, "got %#lx\n", hr );
++    memset( &set_id, 0, sizeof(set_id) );
++    hr = IVssBackupComponents_StartSnapshotSet( backup, &set_id );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !IsEqualGUID( &set_id, &GUID_NULL ), "no id\n" );
++    hr = IVssBackupComponents_StartSnapshotSet( backup, &id );
++    ok( hr == VSS_E_SNAPSHOT_SET_IN_PROGRESS, "got %#lx\n", hr );
++    hr = IVssBackupComponents_AddToSnapshotSet( backup, volume, GUID_NULL, &snapshot_id );
++    ok( hr == VSS_E_VOLUME_NOT_SUPPORTED, "got %#lx\n", hr );
++    hr = IVssBackupComponents_AddToSnapshotSet( backup, missing, GUID_NULL, &snapshot_id );
++    ok( hr == VSS_E_OBJECT_NOT_FOUND, "got %#lx\n", hr );
++    hr = IVssBackupComponents_AddToSnapshotSet( backup, bad, GUID_NULL, &snapshot_id );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = IVssBackupComponents_AddToSnapshotSet( backup, volume, set_id, &snapshot_id );
++    ok( hr == VSS_E_PROVIDER_NOT_REGISTERED, "got %#lx\n", hr );
++    async = NULL;
++    hr = IVssBackupComponents_PrepareForBackup( backup, &async );
++    check_async( hr, async );
++    async = NULL;
++    hr = IVssBackupComponents_GatherWriterStatus( backup, &async );
++    check_async( hr, async );
++    count = 0xdeadbeef;
++    hr = IVssBackupComponents_GetWriterStatusCount( backup, &count );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !count, "got %u\n", count );
++    hr = IVssBackupComponents_FreeWriterStatus( backup );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IVssBackupComponents_DoSnapshotSet( backup, &async );
++    ok( hr == VSS_E_BAD_STATE, "got %#lx\n", hr );
++    hr = IVssBackupComponents_AbortBackup( backup );
++    ok( hr == S_OK, "got %#lx\n", hr );
++
++    hr = IVssBackupComponents_GetSnapshotProperties( backup, set_id, &snapshot );
++    ok( hr == VSS_E_OBJECT_NOT_FOUND, "got %#lx\n", hr );
++    deleted = 0xdeadbeef;
++    hr = IVssBackupComponents_DeleteSnapshots( backup, set_id, VSS_OBJECT_SNAPSHOT_SET, TRUE, &deleted, &id );
++    ok( hr == VSS_E_OBJECT_NOT_FOUND, "got %#lx\n", hr );
++    ok( !deleted, "got %ld\n", deleted );
++    async = (void *)0xdeadbeef;
++    hr = IVssBackupComponents_QueryRevertStatus( backup, volume, &async );
++    ok( hr == VSS_E_VOLUME_NOT_SUPPORTED, "got %#lx\n", hr );
++    ok( !async, "got %p\n", async );
++
++    async = NULL;
++    hr = IVssBackupComponents_BackupComplete( backup, &async );
++    check_async( hr, async );
++    hr = IVssBackupComponents_SaveAsXML( backup, document );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( SysStringLen( *document ) > 0, "empty document\n" );
++    ref = IVssBackupComponents_Release( backup );
++    ok( !ref, "got %lu\n", ref );
++}
++
++static void test_restore( BSTR document )
++{
++    BSTR wrong = SysAllocString( L"<something/>" ), copy;
++    IVssBackupComponents *backup;
++    IVssAsync *async;
++    HRESULT hr;
++    UINT count;
++
++    hr = CreateVssBackupComponents( &backup );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IVssBackupComponents_InitializeForRestore( backup, wrong );
++    ok( hr == VSS_E_INVALID_XML_DOCUMENT, "got %#lx\n", hr );
++    hr = IVssBackupComponents_InitializeForRestore( backup, document );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = IVssBackupComponents_SetRestoreState( backup, VSS_RTYPE_BY_COPY );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    async = NULL;
++    hr = IVssBackupComponents_GatherWriterMetadata( backup, &async );
++    check_async( hr, async );
++    count = 0xdeadbeef;
++    hr = IVssBackupComponents_GetWriterComponentsCount( backup, &count );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !count, "got %u\n", count );
++    hr = IVssBackupComponents_SetSelectedForRestore( backup, GUID_NULL, VSS_CT_DATABASE, L"path", L"name", TRUE );
++    ok( hr == VSS_E_OBJECT_NOT_FOUND, "got %#lx\n", hr );
++    async = NULL;
++    hr = IVssBackupComponents_PreRestore( backup, &async );
++    check_async( hr, async );
++    async = NULL;
++    hr = IVssBackupComponents_PostRestore( backup, &async );
++    check_async( hr, async );
++    hr = IVssBackupComponents_PrepareForBackup( backup, &async );
++    ok( hr == VSS_E_BAD_STATE, "got %#lx\n", hr );
++    hr = IVssBackupComponents_SaveAsXML( backup, &copy );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !lstrcmpW( copy, document ), "got %s instead of %s\n", wine_dbgstr_w( copy ), wine_dbgstr_w( document ) );
++    SysFreeString( copy );
++    IVssBackupComponents_Release( backup );
++    SysFreeString( wrong );
++}
++
++static void test_functions(void)
++{
++#ifdef __i386__
++    static const char create_name[] = "?CreateVssBackupComponents@@YGJPAPAVIVssBackupComponents@@@Z";
++#else
++    static const char create_name[] = "?CreateVssBackupComponents@@YAJPEAPEAVIVssBackupComponents@@@Z";
++#endif
++    HRESULT (WINAPI *pCreateVssBackupComponents)( IVssBackupComponents **backup );
++    WCHAR volume[] = L"C:\\", missing[] = L"C:\\no such directory\\";
++    IVssBackupComponents *backup;
++    VSS_SNAPSHOT_PROP prop;
++    LONG capability;
++    BOOL present;
++    HRESULT hr;
++
++    /* the name for C++ programs */
++    pCreateVssBackupComponents = (void *)GetProcAddress( GetModuleHandleA( "vssapi.dll" ), create_name );
++    ok( !!pCreateVssBackupComponents, "%s not found\n", create_name );
++    if (pCreateVssBackupComponents)
++    {
++        hr = pCreateVssBackupComponents( &backup );
++        ok( hr == S_OK, "got %#lx\n", hr );
++        IVssBackupComponents_Release( backup );
++    }
++
++    present = capability = 0xdeadbeef;
++    hr = IsVolumeSnapshotted( volume, &present, &capability );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( present == FALSE || broken( present == TRUE ), "got %d\n", present );
++    hr = IsVolumeSnapshotted( missing, &present, &capability );
++    ok( hr == VSS_E_OBJECT_NOT_FOUND, "got %#lx\n", hr );
++    hr = IsVolumeSnapshotted( volume, NULL, &capability );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++
++    memset( &prop, 0, sizeof(prop) );
++    prop.m_pwszOriginalVolumeName = CoTaskMemAlloc( sizeof(volume) );
++    lstrcpyW( prop.m_pwszOriginalVolumeName, volume );
++    VssFreeSnapshotProperties( &prop );
++}
++
++START_TEST(vssapi)
++{
++    BSTR document = NULL;
++
++    CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    test_functions();
++    test_backup( &document );
++    if (document) test_restore( document );
++    SysFreeString( document );
++    CoUninitialize();
++}
+diff --git a/dlls/vssapi/vssapi.spec b/dlls/vssapi/vssapi.spec
+index c394c29d..5565abbd 100644
+--- a/dlls/vssapi/vssapi.spec
++++ b/dlls/vssapi/vssapi.spec
+@@ -1,6 +1,6 @@
+-@ stub IsVolumeSnapshotted
+-@ stub VssFreeSnapshotProperties
+-@ stub ShouldBlockRevert
++@ stdcall IsVolumeSnapshotted(wstr ptr ptr) IsVolumeSnapshottedInternal
++@ stdcall VssFreeSnapshotProperties(ptr) VssFreeSnapshotPropertiesInternal
++@ stdcall ShouldBlockRevert(wstr ptr) ShouldBlockRevertInternal
+ @ stub -arch=arm ??0CVssJetWriter@@QAA@XZ
+ @ stub -arch=i386 ??0CVssJetWriter@@QAE@XZ
+ @ stub -arch=win64 ??0CVssJetWriter@@QEAA@XZ
+@@ -211,6 +211,6 @@
+ @ stub DllGetClassObject
+ @ stub GetProviderMgmtInterface
+ @ stub GetProviderMgmtInterfaceInternal
+-@ stub IsVolumeSnapshottedInternal
+-@ stub ShouldBlockRevertInternal
+-@ stub VssFreeSnapshotPropertiesInternal
++@ stdcall IsVolumeSnapshottedInternal(wstr ptr ptr)
++@ stdcall ShouldBlockRevertInternal(wstr ptr)
++@ stdcall VssFreeSnapshotPropertiesInternal(ptr)
+diff --git a/include/vsbackup.idl b/include/vsbackup.idl
+index 8cc7aa36..bb54f970 100644
+--- a/include/vsbackup.idl
++++ b/include/vsbackup.idl
+@@ -30,6 +30,17 @@ cpp_quote("HRESULT WINAPI CreateVssBackupComponentsInternal(IVssBackupComponents
+ cpp_quote("static inline HRESULT CreateVssBackupComponents(IVssBackupComponents **backup)")
+ cpp_quote("     { return CreateVssBackupComponentsInternal(backup); }")
+ 
++cpp_quote("HRESULT WINAPI IsVolumeSnapshottedInternal(VSS_PWSZ volume, BOOL *present, LONG *capability);")
++cpp_quote("HRESULT WINAPI ShouldBlockRevertInternal(LPCWSTR volume, boolean *block);")
++cpp_quote("void    WINAPI VssFreeSnapshotPropertiesInternal(VSS_SNAPSHOT_PROP *prop);")
++
++cpp_quote("static inline HRESULT IsVolumeSnapshotted(VSS_PWSZ volume, BOOL *present, LONG *capability)")
++cpp_quote("     { return IsVolumeSnapshottedInternal(volume, present, capability); }")
++cpp_quote("static inline HRESULT ShouldBlockRevert(LPCWSTR volume, boolean *block)")
++cpp_quote("     { return ShouldBlockRevertInternal(volume, block); }")
++cpp_quote("static inline void VssFreeSnapshotProperties(VSS_SNAPSHOT_PROP *prop)")
++cpp_quote("     { VssFreeSnapshotPropertiesInternal(prop); }")
++
+ [
+     uuid("665c1d5f-c218-414d-a05d-7fef5f9d5c86"),
+     local
+diff --git a/include/vss.idl b/include/vss.idl
+index 902a6aec..70fe6518 100644
+--- a/include/vss.idl
++++ b/include/vss.idl
+@@ -18,6 +18,74 @@
+ 
+ import "oaidl.idl";
+ 
++cpp_quote("#define VSS_E_BAD_STATE                                  _HRESULT_TYPEDEF_(0x80042301)")
++cpp_quote("#define VSS_E_UNEXPECTED                                 _HRESULT_TYPEDEF_(0x80042302)")
++cpp_quote("#define VSS_E_PROVIDER_ALREADY_REGISTERED                _HRESULT_TYPEDEF_(0x80042303)")
++cpp_quote("#define VSS_E_PROVIDER_NOT_REGISTERED                    _HRESULT_TYPEDEF_(0x80042304)")
++cpp_quote("#define VSS_E_PROVIDER_VETO                              _HRESULT_TYPEDEF_(0x80042306)")
++cpp_quote("#define VSS_E_PROVIDER_IN_USE                            _HRESULT_TYPEDEF_(0x80042307)")
++cpp_quote("#define VSS_E_OBJECT_NOT_FOUND                           _HRESULT_TYPEDEF_(0x80042308)")
++cpp_quote("#define VSS_E_VOLUME_NOT_SUPPORTED                       _HRESULT_TYPEDEF_(0x8004230c)")
++cpp_quote("#define VSS_E_OBJECT_ALREADY_EXISTS                      _HRESULT_TYPEDEF_(0x8004230d)")
++cpp_quote("#define VSS_E_VOLUME_NOT_SUPPORTED_BY_PROVIDER           _HRESULT_TYPEDEF_(0x8004230e)")
++cpp_quote("#define VSS_E_UNEXPECTED_PROVIDER_ERROR                  _HRESULT_TYPEDEF_(0x8004230f)")
++cpp_quote("#define VSS_E_CORRUPT_XML_DOCUMENT                       _HRESULT_TYPEDEF_(0x80042310)")
++cpp_quote("#define VSS_E_INVALID_XML_DOCUMENT                       _HRESULT_TYPEDEF_(0x80042311)")
++cpp_quote("#define VSS_E_MAXIMUM_NUMBER_OF_VOLUMES_REACHED          _HRESULT_TYPEDEF_(0x80042312)")
++cpp_quote("#define VSS_E_FLUSH_WRITES_TIMEOUT                       _HRESULT_TYPEDEF_(0x80042313)")
++cpp_quote("#define VSS_E_HOLD_WRITES_TIMEOUT                        _HRESULT_TYPEDEF_(0x80042314)")
++cpp_quote("#define VSS_E_UNEXPECTED_WRITER_ERROR                    _HRESULT_TYPEDEF_(0x80042315)")
++cpp_quote("#define VSS_E_SNAPSHOT_SET_IN_PROGRESS                   _HRESULT_TYPEDEF_(0x80042316)")
++cpp_quote("#define VSS_E_MAXIMUM_NUMBER_OF_SNAPSHOTS_REACHED        _HRESULT_TYPEDEF_(0x80042317)")
++cpp_quote("#define VSS_E_WRITER_INFRASTRUCTURE                      _HRESULT_TYPEDEF_(0x80042318)")
++cpp_quote("#define VSS_E_WRITER_NOT_RESPONDING                      _HRESULT_TYPEDEF_(0x80042319)")
++cpp_quote("#define VSS_E_WRITER_ALREADY_SUBSCRIBED                  _HRESULT_TYPEDEF_(0x8004231a)")
++cpp_quote("#define VSS_E_UNSUPPORTED_CONTEXT                        _HRESULT_TYPEDEF_(0x8004231b)")
++cpp_quote("#define VSS_E_VOLUME_IN_USE                              _HRESULT_TYPEDEF_(0x8004231d)")
++cpp_quote("#define VSS_E_MAXIMUM_DIFFAREA_ASSOCIATIONS_REACHED      _HRESULT_TYPEDEF_(0x8004231e)")
++cpp_quote("#define VSS_E_INSUFFICIENT_STORAGE                       _HRESULT_TYPEDEF_(0x8004231f)")
++cpp_quote("#define VSS_E_NO_SNAPSHOTS_IMPORTED                      _HRESULT_TYPEDEF_(0x80042320)")
++cpp_quote("#define VSS_E_SOME_SNAPSHOTS_NOT_IMPORTED                _HRESULT_TYPEDEF_(0x80042321)")
++cpp_quote("#define VSS_E_MAXIMUM_NUMBER_OF_REMOTE_MACHINES_REACHED  _HRESULT_TYPEDEF_(0x80042322)")
++cpp_quote("#define VSS_E_REMOTE_SERVER_UNAVAILABLE                  _HRESULT_TYPEDEF_(0x80042323)")
++cpp_quote("#define VSS_E_REMOTE_SERVER_UNSUPPORTED                  _HRESULT_TYPEDEF_(0x80042324)")
++cpp_quote("#define VSS_E_REVERT_IN_PROGRESS                         _HRESULT_TYPEDEF_(0x80042325)")
++cpp_quote("#define VSS_E_REVERT_VOLUME_LOST                         _HRESULT_TYPEDEF_(0x80042326)")
++cpp_quote("#define VSS_E_REBOOT_REQUIRED                            _HRESULT_TYPEDEF_(0x80042327)")
++cpp_quote("#define VSS_E_TRANSACTION_FREEZE_TIMEOUT                 _HRESULT_TYPEDEF_(0x80042328)")
++cpp_quote("#define VSS_E_TRANSACTION_THAW_TIMEOUT                   _HRESULT_TYPEDEF_(0x80042329)")
++cpp_quote("#define VSS_E_UNSELECTED_VOLUME                          _HRESULT_TYPEDEF_(0x8004232a)")
++cpp_quote("#define VSS_E_SNAPSHOT_NOT_IN_SET                        _HRESULT_TYPEDEF_(0x8004232b)")
++cpp_quote("#define VSS_E_NESTED_VOLUME_LIMIT                        _HRESULT_TYPEDEF_(0x8004232c)")
++cpp_quote("#define VSS_E_VOLUME_NOT_LOCAL                           _HRESULT_TYPEDEF_(0x8004232d)")
++cpp_quote("#define VSS_E_CLUSTER_TIMEOUT                            _HRESULT_TYPEDEF_(0x8004232e)")
++cpp_quote("#define VSS_E_NOT_SUPPORTED                              _HRESULT_TYPEDEF_(0x8004232f)")
++cpp_quote("#define VSS_E_WRITERERROR_PARTIAL_FAILURE                _HRESULT_TYPEDEF_(0x80042336)")
++cpp_quote("#define VSS_E_WRITERERROR_INCONSISTENTSNAPSHOT           _HRESULT_TYPEDEF_(0x800423f0)")
++cpp_quote("#define VSS_E_WRITERERROR_OUTOFRESOURCES                 _HRESULT_TYPEDEF_(0x800423f1)")
++cpp_quote("#define VSS_E_WRITERERROR_TIMEOUT                        _HRESULT_TYPEDEF_(0x800423f2)")
++cpp_quote("#define VSS_E_WRITERERROR_RETRYABLE                      _HRESULT_TYPEDEF_(0x800423f3)")
++cpp_quote("#define VSS_E_WRITERERROR_NONRETRYABLE                   _HRESULT_TYPEDEF_(0x800423f4)")
++cpp_quote("#define VSS_E_WRITERERROR_RECOVERY_FAILED                _HRESULT_TYPEDEF_(0x800423f5)")
++cpp_quote("#define VSS_E_BREAK_REVERT_ID_FAILED                     _HRESULT_TYPEDEF_(0x800423f6)")
++cpp_quote("#define VSS_E_LEGACY_PROVIDER                            _HRESULT_TYPEDEF_(0x800423f7)")
++cpp_quote("#define VSS_E_MISSING_DISK                               _HRESULT_TYPEDEF_(0x800423f8)")
++cpp_quote("#define VSS_E_MISSING_HIDDEN_VOLUME                      _HRESULT_TYPEDEF_(0x800423f9)")
++cpp_quote("#define VSS_E_MISSING_VOLUME                             _HRESULT_TYPEDEF_(0x800423fa)")
++cpp_quote("#define VSS_E_AUTORECOVERY_FAILED                        _HRESULT_TYPEDEF_(0x800423fb)")
++cpp_quote("#define VSS_E_DYNAMIC_DISK_ERROR                         _HRESULT_TYPEDEF_(0x800423fc)")
++cpp_quote("#define VSS_E_NONTRANSPORTABLE_BCD                       _HRESULT_TYPEDEF_(0x800423fd)")
++cpp_quote("#define VSS_E_CANNOT_REVERT_DISKID                       _HRESULT_TYPEDEF_(0x800423fe)")
++cpp_quote("#define VSS_E_RESYNC_IN_PROGRESS                         _HRESULT_TYPEDEF_(0x800423ff)")
++cpp_quote("#define VSS_E_CLUSTER_ERROR                              _HRESULT_TYPEDEF_(0x80042400)")
++cpp_quote("#define VSS_E_WRITER_STATUS_NOT_AVAILABLE                _HRESULT_TYPEDEF_(0x80042409)")
++cpp_quote("#define VSS_E_CRITICAL_VOLUME_ON_INVALID_DISK            _HRESULT_TYPEDEF_(0x80042411)")
++cpp_quote("#define VSS_E_FSS_TIMEOUT                                _HRESULT_TYPEDEF_(0x80042417)")
++cpp_quote("#define VSS_S_ASYNC_PENDING                              _HRESULT_TYPEDEF_(0x00042309)")
++cpp_quote("#define VSS_S_ASYNC_FINISHED                             _HRESULT_TYPEDEF_(0x0004230a)")
++cpp_quote("#define VSS_S_ASYNC_CANCELLED                            _HRESULT_TYPEDEF_(0x0004230b)")
++cpp_quote("#define VSS_S_SOME_SNAPSHOTS_NOT_IMPORTED                _HRESULT_TYPEDEF_(0x00042321)")
++
+ typedef GUID VSS_ID;
+ typedef [unique, string] WCHAR *VSS_PWSZ;
+ typedef LONGLONG VSS_TIMESTAMP;
+@@ -119,3 +187,94 @@ typedef struct _VSS_SNAPSHOT_PROP
+     VSS_TIMESTAMP      m_tsCreationTimestamp;
+     VSS_SNAPSHOT_STATE m_eStatus;
+ } VSS_SNAPSHOT_PROP, *PVSS_SNAPSHOT_PROP;
++
++typedef enum _VSS_VOLUME_SNAPSHOT_ATTRIBUTES
++{
++    VSS_VOLSNAP_ATTR_PERSISTENT            = 0x00000001,
++    VSS_VOLSNAP_ATTR_NO_AUTORECOVERY       = 0x00000002,
++    VSS_VOLSNAP_ATTR_CLIENT_ACCESSIBLE     = 0x00000004,
++    VSS_VOLSNAP_ATTR_NO_AUTO_RELEASE       = 0x00000008,
++    VSS_VOLSNAP_ATTR_NO_WRITERS            = 0x00000010,
++    VSS_VOLSNAP_ATTR_TRANSPORTABLE         = 0x00000020,
++    VSS_VOLSNAP_ATTR_NOT_SURFACED          = 0x00000040,
++    VSS_VOLSNAP_ATTR_NOT_TRANSACTED        = 0x00000080,
++    VSS_VOLSNAP_ATTR_HARDWARE_ASSISTED     = 0x00010000,
++    VSS_VOLSNAP_ATTR_DIFFERENTIAL          = 0x00020000,
++    VSS_VOLSNAP_ATTR_PLEX                  = 0x00040000,
++    VSS_VOLSNAP_ATTR_IMPORTED              = 0x00080000,
++    VSS_VOLSNAP_ATTR_EXPOSED_LOCALLY       = 0x00100000,
++    VSS_VOLSNAP_ATTR_EXPOSED_REMOTELY      = 0x00200000,
++    VSS_VOLSNAP_ATTR_AUTORECOVER           = 0x00400000,
++    VSS_VOLSNAP_ATTR_ROLLBACK_RECOVERY     = 0x00800000,
++    VSS_VOLSNAP_ATTR_DELAYED_POSTSNAPSHOT  = 0x01000000,
++    VSS_VOLSNAP_ATTR_TXF_RECOVERY          = 0x02000000,
++    VSS_VOLSNAP_ATTR_FILE_SHARE            = 0x04000000
++} VSS_VOLUME_SNAPSHOT_ATTRIBUTES, *PVSS_VOLUME_SNAPSHOT_ATTRIBUTES;
++
++typedef enum _VSS_SNAPSHOT_CONTEXT
++{
++    VSS_CTX_BACKUP                    = 0x00000000,
++    VSS_CTX_APP_ROLLBACK              = 0x00000009,
++    VSS_CTX_CLIENT_ACCESSIBLE_WRITERS = 0x0000000d,
++    VSS_CTX_FILE_SHARE_BACKUP         = 0x00000010,
++    VSS_CTX_NAS_ROLLBACK              = 0x00000019,
++    VSS_CTX_CLIENT_ACCESSIBLE         = 0x0000001d,
++    VSS_CTX_ALL                       = 0xffffffff
++} VSS_SNAPSHOT_CONTEXT, *PVSS_SNAPSHOT_CONTEXT;
++
++typedef enum _VSS_PROVIDER_TYPE
++{
++    VSS_PROV_UNKNOWN,
++    VSS_PROV_SYSTEM,
++    VSS_PROV_SOFTWARE,
++    VSS_PROV_HARDWARE,
++    VSS_PROV_FILESHARE
++} VSS_PROVIDER_TYPE, *PVSS_PROVIDER_TYPE;
++
++typedef struct _VSS_PROVIDER_PROP
++{
++    VSS_ID            m_ProviderId;
++    VSS_PWSZ          m_pwszProviderName;
++    VSS_PROVIDER_TYPE m_eProviderType;
++    VSS_PWSZ          m_pwszProviderVersion;
++    VSS_ID            m_ProviderVersionId;
++    CLSID             m_ClassId;
++} VSS_PROVIDER_PROP, *PVSS_PROVIDER_PROP;
++
++typedef [switch_type(VSS_OBJECT_TYPE)] union
++{
++    [case(VSS_OBJECT_SNAPSHOT)] VSS_SNAPSHOT_PROP Snap;
++    [case(VSS_OBJECT_PROVIDER)] VSS_PROVIDER_PROP Prov;
++    [default];
++} VSS_OBJECT_UNION;
++
++typedef struct _VSS_OBJECT_PROP
++{
++    VSS_OBJECT_TYPE Type;
++    [switch_is(Type)] VSS_OBJECT_UNION Obj;
++} VSS_OBJECT_PROP, *PVSS_OBJECT_PROP;
++
++[
++    object,
++    uuid(ae1c7110-2f60-11d3-8a39-00c04f72d8e3),
++    pointer_default(unique)
++]
++interface IVssEnumObject : IUnknown
++{
++    HRESULT Next([in] ULONG celt, [out, size_is(celt), length_is(*fetched)] VSS_OBJECT_PROP *prop, [out] ULONG *fetched);
++    HRESULT Skip([in] ULONG celt);
++    HRESULT Reset();
++    HRESULT Clone([in, out] IVssEnumObject **ret);
++}
++
++[
++    object,
++    uuid(507c37b4-cf5b-4e95-b0af-14eb9767467e),
++    pointer_default(unique)
++]
++interface IVssAsync : IUnknown
++{
++    HRESULT Cancel();
++    HRESULT Wait([in] DWORD timeout);
++    HRESULT QueryStatus([out] HRESULT *result, [in, out, unique] INT *reserved);
++}
+-- 
+2.43.0
+

@@ -53,10 +53,14 @@ CONSOLE += wfp
 TARGETS += $(foreach a,32 64,$(O)/wfp$(a).exe)
 endif
 
-# mingw-w64 has no header for projected file systems
+# mingw-w64 has no headers for projected file systems and cloud files
 ifneq ($(wildcard $(WINESRC)/include/projectedfslib.h),)
 CONSOLE += projfs
 TARGETS += $(foreach a,32 64,$(O)/projfs$(a).exe)
+endif
+ifneq ($(wildcard $(WINESRC)/include/cfapi.h),)
+CONSOLE += cloudfiles
+TARGETS += $(foreach a,32 64,$(O)/cloudfiles$(a).exe)
 endif
 
 # drivers with callouts need headers and libraries that mingw-w64 doesn't have
@@ -335,8 +339,14 @@ $(O)/vulkan32.exe $(O)/vulkan64.exe: CFLAGS += -I$(O)/include
 $(O)/include/projectedfslib.h: $(WINESRC)/include/projectedfslib.h
 	mkdir -p $(@D)
 	cp $< $@
-$(O)/projfs32.exe $(O)/projfs64.exe: $(O)/include/projectedfslib.h
+$(O)/projfs32.exe $(O)/projfs64.exe: $(O)/include/projectedfslib.h virttree.h
 $(O)/projfs32.exe $(O)/projfs64.exe: CFLAGS += -I$(O)/include
+
+$(O)/include/cfapi.h: $(WINESRC)/include/cfapi.h
+	mkdir -p $(@D)
+	cp $< $@
+$(O)/cloudfiles32.exe $(O)/cloudfiles64.exe: $(O)/include/cfapi.h virttree.h
+$(O)/cloudfiles32.exe $(O)/cloudfiles64.exe: CFLAGS += -I$(O)/include
 
 $(O)/include/interactioncontext.h: $(WINESRC)/include/interactioncontext.h
 	mkdir -p $(@D)

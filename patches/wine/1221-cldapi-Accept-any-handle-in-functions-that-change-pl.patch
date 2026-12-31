@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 23:50:07 +0000
+Subject: [PATCH] cldapi: Accept any handle in functions that change
+ placeholders.
+
+The documentation says that the caller must have access to the file, which
+isn't the access of the handle: the Nextcloud client uses handles without any
+access for CfUpdatePlaceholder() and CfConvertToPlaceholder(). It also gives
+the size of the file as the range together with CF_UPDATE_FLAG_DEHYDRATE, and
+then ranges don't count.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/cldapi/cldapi_private.h |  1 -
+ dlls/cldapi/main.c           | 86 +++++++++++++++---------------------
+ dlls/cldapi/provider.c       |  2 +-
+ dlls/cldapi/tests/cldapi.c   | 21 ++++++---
+ 4 files changed, 53 insertions(+), 57 deletions(-)
+
+diff --git a/dlls/cldapi/cldapi_private.h b/dlls/cldapi/cldapi_private.h
+index 86cf2e62..4a4b47d0 100644
+--- a/dlls/cldapi/cldapi_private.h
++++ b/dlls/cldapi/cldapi_private.h
+@@ -73,7 +73,6 @@ extern HRESULT hresult_from_status( NTSTATUS status );
+ extern NTSTATUS virtfs_control( HANDLE handle, ULONG code, const void *in, ULONG in_size,
+                                 void *out, ULONG out_size, ULONG *ret_size );
+ extern NTSTATUS open_path( const WCHAR *path, ACCESS_MASK access, HANDLE *handle );
+-extern NTSTATUS check_access( HANDLE handle, ACCESS_MASK access );
+ extern NTSTATUS get_root_info( HANDLE handle, struct root_info *root );
+ extern NTSTATUS get_file_info( HANDLE handle, struct file_info *file );
+ extern NTSTATUS create_placeholders( HANDLE dir, CF_PLACEHOLDER_CREATE_INFO *array, DWORD count, BOOL stop,
+diff --git a/dlls/cldapi/main.c b/dlls/cldapi/main.c
+index f2eb3165..9dfc9a98 100644
+--- a/dlls/cldapi/main.c
++++ b/dlls/cldapi/main.c
+@@ -78,17 +78,6 @@ NTSTATUS open_path( const WCHAR *path, ACCESS_MASK access, HANDLE *handle )
+     return status;
+ }
+ 
+-/* Has the handle one of these rights? Some functions accept any handle, and only look at what the user may do with
+- * the file. Since they change it by its Unix permissions there is nothing to check here for them. */
+-NTSTATUS check_access( HANDLE handle, ACCESS_MASK access )
+-{
+-    OBJECT_BASIC_INFORMATION info;
+-    NTSTATUS status;
+-
+-    if ((status = NtQueryObject( handle, ObjectBasicInformation, &info, sizeof(info), NULL ))) return status;
+-    return info.GrantedAccess & access ? STATUS_SUCCESS : STATUS_CLOUD_FILE_ACCESS_DENIED;
+-}
+-
+ 
+ /* handles that can be taken back when somebody else needs the file */
+ 
+@@ -936,6 +925,8 @@ static HRESULT finish_file( struct protected_handle *object, NTSTATUS status, OV
+     return hresult_from_status( status );
+ }
+ 
++/* The access of the handle doesn't matter for this, programs use handles without any. What the user may do with the file
++ * is found out from its Unix permissions when it's changed. */
+ static NTSTATUS change_file( HANDLE handle, struct virtfs_change *change, USN *usn )
+ {
+     LONGLONG version = 0;
+@@ -944,7 +935,7 @@ static NTSTATUS change_file( HANDLE handle, struct virtfs_change *change, USN *u
+     if (usn) change->version = *usn;
+     status = virtfs_control( handle, FSCTL_VIRTFS_CHANGE, change, sizeof(*change), &version, sizeof(version), NULL );
+     if (!status && usn) *usn = version;
+-    return status;
++    return status == STATUS_ACCESS_DENIED ? STATUS_CLOUD_FILE_ACCESS_DENIED : status;
+ }
+ 
+ void set_metadata( struct virtfs_change *change, const CF_FS_METADATA *metadata )
+@@ -977,20 +968,17 @@ HRESULT WINAPI CfConvertToPlaceholder( HANDLE handle, const void *identity, DWOR
+                    CF_CONVERT_FLAG_ENABLE_ON_DEMAND_POPULATION | CF_CONVERT_FLAG_FORCE_CONVERT_TO_CLOUD_FILE)))
+         return HRESULT_FROM_WIN32( ERROR_INVALID_PARAMETER );
+     if ((status = grab_file_handle( handle, &file, &object ))) return hresult_from_status( status );
+-    if (!(status = check_access( file, FILE_WRITE_DATA | WRITE_DAC )))
+-    {
+-        change.identity     = (ULONG_PTR)identity;
+-        change.identity_len = identity_len;
+-        change.flags        = VIRTFS_CHANGE_FLAG_IDENTITY;
+-        change.reason       = CF_CALLBACK_DEHYDRATION_REASON_USER_MANUAL;
+-        if (flags & CF_CONVERT_FLAG_MARK_IN_SYNC) change.set |= VIRTFS_STATE_IN_SYNC;
+-        else change.clear |= VIRTFS_STATE_IN_SYNC;
+-        if (flags & CF_CONVERT_FLAG_ENABLE_ON_DEMAND_POPULATION) change.set |= VIRTFS_STATE_UNPOPULATED;
+-        if (flags & CF_CONVERT_FLAG_ALWAYS_FULL) change.set |= VIRTFS_STATE_ALWAYS_FULL;
+-        if (flags & CF_CONVERT_FLAG_DEHYDRATE) change.flags |= VIRTFS_CHANGE_FLAG_DEHYDRATE;
+-        status = change_file( file, &change, &version );
+-        if (!status && usn) *usn = version;  /* this one is only for output */
+-    }
++    change.identity     = (ULONG_PTR)identity;
++    change.identity_len = identity_len;
++    change.flags        = VIRTFS_CHANGE_FLAG_IDENTITY;
++    change.reason       = CF_CALLBACK_DEHYDRATION_REASON_USER_MANUAL;
++    if (flags & CF_CONVERT_FLAG_MARK_IN_SYNC) change.set |= VIRTFS_STATE_IN_SYNC;
++    else change.clear |= VIRTFS_STATE_IN_SYNC;
++    if (flags & CF_CONVERT_FLAG_ENABLE_ON_DEMAND_POPULATION) change.set |= VIRTFS_STATE_UNPOPULATED;
++    if (flags & CF_CONVERT_FLAG_ALWAYS_FULL) change.set |= VIRTFS_STATE_ALWAYS_FULL;
++    if (flags & CF_CONVERT_FLAG_DEHYDRATE) change.flags |= VIRTFS_CHANGE_FLAG_DEHYDRATE;
++    status = change_file( file, &change, &version );
++    if (!status && usn) *usn = version;  /* this one is only for output */
+     return finish_file( object, status, overlapped );
+ }
+ 
+@@ -1018,6 +1006,7 @@ HRESULT WINAPI CfUpdatePlaceholder( HANDLE handle, const CF_FS_METADATA *metadat
+          (flags & CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION)) ||
+         ((flags & CF_UPDATE_FLAG_ALWAYS_FULL) && (flags & CF_UPDATE_FLAG_ALLOW_PARTIAL)))
+         return HRESULT_FROM_WIN32( ERROR_CLOUD_FILE_INVALID_REQUEST );
++    if (flags & CF_UPDATE_FLAG_DEHYDRATE) range_count = 0;  /* everything goes away */
+     for (i = 0; i < range_count; i++)
+         if (ranges[i].StartingOffset.QuadPart < 0 || !IS_ALIGNED( ranges[i].StartingOffset.QuadPart ) ||
+             (ranges[i].Length.QuadPart != CF_EOF &&
+@@ -1025,32 +1014,29 @@ HRESULT WINAPI CfUpdatePlaceholder( HANDLE handle, const CF_FS_METADATA *metadat
+             return HRESULT_FROM_WIN32( ERROR_INVALID_PARAMETER );
+ 
+     if ((status = grab_file_handle( handle, &file, &object ))) return hresult_from_status( status );
+-    if (!(status = check_access( file, FILE_WRITE_DATA | WRITE_DAC )))
++    if (metadata) set_metadata( &change, metadata );
++    if (flags & CF_UPDATE_FLAG_REMOVE_FILE_IDENTITY) change.flags |= VIRTFS_CHANGE_FLAG_IDENTITY;
++    else if (identity)
+     {
+-        if (metadata) set_metadata( &change, metadata );
+-        if (flags & CF_UPDATE_FLAG_REMOVE_FILE_IDENTITY) change.flags |= VIRTFS_CHANGE_FLAG_IDENTITY;
+-        else if (identity)
+-        {
+-            change.flags       |= VIRTFS_CHANGE_FLAG_IDENTITY;
+-            change.identity     = (ULONG_PTR)identity;
+-            change.identity_len = identity_len;
+-        }
+-        if (flags & CF_UPDATE_FLAG_VERIFY_IN_SYNC) change.flags |= VIRTFS_CHANGE_FLAG_VERIFY_IN_SYNC;
+-        if (flags & CF_UPDATE_FLAG_DEHYDRATE) change.flags |= VIRTFS_CHANGE_FLAG_DEHYDRATE;
+-        else
+-        {
+-            change.ranges      = (ULONG_PTR)ranges;
+-            change.range_count = range_count;
+-        }
+-        if (flags & CF_UPDATE_FLAG_MARK_IN_SYNC) change.set |= VIRTFS_STATE_IN_SYNC;
+-        if (flags & CF_UPDATE_FLAG_CLEAR_IN_SYNC) change.clear |= VIRTFS_STATE_IN_SYNC;
+-        if (flags & CF_UPDATE_FLAG_ENABLE_ON_DEMAND_POPULATION) change.set |= VIRTFS_STATE_UNPOPULATED;
+-        if (flags & CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION) change.clear |= VIRTFS_STATE_UNPOPULATED;
+-        if (flags & CF_UPDATE_FLAG_ALWAYS_FULL) change.set |= VIRTFS_STATE_ALWAYS_FULL;
+-        if (flags & CF_UPDATE_FLAG_ALLOW_PARTIAL) change.clear |= VIRTFS_STATE_ALWAYS_FULL;
+-        change.reason = CF_CALLBACK_DEHYDRATION_REASON_USER_MANUAL;
+-        status = change_file( file, &change, usn );
++        change.flags       |= VIRTFS_CHANGE_FLAG_IDENTITY;
++        change.identity     = (ULONG_PTR)identity;
++        change.identity_len = identity_len;
+     }
++    if (flags & CF_UPDATE_FLAG_VERIFY_IN_SYNC) change.flags |= VIRTFS_CHANGE_FLAG_VERIFY_IN_SYNC;
++    if (flags & CF_UPDATE_FLAG_DEHYDRATE) change.flags |= VIRTFS_CHANGE_FLAG_DEHYDRATE;
++    else
++    {
++        change.ranges      = (ULONG_PTR)ranges;
++        change.range_count = range_count;
++    }
++    if (flags & CF_UPDATE_FLAG_MARK_IN_SYNC) change.set |= VIRTFS_STATE_IN_SYNC;
++    if (flags & CF_UPDATE_FLAG_CLEAR_IN_SYNC) change.clear |= VIRTFS_STATE_IN_SYNC;
++    if (flags & CF_UPDATE_FLAG_ENABLE_ON_DEMAND_POPULATION) change.set |= VIRTFS_STATE_UNPOPULATED;
++    if (flags & CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION) change.clear |= VIRTFS_STATE_UNPOPULATED;
++    if (flags & CF_UPDATE_FLAG_ALWAYS_FULL) change.set |= VIRTFS_STATE_ALWAYS_FULL;
++    if (flags & CF_UPDATE_FLAG_ALLOW_PARTIAL) change.clear |= VIRTFS_STATE_ALWAYS_FULL;
++    change.reason = CF_CALLBACK_DEHYDRATION_REASON_USER_MANUAL;
++    status = change_file( file, &change, usn );
+     return finish_file( object, status, overlapped );
+ }
+ 
+diff --git a/dlls/cldapi/provider.c b/dlls/cldapi/provider.c
+index 454e771d..c7ebf9cd 100644
+--- a/dlls/cldapi/provider.c
++++ b/dlls/cldapi/provider.c
+@@ -1390,7 +1390,7 @@ HRESULT WINAPI CfGetTransferKey( HANDLE handle, CF_TRANSFER_KEY *key )
+         free( info );
+         return hresult_from_status( status );
+     }
+-    if (!(status = check_access( file, FILE_READ_DATA | WRITE_DAC )) && !(status = get_file_info( file, info )))
++    if (!(status = get_file_info( file, info )))
+     {
+         if (!(info->info.flags & VIRTFS_STATE_PLACEHOLDER)) status = STATUS_NOT_A_CLOUD_FILE;
+         else
+diff --git a/dlls/cldapi/tests/cldapi.c b/dlls/cldapi/tests/cldapi.c
+index 1b3c4408..b4d9e38d 100644
+--- a/dlls/cldapi/tests/cldapi.c
++++ b/dlls/cldapi/tests/cldapi.c
+@@ -986,6 +986,7 @@ static void test_placeholders(void)
+     FILE_BASIC_INFO basic_info;
+     CF_FS_METADATA metadata;
+     WIN32_FIND_DATAW data;
++    CF_TRANSFER_KEY transfer_key;
+     CF_FILE_RANGE range;
+     HANDLE file, find;
+     DWORD size, count, i;
+@@ -1158,15 +1159,25 @@ static void test_placeholders(void)
+     ok( !info.FileIdentityLength, "got %lu\n", info.FileIdentityLength );
+     CloseHandle( file );
+ 
+-    /* who may do this */
++    /* what the user may do with the file is important, not the access of the handle */
+     file = open_file( L"file.txt", GENERIC_READ );
+     hr = CfUpdatePlaceholder( file, &metadata, NULL, 0, NULL, 0, 0, NULL, NULL );
+-    ok( hr == HR( ERROR_CLOUD_FILE_ACCESS_DENIED ), "got %#lx\n", hr );
++    ok( hr == S_OK, "got %#lx\n", hr );
+     CloseHandle( file );
+-    file = open_file( L"file.txt", 0 );
++    file = CreateFileW( get_path( L"file.txt" ), 0, 0, NULL, OPEN_EXISTING, 0, NULL );
++    ok( file != INVALID_HANDLE_VALUE, "got error %lu\n", GetLastError() );
+     hr = CfUpdatePlaceholder( file, &metadata, NULL, 0, NULL, 0, 0, NULL, NULL );
+-    ok( hr == HR( ERROR_CLOUD_FILE_ACCESS_DENIED ), "got %#lx\n", hr );
+-    /* for others the access of the user is enough */
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = CfGetTransferKey( file, &transfer_key );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    CfReleaseTransferKey( file, &transfer_key );
++    /* ranges don't count together with this flag */
++    range.StartingOffset.QuadPart = 0;
++    range.Length.QuadPart = 5;
++    hr = CfUpdatePlaceholder( file, NULL, NULL, 0, &range, 1, 0, NULL, NULL );
++    ok( hr == HR( ERROR_INVALID_PARAMETER ), "got %#lx\n", hr );
++    hr = CfUpdatePlaceholder( file, NULL, NULL, 0, &range, 1, CF_UPDATE_FLAG_DEHYDRATE, NULL, NULL );
++    ok( hr == S_OK, "got %#lx\n", hr );
+     hr = CfSetInSyncState( file, CF_IN_SYNC_STATE_NOT_IN_SYNC, 0, NULL );
+     ok( hr == S_OK, "got %#lx\n", hr );
+     hr = CfSetInSyncState( file, CF_IN_SYNC_STATE_IN_SYNC, 0, NULL );
+-- 
+2.43.0
+

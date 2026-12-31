@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Wed, 30 Dec 2026 23:25:17 +0000
+Subject: [PATCH] ntdll: Add functions that recognize placeholders of cloud
+ files.
+
+This is what is missing of 0005 in the main tree, which already has the
+functions for the compatibility mode.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/ntdll.spec |  4 ++
+ dlls/ntdll/rtl.c      | 90 +++++++++++++++++++++++++++++++++++++++++++
+ include/ddk/ntifs.h   |  7 ++++
+ 3 files changed, 101 insertions(+)
+
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index b5c10e6d..8094b679 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -916,6 +916,7 @@
+ @ stdcall RtlIpv6StringToAddressW(wstr ptr ptr)
+ @ stdcall RtlIsActivationContextActive(ptr)
+ @ stdcall RtlIsApiSetImplemented(str)
++@ stdcall RtlIsCloudFilesPlaceholder(long long)
+ @ stdcall RtlIsCriticalSectionLocked(ptr)
+ @ stdcall RtlIsCriticalSectionLockedByThread(ptr)
+ @ stdcall RtlIsCurrentProcess(long)
+@@ -927,6 +928,9 @@
+ @ stdcall RtlIsMultiSessionSku()
+ @ stdcall RtlIsNameLegalDOS8Dot3(ptr ptr ptr)
+ @ stdcall RtlIsNormalizedString(long wstr long ptr)
++@ stdcall RtlIsPartialPlaceholder(long long)
++@ stdcall RtlIsPartialPlaceholderFileHandle(long ptr)
++@ stdcall RtlIsPartialPlaceholderFileInfo(ptr long ptr)
+ @ stdcall RtlIsProcessorFeaturePresent(long)
+ # @ stub RtlIsRangeAvailable
+ @ stdcall RtlIsStateSeparationEnabled()
+diff --git a/dlls/ntdll/rtl.c b/dlls/ntdll/rtl.c
+index 7fe1dc89..d23d4878 100644
+--- a/dlls/ntdll/rtl.c
++++ b/dlls/ntdll/rtl.c
+@@ -2353,6 +2353,96 @@ char WINAPI RtlQueryProcessPlaceholderCompatibilityMode(void)
+     return NtCurrentTeb()->Peb->PlaceholderCompatibilityMode;
+ }
+ 
++/*********************************************************************
++ *           RtlIsCloudFilesPlaceholder [NTDLL.@]
++ */
++BOOLEAN WINAPI RtlIsCloudFilesPlaceholder( ULONG attributes, ULONG tag )
++{
++    return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) && (tag & ~IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD;
++}
++
++/*********************************************************************
++ *           RtlIsPartialPlaceholder [NTDLL.@]
++ *
++ * Does the file have to be fetched before it can be read?
++ */
++BOOLEAN WINAPI RtlIsPartialPlaceholder( ULONG attributes, ULONG tag )
++{
++    return !!(attributes & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN));
++}
++
++/*********************************************************************
++ *           RtlIsPartialPlaceholderFileHandle [NTDLL.@]
++ */
++NTSTATUS WINAPI RtlIsPartialPlaceholderFileHandle( HANDLE handle, BOOLEAN *partial )
++{
++    FILE_ATTRIBUTE_TAG_INFORMATION info;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++
++    if (!partial) return STATUS_INVALID_PARAMETER;
++    *partial = FALSE;
++    if ((status = NtQueryInformationFile( handle, &io, &info, sizeof(info), FileAttributeTagInformation ))) return status;
++    *partial = RtlIsPartialPlaceholder( info.FileAttributes, info.ReparseTag );
++    return STATUS_SUCCESS;
++}
++
++/*********************************************************************
++ *           RtlIsPartialPlaceholderFileInfo [NTDLL.@]
++ */
++NTSTATUS WINAPI RtlIsPartialPlaceholderFileInfo( const void *info, FILE_INFORMATION_CLASS class, BOOLEAN *partial )
++{
++    ULONG attributes, tag = 0;
++
++    if (!info || !partial) return STATUS_INVALID_PARAMETER;
++    *partial = FALSE;
++    switch (class)
++    {
++    case FileDirectoryInformation:
++        attributes = ((const FILE_DIRECTORY_INFORMATION *)info)->FileAttributes;
++        break;
++    /* these have the tag there instead of the size of the attributes */
++    case FileFullDirectoryInformation:
++        attributes = ((const FILE_FULL_DIRECTORY_INFORMATION *)info)->FileAttributes;
++        tag = ((const FILE_FULL_DIRECTORY_INFORMATION *)info)->EaSize;
++        break;
++    case FileBothDirectoryInformation:
++        attributes = ((const FILE_BOTH_DIRECTORY_INFORMATION *)info)->FileAttributes;
++        tag = ((const FILE_BOTH_DIRECTORY_INFORMATION *)info)->EaSize;
++        break;
++    case FileIdFullDirectoryInformation:
++        attributes = ((const FILE_ID_FULL_DIRECTORY_INFORMATION *)info)->FileAttributes;
++        tag = ((const FILE_ID_FULL_DIRECTORY_INFORMATION *)info)->EaSize;
++        break;
++    case FileIdBothDirectoryInformation:
++        attributes = ((const FILE_ID_BOTH_DIRECTORY_INFORMATION *)info)->FileAttributes;
++        tag = ((const FILE_ID_BOTH_DIRECTORY_INFORMATION *)info)->EaSize;
++        break;
++    case FileIdExtdDirectoryInformation:
++        attributes = ((const FILE_ID_EXTD_DIRECTORY_INFORMATION *)info)->FileAttributes;
++        tag = ((const FILE_ID_EXTD_DIRECTORY_INFORMATION *)info)->ReparsePointTag;
++        break;
++    case FileBasicInformation:
++        attributes = ((const FILE_BASIC_INFORMATION *)info)->FileAttributes;
++        break;
++    case FileNetworkOpenInformation:
++        attributes = ((const FILE_NETWORK_OPEN_INFORMATION *)info)->FileAttributes;
++        break;
++    case FileAttributeTagInformation:
++        attributes = ((const FILE_ATTRIBUTE_TAG_INFORMATION *)info)->FileAttributes;
++        tag = ((const FILE_ATTRIBUTE_TAG_INFORMATION *)info)->ReparseTag;
++        break;
++    case FileStatInformation:
++        attributes = ((const FILE_STAT_INFORMATION *)info)->FileAttributes;
++        tag = ((const FILE_STAT_INFORMATION *)info)->ReparseTag;
++        break;
++    default:
++        return STATUS_INVALID_PARAMETER;
++    }
++    *partial = RtlIsPartialPlaceholder( attributes, tag );
++    return STATUS_SUCCESS;
++}
++
+ /*********************************************************************
+  *           RtlGetDeviceFamilyInfoEnum [NTDLL.@]
+  */
+diff --git a/include/ddk/ntifs.h b/include/ddk/ntifs.h
+index 2a63d80e..fd8f4293 100644
+--- a/include/ddk/ntifs.h
++++ b/include/ddk/ntifs.h
+@@ -796,8 +796,15 @@ UNICODE_PREFIX_TABLE_ENTRY * WINAPI RtlFindUnicodePrefix(UNICODE_PREFIX_TABLE*,U
+ void WINAPI RtlInitializeUnicodePrefix(UNICODE_PREFIX_TABLE*);
+ BOOLEAN WINAPI RtlInsertUnicodePrefix(UNICODE_PREFIX_TABLE*,UNICODE_STRING*,UNICODE_PREFIX_TABLE_ENTRY*);
+ UNICODE_PREFIX_TABLE_ENTRY * WINAPI RtlNextUnicodePrefix(UNICODE_PREFIX_TABLE*,BOOLEAN);
++BOOLEAN WINAPI RtlIsCloudFilesPlaceholder(ULONG,ULONG);
++BOOLEAN WINAPI RtlIsPartialPlaceholder(ULONG,ULONG);
++NTSTATUS WINAPI RtlIsPartialPlaceholderFileHandle(HANDLE,BOOLEAN*);
++NTSTATUS WINAPI RtlIsPartialPlaceholderFileInfo(const void*,FILE_INFORMATION_CLASS,BOOLEAN*);
+ char WINAPI RtlQueryProcessPlaceholderCompatibilityMode(void);
++char WINAPI RtlQueryThreadPlaceholderCompatibilityMode(void);
+ void WINAPI RtlRemoveUnicodePrefix(UNICODE_PREFIX_TABLE*,UNICODE_PREFIX_TABLE_ENTRY*);
++char WINAPI RtlSetProcessPlaceholderCompatibilityMode(char);
++char WINAPI RtlSetThreadPlaceholderCompatibilityMode(char);
+ NTSTATUS WINAPI SeQuerySecurityDescriptorInfo(SECURITY_INFORMATION*,PSECURITY_DESCRIPTOR,ULONG*,PSECURITY_DESCRIPTOR*);
+ NTSTATUS WINAPI ZwFlushBuffersFile(HANDLE,IO_STATUS_BLOCK*);
+ 
+-- 
+2.43.0
+

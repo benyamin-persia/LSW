@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 01:37:59 +0000
+Subject: [PATCH] ntdll: Accept all placeholder compatibility modes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/ntdll/rtl.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/rtl.c b/dlls/ntdll/rtl.c
+index d23d4878..cd831a31 100644
+--- a/dlls/ntdll/rtl.c
++++ b/dlls/ntdll/rtl.c
+@@ -1390,7 +1390,7 @@ static char set_placeholder_mode( char *ptr, char mode )
+ {
+     char old = *ptr;
+ 
+-    if (mode < 0 || mode > 2) return -1;  /* PHCM_ERROR_INVALID_PARAMETER */
++    if (mode < PHCM_APPLICATION_DEFAULT || mode > PHCM_MAX) return PHCM_ERROR_INVALID_PARAMETER;
+     *ptr = mode;
+     return old;
+ }
+@@ -1406,7 +1406,7 @@ char WINAPI RtlQueryThreadPlaceholderCompatibilityMode(void)
+ /******************************************************************************
+  *  RtlSetProcessPlaceholderCompatibilityMode		[NTDLL.@]
+  *
+- * It only says whether programs see that a file is stored somewhere else.
++ * What a program sees of the files of cloud providers; the Unix side reads it, see virtfs_get_attributes().
+  */
+ char WINAPI RtlSetProcessPlaceholderCompatibilityMode(char mode)
+ {
+-- 
+2.43.0
+

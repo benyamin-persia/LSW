@@ -1,0 +1,1380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 00:10:21 +0000
+Subject: [PATCH] winbio: Implement the documented functions for a system
+ without sensors.
+
+Enumerations return empty lists, sessions of the system pool can be opened,
+and everything that needs a sensor fails with WINBIO_E_SENSOR_UNAVAILABLE or
+WINBIO_E_INVALID_UNIT. Asynchronous sessions aren't supported, and functions
+that aren't documented remain stubs.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ configure.ac                  |   1 +
+ dlls/winbio/Makefile.in       |   4 +
+ dlls/winbio/main.c            | 667 ++++++++++++++++++++++++++++++++++
+ dlls/winbio/tests/Makefile.in |   5 +
+ dlls/winbio/tests/winbio.c    | 156 ++++++++
+ dlls/winbio/winbio.spec       | 109 +++---
+ include/Makefile.in           |   1 +
+ include/winbio.h              | 326 +++++++++++++++++
+ 8 files changed, 1217 insertions(+), 52 deletions(-)
+ create mode 100644 dlls/winbio/main.c
+ create mode 100644 dlls/winbio/tests/Makefile.in
+ create mode 100644 dlls/winbio/tests/winbio.c
+ create mode 100644 include/winbio.h
+
+diff --git a/configure.ac b/configure.ac
+index c842b35d..a7317a17 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3482,6 +3482,7 @@ WINE_CONFIG_MAKEFILE(dlls/win32u/tests)
+ WINE_CONFIG_MAKEFILE(dlls/win87em.dll16)
+ WINE_CONFIG_MAKEFILE(dlls/winaspi.dll16)
+ WINE_CONFIG_MAKEFILE(dlls/winbio)
++WINE_CONFIG_MAKEFILE(dlls/winbio/tests)
+ WINE_CONFIG_MAKEFILE(dlls/winbrand)
+ WINE_CONFIG_MAKEFILE(dlls/windebug.dll16)
+ WINE_CONFIG_MAKEFILE(dlls/windows.applicationmodel)
+diff --git a/dlls/winbio/Makefile.in b/dlls/winbio/Makefile.in
+index e2d7e87e..e95480ab 100644
+--- a/dlls/winbio/Makefile.in
++++ b/dlls/winbio/Makefile.in
+@@ -1 +1,5 @@
+ MODULE    = winbio.dll
++IMPORTLIB = winbio
++
++SOURCES = \
++	main.c
+diff --git a/dlls/winbio/main.c b/dlls/winbio/main.c
+new file mode 100644
+index 00000000..ca2eabac
+--- /dev/null
++++ b/dlls/winbio/main.c
+@@ -0,0 +1,667 @@
++/*
++ * Windows Biometric Framework
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winuser.h"
++#include "winbio.h"
++#include "wine/list.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winbio);
++
++/* There are no sensors, and nobody has enrolled anything. Nothing ever waits for a finger. */
++
++struct session
++{
++    struct list           entry;
++    WINBIO_SESSION_HANDLE handle;
++};
++
++static struct list sessions = LIST_INIT( sessions );
++static WINBIO_SESSION_HANDLE last_handle;
++
++static CRITICAL_SECTION session_cs;
++static CRITICAL_SECTION_DEBUG session_cs_debug =
++{
++    0, 0, &session_cs,
++    { &session_cs_debug.ProcessLocksList, &session_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": session_cs") }
++};
++static CRITICAL_SECTION session_cs = { &session_cs_debug, -1, 0, 0, 0, 0 };
++
++/* returns hr if the session exists */
++static HRESULT check_session( WINBIO_SESSION_HANDLE handle, HRESULT hr )
++{
++    struct session *session;
++    BOOL found = FALSE;
++
++    EnterCriticalSection( &session_cs );
++    LIST_FOR_EACH_ENTRY( session, &sessions, struct session, entry )
++        if ((found = session->handle == handle)) break;
++    LeaveCriticalSection( &session_cs );
++    return found ? hr : E_HANDLE;
++}
++
++/***********************************************************************
++ *           WinBioOpenSession  (winbio.@)
++ */
++HRESULT WINAPI WinBioOpenSession( WINBIO_BIOMETRIC_TYPE factor, WINBIO_POOL_TYPE pool, WINBIO_SESSION_FLAGS flags,
++                                  WINBIO_UNIT_ID *units, SIZE_T count, GUID *database, WINBIO_SESSION_HANDLE *handle )
++{
++    struct session *session;
++
++    TRACE( "%#lx, %lu, %#lx, %p, %Iu, %s, %p\n", factor, pool, flags, units, count, debugstr_guid(database), handle );
++
++    if (!handle) return E_POINTER;
++    *handle = 0;
++    if (!factor || (factor & ~WINBIO_STANDARD_TYPE_MASK)) return E_INVALIDARG;
++    if (count && !units) return E_INVALIDARG;
++    if (count) return WINBIO_E_INVALID_UNIT;
++    if (pool == WINBIO_POOL_PRIVATE) return WINBIO_E_SENSOR_UNAVAILABLE;
++    if (pool != WINBIO_POOL_SYSTEM) return E_INVALIDARG;
++
++    if (!(session = malloc( sizeof(*session) ))) return E_OUTOFMEMORY;
++    EnterCriticalSection( &session_cs );
++    session->handle = *handle = ++last_handle;
++    list_add_tail( &sessions, &session->entry );
++    LeaveCriticalSection( &session_cs );
++    return S_OK;
++}
++
++/***********************************************************************
++ *           WinBioCloseSession  (winbio.@)
++ */
++HRESULT WINAPI WinBioCloseSession( WINBIO_SESSION_HANDLE handle )
++{
++    struct session *session;
++    HRESULT hr = E_HANDLE;
++
++    TRACE( "%#lx\n", handle );
++
++    EnterCriticalSection( &session_cs );
++    LIST_FOR_EACH_ENTRY( session, &sessions, struct session, entry )
++    {
++        if (session->handle != handle) continue;
++        list_remove( &session->entry );
++        free( session );
++        hr = S_OK;
++        break;
++    }
++    LeaveCriticalSection( &session_cs );
++    return hr;
++}
++
++/***********************************************************************
++ *           WinBioCancel  (winbio.@)
++ */
++HRESULT WINAPI WinBioCancel( WINBIO_SESSION_HANDLE session )
++{
++    TRACE( "%#lx\n", session );
++    return check_session( session, S_OK );
++}
++
++/***********************************************************************
++ *           WinBioWait  (winbio.@)
++ */
++HRESULT WINAPI WinBioWait( WINBIO_SESSION_HANDLE session )
++{
++    TRACE( "%#lx\n", session );
++    return check_session( session, S_OK );
++}
++
++/***********************************************************************
++ *           WinBioEnumBiometricUnits  (winbio.@)
++ */
++HRESULT WINAPI WinBioEnumBiometricUnits( WINBIO_BIOMETRIC_TYPE factor, WINBIO_UNIT_SCHEMA **units, SIZE_T *count )
++{
++    TRACE( "%#lx, %p, %p\n", factor, units, count );
++    if (!units || !count) return E_POINTER;
++    *units = NULL;
++    *count = 0;
++    if (factor & ~WINBIO_STANDARD_TYPE_MASK) return E_INVALIDARG;
++    return S_OK;
++}
++
++/***********************************************************************
++ *           WinBioEnumDatabases  (winbio.@)
++ */
++HRESULT WINAPI WinBioEnumDatabases( WINBIO_BIOMETRIC_TYPE factor, WINBIO_STORAGE_SCHEMA **databases, SIZE_T *count )
++{
++    TRACE( "%#lx, %p, %p\n", factor, databases, count );
++    if (!databases || !count) return E_POINTER;
++    *databases = NULL;
++    *count = 0;
++    if (factor & ~WINBIO_STANDARD_TYPE_MASK) return E_INVALIDARG;
++    return S_OK;
++}
++
++/***********************************************************************
++ *           WinBioEnumServiceProviders  (winbio.@)
++ */
++HRESULT WINAPI WinBioEnumServiceProviders( WINBIO_BIOMETRIC_TYPE factor, WINBIO_BSP_SCHEMA **providers,
++                                           SIZE_T *count )
++{
++    TRACE( "%#lx, %p, %p\n", factor, providers, count );
++    if (!providers || !count) return E_POINTER;
++    *providers = NULL;
++    *count = 0;
++    if (factor & ~WINBIO_STANDARD_TYPE_MASK) return E_INVALIDARG;
++    return S_OK;
++}
++
++/***********************************************************************
++ *           WinBioEnumEnrollments  (winbio.@)
++ */
++HRESULT WINAPI WinBioEnumEnrollments( WINBIO_SESSION_HANDLE session, WINBIO_UNIT_ID unit, WINBIO_IDENTITY *identity,
++                                      WINBIO_BIOMETRIC_SUBTYPE **factors, SIZE_T *count )
++{
++    TRACE( "%#lx, %lu, %p, %p, %p\n", session, unit, identity, factors, count );
++    if (!identity || !factors || !count) return E_POINTER;
++    *factors = NULL;
++    *count = 0;
++    return check_session( session, WINBIO_E_INVALID_UNIT );
++}
++
++/***********************************************************************
++ *           WinBioLocateSensor  (winbio.@)
++ */
++HRESULT WINAPI WinBioLocateSensor( WINBIO_SESSION_HANDLE session, WINBIO_UNIT_ID *unit )
++{
++    TRACE( "%#lx, %p\n", session, unit );
++    if (!unit) return E_POINTER;
++    return check_session( session, WINBIO_E_SENSOR_UNAVAILABLE );
++}
++
++/***********************************************************************
++ *           WinBioLocateSensorWithCallback  (winbio.@)
++ */
++HRESULT WINAPI WinBioLocateSensorWithCallback( WINBIO_SESSION_HANDLE session,
++                                               PWINBIO_LOCATE_SENSOR_CALLBACK callback, void *context )
++{
++    TRACE( "%#lx, %p, %p\n", session, callback, context );
++    if (!callback) return E_POINTER;
++    return check_session( session, WINBIO_E_SENSOR_UNAVAILABLE );
++}
++
++/***********************************************************************
++ *           WinBioIdentify  (winbio.@)
++ */
++HRESULT WINAPI WinBioIdentify( WINBIO_SESSION_HANDLE session, WINBIO_UNIT_ID *unit, WINBIO_IDENTITY *identity,
++                               WINBIO_BIOMETRIC_SUBTYPE *factor, WINBIO_REJECT_DETAIL *detail )
++{
++    TRACE( "%#lx, %p, %p, %p, %p\n", session, unit, identity, factor, detail );
++    return check_session( session, WINBIO_E_SENSOR_UNAVAILABLE );
++}
++
++/***********************************************************************
++ *           WinBioIdentifyWithCallback  (winbio.@)
++ */
++HRESULT WINAPI WinBioIdentifyWithCallback( WINBIO_SESSION_HANDLE session, PWINBIO_IDENTIFY_CALLBACK callback,
++                                           void *context )
++{
++    TRACE( "%#lx, %p, %p\n", session, callback, context );
++    if (!callback) return E_POINTER;
++    return check_session( session, WINBIO_E_SENSOR_UNAVAILABLE );
++}
++
++/***********************************************************************
++ *           WinBioVerify  (winbio.@)
++ */
++HRESULT WINAPI WinBioVerify( WINBIO_SESSION_HANDLE session, WINBIO_IDENTITY *identity,
++                             WINBIO_BIOMETRIC_SUBTYPE factor, WINBIO_UNIT_ID *unit, BOOLEAN *match,
++                             WINBIO_REJECT_DETAIL *detail )
++{
++    TRACE( "%#lx, %p, %u, %p, %p, %p\n", session, identity, factor, unit, match, detail );
++    if (!identity) return E_POINTER;
++    return check_session( session, WINBIO_E_SENSOR_UNAVAILABLE );
++}
++
++/***********************************************************************
++ *           WinBioVerifyWithCallback  (winbio.@)
++ */
++HRESULT WINAPI WinBioVerifyWithCallback( WINBIO_SESSION_HANDLE session, WINBIO_IDENTITY *identity,
++                                         WINBIO_BIOMETRIC_SUBTYPE factor, PWINBIO_VERIFY_CALLBACK callback,
++                                         void *context )
++{
++    TRACE( "%#lx, %p, %u, %p, %p\n", session, identity, factor, callback, context );
++    if (!identity || !callback) return E_POINTER;
++    return check_session( session, WINBIO_E_SENSOR_UNAVAILABLE );
++}
++
++/***********************************************************************
++ *           WinBioCaptureSample  (winbio.@)
++ */
++HRESULT WINAPI WinBioCaptureSample( WINBIO_SESSION_HANDLE session, WINBIO_BIR_PURPOSE purpose,
++                                    WINBIO_BIR_DATA_FLAGS flags, WINBIO_UNIT_ID *unit, PWINBIO_BIR *sample,
++                                    SIZE_T *size, WINBIO_REJECT_DETAIL *detail )
++{
++    TRACE( "%#lx, %u, %#x, %p, %p, %p, %p\n", session, purpose, flags, unit, sample, size, detail );
++    if (!sample || !size) return E_POINTER;
++    return check_session( session, WINBIO_E_SENSOR_UNAVAILABLE );
++}
++
++/***********************************************************************
++ *           WinBioCaptureSampleWithCallback  (winbio.@)
++ */
++HRESULT WINAPI WinBioCaptureSampleWithCallback( WINBIO_SESSION_HANDLE session, WINBIO_BIR_PURPOSE purpose,
++                                                WINBIO_BIR_DATA_FLAGS flags, PWINBIO_CAPTURE_CALLBACK callback,
++                                                void *context )
++{
++    TRACE( "%#lx, %u, %#x, %p, %p\n", session, purpose, flags, callback, context );
++    if (!callback) return E_POINTER;
++    return check_session( session, WINBIO_E_SENSOR_UNAVAILABLE );
++}
++
++/***********************************************************************
++ *           WinBioEnrollBegin  (winbio.@)
++ */
++HRESULT WINAPI WinBioEnrollBegin( WINBIO_SESSION_HANDLE session, WINBIO_BIOMETRIC_SUBTYPE factor,
++                                  WINBIO_UNIT_ID unit )
++{
++    TRACE( "%#lx, %u, %lu\n", session, factor, unit );
++    return check_session( session, WINBIO_E_INVALID_UNIT );
++}
++
++/***********************************************************************
++ *           WinBioEnrollSelect  (winbio.@)
++ */
++HRESULT WINAPI WinBioEnrollSelect( WINBIO_SESSION_HANDLE session, ULONGLONG value )
++{
++    TRACE( "%#lx, %#I64x\n", session, value );
++    return check_session( session, WINBIO_E_INVALID_OPERATION );
++}
++
++/***********************************************************************
++ *           WinBioEnrollCapture  (winbio.@)
++ */
++HRESULT WINAPI WinBioEnrollCapture( WINBIO_SESSION_HANDLE session, WINBIO_REJECT_DETAIL *detail )
++{
++    TRACE( "%#lx, %p\n", session, detail );
++    return check_session( session, WINBIO_E_INVALID_OPERATION );
++}
++
++/***********************************************************************
++ *           WinBioEnrollCaptureWithCallback  (winbio.@)
++ */
++HRESULT WINAPI WinBioEnrollCaptureWithCallback( WINBIO_SESSION_HANDLE session,
++                                                PWINBIO_ENROLL_CAPTURE_CALLBACK callback, void *context )
++{
++    TRACE( "%#lx, %p, %p\n", session, callback, context );
++    if (!callback) return E_POINTER;
++    return check_session( session, WINBIO_E_INVALID_OPERATION );
++}
++
++/***********************************************************************
++ *           WinBioEnrollCommit  (winbio.@)
++ */
++HRESULT WINAPI WinBioEnrollCommit( WINBIO_SESSION_HANDLE session, WINBIO_IDENTITY *identity, BOOLEAN *is_new )
++{
++    TRACE( "%#lx, %p, %p\n", session, identity, is_new );
++    return check_session( session, WINBIO_E_INVALID_OPERATION );
++}
++
++/***********************************************************************
++ *           WinBioEnrollDiscard  (winbio.@)
++ */
++HRESULT WINAPI WinBioEnrollDiscard( WINBIO_SESSION_HANDLE session )
++{
++    TRACE( "%#lx\n", session );
++    return check_session( session, WINBIO_E_INVALID_OPERATION );
++}
++
++/***********************************************************************
++ *           WinBioImproveBegin  (winbio.@)
++ */
++HRESULT WINAPI WinBioImproveBegin( WINBIO_SESSION_HANDLE session, WINBIO_UNIT_ID unit )
++{
++    TRACE( "%#lx, %lu\n", session, unit );
++    return check_session( session, WINBIO_E_INVALID_UNIT );
++}
++
++/***********************************************************************
++ *           WinBioImproveEnd  (winbio.@)
++ */
++HRESULT WINAPI WinBioImproveEnd( WINBIO_SESSION_HANDLE session )
++{
++    TRACE( "%#lx\n", session );
++    return check_session( session, WINBIO_E_INVALID_OPERATION );
++}
++
++/***********************************************************************
++ *           WinBioDeleteTemplate  (winbio.@)
++ */
++HRESULT WINAPI WinBioDeleteTemplate( WINBIO_SESSION_HANDLE session, WINBIO_UNIT_ID unit, WINBIO_IDENTITY *identity,
++                                     WINBIO_BIOMETRIC_SUBTYPE factor )
++{
++    TRACE( "%#lx, %lu, %p, %u\n", session, unit, identity, factor );
++    if (!identity) return E_POINTER;
++    return check_session( session, WINBIO_E_INVALID_UNIT );
++}
++
++/***********************************************************************
++ *           WinBioLockUnit  (winbio.@)
++ */
++HRESULT WINAPI WinBioLockUnit( WINBIO_SESSION_HANDLE session, WINBIO_UNIT_ID unit )
++{
++    TRACE( "%#lx, %lu\n", session, unit );
++    return check_session( session, WINBIO_E_INVALID_UNIT );
++}
++
++/***********************************************************************
++ *           WinBioUnlockUnit  (winbio.@)
++ */
++HRESULT WINAPI WinBioUnlockUnit( WINBIO_SESSION_HANDLE session, WINBIO_UNIT_ID unit )
++{
++    TRACE( "%#lx, %lu\n", session, unit );
++    return check_session( session, WINBIO_E_INVALID_UNIT );
++}
++
++/***********************************************************************
++ *           WinBioMonitorPresence  (winbio.@)
++ */
++HRESULT WINAPI WinBioMonitorPresence( WINBIO_SESSION_HANDLE session, WINBIO_UNIT_ID unit )
++{
++    TRACE( "%#lx, %lu\n", session, unit );
++    return check_session( session, WINBIO_E_INVALID_UNIT );
++}
++
++/***********************************************************************
++ *           WinBioControlUnit  (winbio.@)
++ */
++HRESULT WINAPI WinBioControlUnit( WINBIO_SESSION_HANDLE session, WINBIO_UNIT_ID unit, WINBIO_COMPONENT component,
++                                  ULONG code, UCHAR *send, SIZE_T send_size, UCHAR *receive, SIZE_T receive_size,
++                                  SIZE_T *received, ULONG *status )
++{
++    TRACE( "%#lx, %lu, %lu, %#lx, %p, %Iu, %p, %Iu, %p, %p\n", session, unit, component, code, send, send_size, receive, receive_size, received, status );
++    return check_session( session, WINBIO_E_INVALID_UNIT );
++}
++
++/***********************************************************************
++ *           WinBioControlUnitPrivileged  (winbio.@)
++ */
++HRESULT WINAPI WinBioControlUnitPrivileged( WINBIO_SESSION_HANDLE session, WINBIO_UNIT_ID unit,
++                                            WINBIO_COMPONENT component, ULONG code, UCHAR *send, SIZE_T send_size,
++                                            UCHAR *receive, SIZE_T receive_size, SIZE_T *received, ULONG *status )
++{
++    TRACE( "%#lx, %lu, %lu, %#lx, %p, %Iu, %p, %Iu, %p, %p\n", session, unit, component, code, send, send_size, receive, receive_size, received, status );
++    return check_session( session, WINBIO_E_INVALID_UNIT );
++}
++
++/***********************************************************************
++ *           WinBioGetProperty  (winbio.@)
++ */
++HRESULT WINAPI WinBioGetProperty( WINBIO_SESSION_HANDLE session, WINBIO_PROPERTY_TYPE type, WINBIO_PROPERTY_ID id,
++                                  WINBIO_UNIT_ID unit, WINBIO_IDENTITY *identity, WINBIO_BIOMETRIC_SUBTYPE factor,
++                                  void **buffer, SIZE_T *size )
++{
++    TRACE( "%#lx, %lu, %lu, %lu, %p, %u, %p, %p\n", session, type, id, unit, identity, factor, buffer, size );
++    if (!buffer || !size) return E_POINTER;
++    *buffer = NULL;
++    *size = 0;
++    return check_session( session, unit ? WINBIO_E_INVALID_UNIT : WINBIO_E_UNSUPPORTED_PROPERTY );
++}
++
++/***********************************************************************
++ *           WinBioSetProperty  (winbio.@)
++ */
++HRESULT WINAPI WinBioSetProperty( WINBIO_SESSION_HANDLE session, WINBIO_PROPERTY_TYPE type, WINBIO_PROPERTY_ID id,
++                                  WINBIO_UNIT_ID unit, WINBIO_IDENTITY *identity, WINBIO_BIOMETRIC_SUBTYPE factor,
++                                  void *buffer, SIZE_T size )
++{
++    TRACE( "%#lx, %lu, %lu, %lu, %p, %u, %p, %Iu\n", session, type, id, unit, identity, factor, buffer, size );
++    if (!buffer) return E_POINTER;
++    return check_session( session, unit ? WINBIO_E_INVALID_UNIT : WINBIO_E_UNSUPPORTED_PROPERTY );
++}
++
++/***********************************************************************
++ *           WinBioRegisterEventMonitor  (winbio.@)
++ */
++HRESULT WINAPI WinBioRegisterEventMonitor( WINBIO_SESSION_HANDLE session, WINBIO_EVENT_TYPE mask,
++                                           PWINBIO_EVENT_CALLBACK callback, void *context )
++{
++    TRACE( "%#lx, %#lx, %p, %p\n", session, mask, callback, context );
++    if (!callback) return E_POINTER;
++    return check_session( session, S_OK );
++}
++
++/***********************************************************************
++ *           WinBioUnregisterEventMonitor  (winbio.@)
++ */
++HRESULT WINAPI WinBioUnregisterEventMonitor( WINBIO_SESSION_HANDLE session )
++{
++    TRACE( "%#lx\n", session );
++    return check_session( session, S_OK );
++}
++
++/***********************************************************************
++ *           WinBioLogonIdentifiedUser  (winbio.@)
++ */
++HRESULT WINAPI WinBioLogonIdentifiedUser( WINBIO_SESSION_HANDLE session )
++{
++    TRACE( "%#lx\n", session );
++    return check_session( session, WINBIO_E_INVALID_OPERATION );
++}
++
++/***********************************************************************
++ *           WinBioAcquireFocus  (winbio.@)
++ */
++HRESULT WINAPI WinBioAcquireFocus(void)
++{
++    TRACE( "\n" );
++    return E_ACCESSDENIED;  /* only the system may do this */
++}
++
++/***********************************************************************
++ *           WinBioReleaseFocus  (winbio.@)
++ */
++HRESULT WINAPI WinBioReleaseFocus(void)
++{
++    TRACE( "\n" );
++    return E_ACCESSDENIED;  /* only the system may do this */
++}
++
++/***********************************************************************
++ *           WinBioGetEnrolledFactors  (winbio.@)
++ */
++HRESULT WINAPI WinBioGetEnrolledFactors( WINBIO_IDENTITY *owner, WINBIO_BIOMETRIC_TYPE *factors )
++{
++    TRACE( "%p, %p\n", owner, factors );
++    if (!owner || !factors) return E_POINTER;
++    *factors = 0;
++    if (owner->Type != WINBIO_ID_TYPE_SID && owner->Type != WINBIO_ID_TYPE_WILDCARD) return E_INVALIDARG;
++    return S_OK;
++}
++
++/***********************************************************************
++ *           WinBioGetCredentialState  (winbio.@)
++ */
++HRESULT WINAPI WinBioGetCredentialState( WINBIO_IDENTITY identity, WINBIO_CREDENTIAL_TYPE type,
++                                         WINBIO_CREDENTIAL_STATE *state )
++{
++    TRACE( "%lu, %d, %p\n", identity.Type, type, state );
++    if (!state) return E_POINTER;
++    *state = WINBIO_CREDENTIAL_NOT_SET;
++    return S_OK;
++}
++
++/***********************************************************************
++ *           WinBioSetCredential  (winbio.@)
++ */
++HRESULT WINAPI WinBioSetCredential( WINBIO_CREDENTIAL_TYPE type, UCHAR *credential, SIZE_T size,
++                                    WINBIO_CREDENTIAL_FORMAT format )
++{
++    TRACE( "%d, %p, %Iu, %d\n", type, credential, size, format );
++    if (!credential) return E_POINTER;
++    return WINBIO_E_UNKNOWN_ID;  /* the user hasn't enrolled anything */
++}
++
++/***********************************************************************
++ *           WinBioRemoveCredential  (winbio.@)
++ */
++HRESULT WINAPI WinBioRemoveCredential( WINBIO_IDENTITY identity, WINBIO_CREDENTIAL_TYPE type )
++{
++    TRACE( "%lu, %d\n", identity.Type, type );
++    return WINBIO_E_CRED_PROV_NO_CREDENTIAL;
++}
++
++/***********************************************************************
++ *           WinBioRemoveAllCredentials  (winbio.@)
++ */
++HRESULT WINAPI WinBioRemoveAllCredentials(void)
++{
++    TRACE( "\n" );
++    return S_OK;
++}
++
++/***********************************************************************
++ *           WinBioRemoveAllDomainCredentials  (winbio.@)
++ */
++HRESULT WINAPI WinBioRemoveAllDomainCredentials(void)
++{
++    TRACE( "\n" );
++    return S_OK;
++}
++
++/***********************************************************************
++ *           WinBioGetEnabledSetting  (winbio.@)
++ */
++void WINAPI WinBioGetEnabledSetting( BOOLEAN *value, WINBIO_SETTING_SOURCE *source )
++{
++    TRACE( "%p, %p\n", value, source );
++    *value = TRUE;
++    *source = WINBIO_SETTING_SOURCE_DEFAULT;
++}
++
++/***********************************************************************
++ *           WinBioGetLogonSetting  (winbio.@)
++ */
++void WINAPI WinBioGetLogonSetting( BOOLEAN *value, WINBIO_SETTING_SOURCE *source )
++{
++    TRACE( "%p, %p\n", value, source );
++    *value = FALSE;
++    *source = WINBIO_SETTING_SOURCE_DEFAULT;
++}
++
++/***********************************************************************
++ *           WinBioGetDomainLogonSetting  (winbio.@)
++ */
++void WINAPI WinBioGetDomainLogonSetting( BOOLEAN *value, WINBIO_SETTING_SOURCE *source )
++{
++    TRACE( "%p, %p\n", value, source );
++    *value = FALSE;
++    *source = WINBIO_SETTING_SOURCE_DEFAULT;
++}
++
++/***********************************************************************
++ *           WinBioFree  (winbio.@)
++ */
++HRESULT WINAPI WinBioFree( void *ptr )
++{
++    TRACE( "%p\n", ptr );
++    if (!ptr) return E_POINTER;
++    free( ptr );
++    return S_OK;
++}
++
++/***********************************************************************
++ *           WinBioAsyncOpenFramework  (winbio.@)
++ */
++HRESULT WINAPI WinBioAsyncOpenFramework( WINBIO_ASYNC_NOTIFICATION_METHOD method, HWND hwnd, UINT msg,
++                                         PWINBIO_ASYNC_COMPLETION_CALLBACK callback, void *user, BOOL async,
++                                         WINBIO_FRAMEWORK_HANDLE *handle )
++{
++    TRACE( "%d, %p, %#x, %p, %p, %d, %p\n", method, hwnd, msg, callback, user, async, handle );
++    if (!handle) return E_POINTER;
++    *handle = 0;
++    if (method != WINBIO_ASYNC_NOTIFY_CALLBACK && method != WINBIO_ASYNC_NOTIFY_MESSAGE) return E_INVALIDARG;
++    if (method == WINBIO_ASYNC_NOTIFY_CALLBACK && !callback) return E_POINTER;
++    if (method == WINBIO_ASYNC_NOTIFY_MESSAGE && (!hwnd || hwnd == HWND_BROADCAST || !msg)) return E_INVALIDARG;
++    FIXME( "asynchronous sessions aren't supported\n" );
++    return E_NOTIMPL;
++}
++
++/***********************************************************************
++ *           WinBioAsyncOpenSession  (winbio.@)
++ */
++HRESULT WINAPI WinBioAsyncOpenSession( WINBIO_BIOMETRIC_TYPE factor, WINBIO_POOL_TYPE pool,
++                                       WINBIO_SESSION_FLAGS flags, WINBIO_UNIT_ID *units, SIZE_T count,
++                                       GUID *database, WINBIO_ASYNC_NOTIFICATION_METHOD method, HWND hwnd, UINT msg,
++                                       PWINBIO_ASYNC_COMPLETION_CALLBACK callback, void *user, BOOL async,
++                                       WINBIO_SESSION_HANDLE *handle )
++{
++    TRACE( "%#lx, %lu, %#lx, %p, %Iu, %s, %d, %p, %#x, %p, %p, %d, %p\n", factor, pool, flags, units, count,
++           debugstr_guid(database), method, hwnd, msg, callback, user, async, handle );
++    if (!handle) return E_POINTER;
++    *handle = 0;
++    if (method != WINBIO_ASYNC_NOTIFY_CALLBACK && method != WINBIO_ASYNC_NOTIFY_MESSAGE) return E_INVALIDARG;
++    if (method == WINBIO_ASYNC_NOTIFY_CALLBACK && !callback) return E_POINTER;
++    if (method == WINBIO_ASYNC_NOTIFY_MESSAGE && (!hwnd || hwnd == HWND_BROADCAST || !msg)) return E_INVALIDARG;
++    FIXME( "asynchronous sessions aren't supported\n" );
++    return E_NOTIMPL;
++}
++
++/***********************************************************************
++ *           WinBioCloseFramework  (winbio.@)
++ */
++HRESULT WINAPI WinBioCloseFramework( WINBIO_FRAMEWORK_HANDLE handle )
++{
++    TRACE( "%#lx\n", handle );
++    return E_HANDLE;
++}
++
++/***********************************************************************
++ *           WinBioAsyncEnumBiometricUnits  (winbio.@)
++ */
++HRESULT WINAPI WinBioAsyncEnumBiometricUnits( WINBIO_FRAMEWORK_HANDLE handle, WINBIO_BIOMETRIC_TYPE type )
++{
++    TRACE( "%#lx, %#lx\n", handle, type );
++    return E_HANDLE;
++}
++
++/***********************************************************************
++ *           WinBioAsyncEnumDatabases  (winbio.@)
++ */
++HRESULT WINAPI WinBioAsyncEnumDatabases( WINBIO_FRAMEWORK_HANDLE handle, WINBIO_BIOMETRIC_TYPE type )
++{
++    TRACE( "%#lx, %#lx\n", handle, type );
++    return E_HANDLE;
++}
++
++/***********************************************************************
++ *           WinBioAsyncEnumServiceProviders  (winbio.@)
++ */
++HRESULT WINAPI WinBioAsyncEnumServiceProviders( WINBIO_FRAMEWORK_HANDLE handle, WINBIO_BIOMETRIC_TYPE type )
++{
++    TRACE( "%#lx, %#lx\n", handle, type );
++    return E_HANDLE;
++}
++
++/***********************************************************************
++ *           WinBioAsyncMonitorFrameworkChanges  (winbio.@)
++ */
++HRESULT WINAPI WinBioAsyncMonitorFrameworkChanges( WINBIO_FRAMEWORK_HANDLE handle, ULONG type )
++{
++    TRACE( "%#lx, %#lx\n", handle, type );
++    return E_HANDLE;
++}
+diff --git a/dlls/winbio/tests/Makefile.in b/dlls/winbio/tests/Makefile.in
+new file mode 100644
+index 00000000..1bb179d7
+--- /dev/null
++++ b/dlls/winbio/tests/Makefile.in
+@@ -0,0 +1,5 @@
++TESTDLL   = winbio.dll
++IMPORTS   = winbio
++
++SOURCES = \
++	winbio.c
+diff --git a/dlls/winbio/tests/winbio.c b/dlls/winbio/tests/winbio.c
+new file mode 100644
+index 00000000..3b172e1f
+--- /dev/null
++++ b/dlls/winbio/tests/winbio.c
+@@ -0,0 +1,156 @@
++/*
++ * Tests of the Windows Biometric Framework
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winuser.h"
++#include "winbio.h"
++#include "wine/test.h"
++
++static void CALLBACK async_callback( PWINBIO_ASYNC_RESULT result )
++{
++}
++
++static void CALLBACK locate_callback( void *context, HRESULT hr, WINBIO_UNIT_ID unit )
++{
++}
++
++/* the checks are for computers without sensors */
++START_TEST(winbio)
++{
++    WINBIO_SESSION_HANDLE session, session2;
++    WINBIO_FRAMEWORK_HANDLE framework;
++    WINBIO_STORAGE_SCHEMA *databases;
++    WINBIO_CREDENTIAL_STATE state;
++    WINBIO_BSP_SCHEMA *providers;
++    WINBIO_BIOMETRIC_TYPE factors;
++    WINBIO_SETTING_SOURCE source;
++    WINBIO_REJECT_DETAIL detail;
++    WINBIO_UNIT_SCHEMA *units;
++    WINBIO_IDENTITY identity;
++    BOOLEAN value;
++    WINBIO_UNIT_ID unit;
++    SIZE_T count, size;
++    UCHAR factor;
++    void *buffer;
++    HRESULT hr;
++
++    units = (void *)0xdeadbeef;
++    count = 0xdeadbeef;
++    hr = WinBioEnumBiometricUnits( WINBIO_TYPE_FINGERPRINT, &units, &count );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    if (hr != S_OK || count)
++    {
++        skip( "there are sensors\n" );
++        if (hr == S_OK) WinBioFree( units );
++        return;
++    }
++    ok( !units, "got %p\n", units );
++    hr = WinBioEnumBiometricUnits( WINBIO_TYPE_FINGERPRINT, NULL, &count );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++    hr = WinBioEnumBiometricUnits( WINBIO_TYPE_FINGERPRINT, &units, NULL );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++    hr = WinBioEnumBiometricUnits( 0x80000000, &units, &count );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++
++    hr = WinBioEnumDatabases( WINBIO_TYPE_FINGERPRINT, &databases, &count );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    if (databases) WinBioFree( databases );
++    hr = WinBioEnumServiceProviders( WINBIO_TYPE_FINGERPRINT, &providers, &count );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    if (providers) WinBioFree( providers );
++
++    session = 0xdeadbeef;
++    hr = WinBioOpenSession( WINBIO_TYPE_FINGERPRINT, WINBIO_POOL_SYSTEM, WINBIO_FLAG_DEFAULT, NULL, 0, NULL, &session );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( session && session != 0xdeadbeef, "got %#lx\n", session );
++    hr = WinBioOpenSession( WINBIO_TYPE_FINGERPRINT, WINBIO_POOL_SYSTEM, WINBIO_FLAG_DEFAULT, NULL, 0, NULL, &session2 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( session2 && session2 != session, "got %#lx and %#lx\n", session, session2 );
++    hr = WinBioOpenSession( WINBIO_TYPE_FINGERPRINT, WINBIO_POOL_SYSTEM, WINBIO_FLAG_DEFAULT, NULL, 0, NULL, NULL );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++
++    hr = WinBioLocateSensor( session, &unit );
++    ok( hr == WINBIO_E_SENSOR_UNAVAILABLE, "got %#lx\n", hr );
++    hr = WinBioLocateSensorWithCallback( session, locate_callback, NULL );
++    ok( hr == WINBIO_E_SENSOR_UNAVAILABLE, "got %#lx\n", hr );
++    hr = WinBioIdentify( session, &unit, &identity, &factor, &detail );
++    ok( hr == WINBIO_E_SENSOR_UNAVAILABLE, "got %#lx\n", hr );
++    hr = WinBioEnrollBegin( session, 1, 77 );
++    ok( hr == WINBIO_E_INVALID_UNIT, "got %#lx\n", hr );
++    hr = WinBioEnrollCapture( session, &detail );
++    ok( FAILED(hr), "got %#lx\n", hr );
++    hr = WinBioGetProperty( session, 1, 1, 77, NULL, 0, &buffer, &size );
++    ok( FAILED(hr), "got %#lx\n", hr );
++    hr = WinBioCancel( session );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = WinBioWait( session );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = WinBioCloseSession( session );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = WinBioCloseSession( session );
++    ok( hr == E_HANDLE, "got %#lx\n", hr );
++    hr = WinBioLocateSensor( session, &unit );
++    ok( hr == E_HANDLE, "got %#lx\n", hr );
++    hr = WinBioCancel( session2 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    hr = WinBioCloseSession( session2 );
++    ok( hr == S_OK, "got %#lx\n", hr );
++
++    memset( &identity, 0, sizeof(identity) );
++    identity.Type = WINBIO_ID_TYPE_WILDCARD;
++    factors = 0xdeadbeef;
++    hr = WinBioGetEnrolledFactors( &identity, &factors );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( !factors, "got %#lx\n", factors );
++    hr = WinBioGetEnrolledFactors( NULL, &factors );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++    identity.Type = WINBIO_ID_TYPE_GUID;
++    hr = WinBioGetEnrolledFactors( &identity, &factors );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++
++    /* the structure is passed by value */
++    identity.Type = WINBIO_ID_TYPE_SID;
++    identity.Value.AccountSid.Size = sizeof(SID);
++    state = 0xdeadbeef;
++    hr = WinBioGetCredentialState( identity, WINBIO_CREDENTIAL_PASSWORD, &state );
++    ok( hr == S_OK, "got %#lx\n", hr );
++    ok( state == WINBIO_CREDENTIAL_NOT_SET, "got %d\n", state );
++    hr = WinBioRemoveCredential( identity, WINBIO_CREDENTIAL_PASSWORD );
++    ok( hr == WINBIO_E_CRED_PROV_NO_CREDENTIAL, "got %#lx\n", hr );
++
++    source = 0xdeadbeef;
++    WinBioGetEnabledSetting( &value, &source );
++    ok( source <= WINBIO_SETTING_SOURCE_LOCAL, "got %#lx\n", source );
++    WinBioGetLogonSetting( &value, &source );
++    WinBioGetDomainLogonSetting( &value, &source );
++    hr = WinBioFree( NULL );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++
++    hr = WinBioAsyncOpenFramework( WINBIO_ASYNC_NOTIFY_CALLBACK, NULL, 0, NULL, NULL, FALSE, &framework );
++    ok( hr == E_POINTER, "got %#lx\n", hr );
++    hr = WinBioAsyncOpenFramework( WINBIO_ASYNC_NOTIFY_MESSAGE, NULL, 0, NULL, NULL, FALSE, &framework );
++    ok( hr == E_INVALIDARG, "got %#lx\n", hr );
++    hr = WinBioAsyncOpenFramework( WINBIO_ASYNC_NOTIFY_CALLBACK, NULL, 0, async_callback, NULL, FALSE, &framework );
++    todo_wine ok( hr == S_OK, "got %#lx\n", hr );
++    if (hr == S_OK) WinBioCloseFramework( framework );
++}
+diff --git a/dlls/winbio/winbio.spec b/dlls/winbio/winbio.spec
+index fd757e60..2848eff4 100644
+--- a/dlls/winbio/winbio.spec
++++ b/dlls/winbio/winbio.spec
+@@ -1,75 +1,80 @@
+ 1 stub WinBioNotifyPasswordChange
+ 2 stub _BioLogonIdentifiedUser
+ 
+-@ stub WinBioAcquireFocus
+-@ stub WinBioAsyncEnumBiometricUnits
+-@ stub WinBioAsyncEnumDatabases
+-@ stub WinBioAsyncEnumServiceProviders
+-@ stub WinBioAsyncMonitorFrameworkChanges
+-@ stub WinBioAsyncOpenFramework
+-@ stub WinBioAsyncOpenSession
+-@ stub WinBioCancel
+-@ stub WinBioCaptureSample
+-@ stub WinBioCaptureSampleWithCallback
+-@ stub WinBioCloseFramework
+-@ stub WinBioCloseSession
+-@ stub WinBioControlUnit
+-@ stub WinBioControlUnitPrivileged
+-@ stub WinBioDeleteTemplate
++@ stdcall WinBioAcquireFocus()
++@ stdcall WinBioAsyncEnumBiometricUnits(long long)
++@ stdcall WinBioAsyncEnumDatabases(long long)
++@ stdcall WinBioAsyncEnumServiceProviders(long long)
++@ stdcall WinBioAsyncMonitorFrameworkChanges(long long)
++@ stdcall WinBioAsyncOpenFramework(long long long ptr ptr long ptr)
++@ stdcall WinBioAsyncOpenSession(long long long ptr long ptr long long long ptr ptr long ptr)
++@ stdcall WinBioCancel(long)
++@ stdcall WinBioCaptureSample(long long long ptr ptr ptr ptr)
++@ stdcall WinBioCaptureSampleWithCallback(long long long ptr ptr)
++@ stdcall WinBioCloseFramework(long)
++@ stdcall WinBioCloseSession(long)
++@ stdcall WinBioControlUnit(long long long long ptr long ptr long ptr ptr)
++@ stdcall WinBioControlUnitPrivileged(long long long long ptr long ptr long ptr ptr)
++@ stdcall WinBioDeleteTemplate(long long ptr long)
+ @ stub WinBioDiscardTicket
+ @ stub WinBioEnrollAuthorize
+-@ stub WinBioEnrollBegin
+-@ stub WinBioEnrollCapture
+-@ stub WinBioEnrollCaptureWithCallback
+-@ stub WinBioEnrollCommit
+-@ stub WinBioEnrollDiscard
++@ stdcall WinBioEnrollBegin(long long long)
++@ stdcall WinBioEnrollCapture(long ptr)
++@ stdcall WinBioEnrollCaptureWithCallback(long ptr ptr)
++@ stdcall WinBioEnrollCommit(long ptr ptr)
++@ stdcall WinBioEnrollDiscard(long)
+ @ stub WinBioEnrollRevoke
+-@ stub WinBioEnrollSelect
+-@ stub WinBioEnumBiometricUnits
+-@ stub WinBioEnumDatabases
+-@ stub WinBioEnumEnrollments
+-@ stub WinBioEnumServiceProviders
+-@ stub WinBioFree
+-@ stub WinBioGetCredentialState
++@ stdcall WinBioEnrollSelect(long int64)
++@ stdcall WinBioEnumBiometricUnits(long ptr ptr)
++@ stdcall WinBioEnumDatabases(long ptr ptr)
++@ stdcall WinBioEnumEnrollments(long long ptr ptr ptr)
++@ stdcall WinBioEnumServiceProviders(long ptr ptr)
++@ stdcall WinBioFree(ptr)
++@ stdcall -arch=i386 WinBioGetCredentialState(long long long long long long long long long long long long long long long long long long long long ptr)
++@ stdcall -arch=!i386 WinBioGetCredentialState(ptr long ptr)
+ @ stub WinBioGetCredentialWithTicket
+-@ stub WinBioGetDomainLogonSetting
+-@ stub WinBioGetEnabledSetting
+-@ stub WinBioGetEnrolledFactors
++@ stdcall WinBioGetDomainLogonSetting(ptr ptr)
++@ stdcall WinBioGetEnabledSetting(ptr ptr)
++@ stdcall WinBioGetEnrolledFactors(ptr ptr)
+ @ stub WinBioGetGestureMetadata
+ @ stub WinBioGetLastBioUseTime
+-@ stub WinBioGetLogonSetting
++@ stdcall WinBioGetLogonSetting(ptr ptr)
+ @ stub WinBioGetPolicyProtectionSupport
+-@ stub WinBioGetProperty
++@ stdcall WinBioGetProperty(long long long long ptr long ptr ptr)
+ @ stub WinBioGetProtectionPolicy
+-@ stub WinBioIdentify
++@ stdcall WinBioIdentify(long ptr ptr ptr ptr)
+ @ stub WinBioIdentifyAndReleaseTicket
+-@ stub WinBioIdentifyWithCallback
+-@ stub WinBioLocateSensor
+-@ stub WinBioLocateSensorWithCallback
+-@ stub WinBioLockUnit
+-@ stub WinBioLogonIdentifiedUser
+-@ stub WinBioMonitorPresence
++@ stdcall WinBioIdentifyWithCallback(long ptr ptr)
++@ stdcall WinBioLocateSensor(long ptr)
++@ stdcall WinBioLocateSensorWithCallback(long ptr ptr)
++@ stdcall WinBioLockUnit(long long)
++@ stdcall WinBioLogonIdentifiedUser(long)
++@ stdcall WinBioMonitorPresence(long long)
+ @ stub WinBioNgcAuthorizeEnrollment
+ @ stub WinBioNgcCloseAuthorizationSession
+ @ stub WinBioNgcGetAuthorizationWithTicket
+ @ stub WinBioNgcOpenAuthorizationSession
+-@ stub WinBioOpenSession
++@ stdcall WinBioOpenSession(long long long ptr long ptr ptr)
+ @ stub WinBioProtectData
+ @ stub WinBioProtectDataWithPolicy
+-@ stub WinBioRegisterEventMonitor
++@ stdcall WinBioRegisterEventMonitor(long long ptr ptr)
+ @ stub WinBioRegisterServiceMonitor
+-@ stub WinBioReleaseFocus
+-@ stub WinBioRemoveAllCredentials
+-@ stub WinBioRemoveAllDomainCredentials
+-@ stub WinBioRemoveCredential
+-@ stub WinBioSetCredential
++@ stdcall WinBioReleaseFocus()
++@ stdcall WinBioRemoveAllCredentials()
++@ stdcall WinBioRemoveAllDomainCredentials()
++@ stdcall -arch=i386 WinBioRemoveCredential(long long long long long long long long long long long long long long long long long long long long)
++@ stdcall -arch=!i386 WinBioRemoveCredential(ptr long)
++@ stdcall WinBioSetCredential(long ptr long long)
+ @ stub WinBioSetMSACredential
+-@ stub WinBioSetProperty
+-@ stub WinBioUnlockUnit
++@ stdcall WinBioSetProperty(long long long long ptr long ptr long)
++@ stdcall WinBioUnlockUnit(long long)
+ @ stub WinBioUnprotectData
+-@ stub WinBioUnregisterEventMonitor
++@ stdcall WinBioUnregisterEventMonitor(long)
+ @ stub WinBioUnregisterServiceMonitor
+-@ stub WinBioVerify
++@ stdcall WinBioVerify(long ptr long ptr ptr ptr)
+ @ stub WinBioVerifyAndReleaseTicket
+-@ stub WinBioVerifyWithCallback
+-@ stub WinBioWait
++@ stdcall WinBioVerifyWithCallback(long ptr long ptr ptr)
++@ stdcall WinBioWait(long)
++
++@ stdcall WinBioImproveBegin(long long)
++@ stdcall WinBioImproveEnd(long)
+diff --git a/include/Makefile.in b/include/Makefile.in
+index ac8bee77..56a749ba 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -933,6 +933,7 @@ SOURCES = \
+ 	winapifamily.h \
+ 	winbase.h \
+ 	winber.h \
++	winbio.h \
+ 	wincodec.idl \
+ 	wincodecsdk.idl \
+ 	wincon.h \
+diff --git a/include/winbio.h b/include/winbio.h
+new file mode 100644
+index 00000000..84a20382
+--- /dev/null
++++ b/include/winbio.h
+@@ -0,0 +1,326 @@
++/*
++ * Windows Biometric Framework
++ *
++ * Copyright 2026 the LSW authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINBIO_H
++#define __WINE_WINBIO_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define WINBIO_API WINAPI
++
++typedef ULONG WINBIO_SESSION_HANDLE, *PWINBIO_SESSION_HANDLE;
++typedef ULONG WINBIO_FRAMEWORK_HANDLE, *PWINBIO_FRAMEWORK_HANDLE;
++typedef ULONG WINBIO_UNIT_ID, *PWINBIO_UNIT_ID;
++typedef ULONG WINBIO_BIOMETRIC_TYPE, *PWINBIO_BIOMETRIC_TYPE;
++typedef ULONG WINBIO_BIOMETRIC_SENSOR_SUBTYPE;
++typedef UCHAR WINBIO_BIOMETRIC_SUBTYPE, *PWINBIO_BIOMETRIC_SUBTYPE;
++typedef ULONG WINBIO_CAPABILITIES;
++typedef ULONG WINBIO_POOL_TYPE;
++typedef ULONG WINBIO_SESSION_FLAGS;
++typedef ULONG WINBIO_REJECT_DETAIL, *PWINBIO_REJECT_DETAIL;
++typedef UCHAR WINBIO_BIR_PURPOSE;
++typedef UCHAR WINBIO_BIR_DATA_FLAGS;
++typedef ULONG WINBIO_COMPONENT;
++typedef ULONG WINBIO_PROPERTY_TYPE;
++typedef ULONG WINBIO_PROPERTY_ID;
++typedef ULONG WINBIO_EVENT_TYPE;
++typedef ULONG WINBIO_SETTING_SOURCE, *PWINBIO_SETTING_SOURCE;
++typedef WCHAR WINBIO_STRING[256];
++
++/* the values are those of the Common Biometric Exchange Formats Framework */
++#define WINBIO_STANDARD_TYPE_MASK 0x00ffffff
++#define WINBIO_TYPE_MULTIPLE      0x00000001
++#define WINBIO_TYPE_FACIAL_FEATURES 0x00000002
++#define WINBIO_TYPE_VOICE         0x00000004
++#define WINBIO_TYPE_FINGERPRINT   0x00000008
++#define WINBIO_TYPE_IRIS          0x00000010
++
++#define WINBIO_POOL_SYSTEM  1
++#define WINBIO_POOL_PRIVATE 2
++
++#define WINBIO_FLAG_DEFAULT 0
++
++#define WINBIO_ID_TYPE_NULL     0
++#define WINBIO_ID_TYPE_WILDCARD 1
++#define WINBIO_ID_TYPE_GUID     2
++#define WINBIO_ID_TYPE_SID      3
++
++#define WINBIO_SETTING_SOURCE_INVALID 0
++#define WINBIO_SETTING_SOURCE_DEFAULT 1
++#define WINBIO_SETTING_SOURCE_POLICY  2
++#define WINBIO_SETTING_SOURCE_LOCAL   3
++
++typedef enum _WINBIO_CREDENTIAL_TYPE
++{
++    WINBIO_CREDENTIAL_PASSWORD = 1,
++    WINBIO_CREDENTIAL_ALL      = -1
++} WINBIO_CREDENTIAL_TYPE;
++
++typedef enum _WINBIO_CREDENTIAL_FORMAT
++{
++    WINBIO_PASSWORD_GENERIC   = 1,
++    WINBIO_PASSWORD_PACKED    = 2,
++    WINBIO_PASSWORD_PROTECTED = 3
++} WINBIO_CREDENTIAL_FORMAT;
++
++typedef enum _WINBIO_CREDENTIAL_STATE
++{
++    WINBIO_CREDENTIAL_NOT_SET = 1,
++    WINBIO_CREDENTIAL_SET     = 2
++} WINBIO_CREDENTIAL_STATE, *PWINBIO_CREDENTIAL_STATE;
++
++typedef enum _WINBIO_ASYNC_NOTIFICATION_METHOD
++{
++    WINBIO_ASYNC_NOTIFY_NONE,
++    WINBIO_ASYNC_NOTIFY_CALLBACK,
++    WINBIO_ASYNC_NOTIFY_MESSAGE,
++    WINBIO_ASYNC_NOTIFY_MAXIMUM_VALUE
++} WINBIO_ASYNC_NOTIFICATION_METHOD;
++
++typedef struct _WINBIO_VERSION
++{
++    DWORD MajorVersion;
++    DWORD MinorVersion;
++} WINBIO_VERSION;
++
++typedef struct _WINBIO_IDENTITY
++{
++    ULONG Type;
++    union
++    {
++        ULONG Null;
++        ULONG Wildcard;
++        GUID  TemplateGuid;
++        struct
++        {
++            ULONG Size;
++            UCHAR Data[68];
++        } AccountSid;
++        UCHAR SecureId[32];
++    } Value;
++} WINBIO_IDENTITY, *PWINBIO_IDENTITY;
++
++typedef struct _WINBIO_UNIT_SCHEMA
++{
++    WINBIO_UNIT_ID                  UnitId;
++    WINBIO_POOL_TYPE                PoolType;
++    WINBIO_BIOMETRIC_TYPE           BiometricFactor;
++    WINBIO_BIOMETRIC_SENSOR_SUBTYPE SensorSubType;
++    WINBIO_CAPABILITIES             Capabilities;
++    WINBIO_STRING                   DeviceInstanceId;
++    WINBIO_STRING                   Description;
++    WINBIO_STRING                   Manufacturer;
++    WINBIO_STRING                   Model;
++    WINBIO_STRING                   SerialNumber;
++    WINBIO_VERSION                  FirmwareVersion;
++} WINBIO_UNIT_SCHEMA, *PWINBIO_UNIT_SCHEMA;
++
++typedef struct _WINBIO_BSP_SCHEMA
++{
++    WINBIO_BIOMETRIC_TYPE BiometricFactor;
++    GUID                  BspId;
++    WINBIO_STRING         Description;
++    WINBIO_STRING         Vendor;
++    WINBIO_VERSION        Version;
++} WINBIO_BSP_SCHEMA, *PWINBIO_BSP_SCHEMA;
++
++typedef struct _WINBIO_STORAGE_SCHEMA
++{
++    WINBIO_BIOMETRIC_TYPE BiometricFactor;
++    GUID                  DatabaseId;
++    GUID                  DataFormat;
++    ULONG                 Attributes;
++    WINBIO_STRING         FilePath;
++    WINBIO_STRING         ConnectionString;
++} WINBIO_STORAGE_SCHEMA, *PWINBIO_STORAGE_SCHEMA;
++
++typedef struct _WINBIO_BIR *PWINBIO_BIR;
++typedef struct _WINBIO_EVENT *PWINBIO_EVENT;
++typedef struct _WINBIO_ASYNC_RESULT *PWINBIO_ASYNC_RESULT;
++
++typedef void (CALLBACK *PWINBIO_ASYNC_COMPLETION_CALLBACK)(PWINBIO_ASYNC_RESULT);
++typedef void (CALLBACK *PWINBIO_VERIFY_CALLBACK)(void*,HRESULT,WINBIO_UNIT_ID,BOOLEAN,WINBIO_REJECT_DETAIL);
++typedef void (CALLBACK *PWINBIO_IDENTIFY_CALLBACK)(void*,HRESULT,WINBIO_UNIT_ID,WINBIO_IDENTITY*,WINBIO_BIOMETRIC_SUBTYPE,
++                                                   WINBIO_REJECT_DETAIL);
++typedef void (CALLBACK *PWINBIO_LOCATE_SENSOR_CALLBACK)(void*,HRESULT,WINBIO_UNIT_ID);
++typedef void (CALLBACK *PWINBIO_ENROLL_CAPTURE_CALLBACK)(void*,HRESULT,WINBIO_REJECT_DETAIL);
++typedef void (CALLBACK *PWINBIO_EVENT_CALLBACK)(void*,HRESULT,PWINBIO_EVENT);
++typedef void (CALLBACK *PWINBIO_CAPTURE_CALLBACK)(void*,HRESULT,WINBIO_UNIT_ID,PWINBIO_BIR,SIZE_T,WINBIO_REJECT_DETAIL);
++
++#define WINBIO_E_UNSUPPORTED_FACTOR                      _HRESULT_TYPEDEF_(0x80098001)
++#define WINBIO_E_INVALID_UNIT                            _HRESULT_TYPEDEF_(0x80098002)
++#define WINBIO_E_UNKNOWN_ID                              _HRESULT_TYPEDEF_(0x80098003)
++#define WINBIO_E_CANCELED                                _HRESULT_TYPEDEF_(0x80098004)
++#define WINBIO_E_NO_MATCH                                _HRESULT_TYPEDEF_(0x80098005)
++#define WINBIO_E_CAPTURE_ABORTED                         _HRESULT_TYPEDEF_(0x80098006)
++#define WINBIO_E_ENROLLMENT_IN_PROGRESS                  _HRESULT_TYPEDEF_(0x80098007)
++#define WINBIO_E_BAD_CAPTURE                             _HRESULT_TYPEDEF_(0x80098008)
++#define WINBIO_E_INVALID_CONTROL_CODE                    _HRESULT_TYPEDEF_(0x80098009)
++#define WINBIO_E_DATA_COLLECTION_IN_PROGRESS             _HRESULT_TYPEDEF_(0x8009800B)
++#define WINBIO_E_UNSUPPORTED_DATA_FORMAT                 _HRESULT_TYPEDEF_(0x8009800C)
++#define WINBIO_E_UNSUPPORTED_DATA_TYPE                   _HRESULT_TYPEDEF_(0x8009800D)
++#define WINBIO_E_UNSUPPORTED_PURPOSE                     _HRESULT_TYPEDEF_(0x8009800E)
++#define WINBIO_E_INVALID_DEVICE_STATE                    _HRESULT_TYPEDEF_(0x8009800F)
++#define WINBIO_E_DEVICE_BUSY                             _HRESULT_TYPEDEF_(0x80098010)
++#define WINBIO_E_DATABASE_CANT_CREATE                    _HRESULT_TYPEDEF_(0x80098011)
++#define WINBIO_E_DATABASE_CANT_OPEN                      _HRESULT_TYPEDEF_(0x80098012)
++#define WINBIO_E_DATABASE_CANT_CLOSE                     _HRESULT_TYPEDEF_(0x80098013)
++#define WINBIO_E_DATABASE_CANT_ERASE                     _HRESULT_TYPEDEF_(0x80098014)
++#define WINBIO_E_DATABASE_CANT_FIND                      _HRESULT_TYPEDEF_(0x80098015)
++#define WINBIO_E_DATABASE_ALREADY_EXISTS                 _HRESULT_TYPEDEF_(0x80098016)
++#define WINBIO_E_DATABASE_FULL                           _HRESULT_TYPEDEF_(0x80098018)
++#define WINBIO_E_DATABASE_LOCKED                         _HRESULT_TYPEDEF_(0x80098019)
++#define WINBIO_E_DATABASE_CORRUPTED                      _HRESULT_TYPEDEF_(0x8009801A)
++#define WINBIO_E_DATABASE_NO_SUCH_RECORD                 _HRESULT_TYPEDEF_(0x8009801B)
++#define WINBIO_E_DUPLICATE_ENROLLMENT                    _HRESULT_TYPEDEF_(0x8009801C)
++#define WINBIO_E_DATABASE_READ_ERROR                     _HRESULT_TYPEDEF_(0x8009801D)
++#define WINBIO_E_DATABASE_WRITE_ERROR                    _HRESULT_TYPEDEF_(0x8009801E)
++#define WINBIO_E_DATABASE_NO_RESULTS                     _HRESULT_TYPEDEF_(0x8009801F)
++#define WINBIO_E_DATABASE_NO_MORE_RECORDS                _HRESULT_TYPEDEF_(0x80098020)
++#define WINBIO_E_DATABASE_EOF                            _HRESULT_TYPEDEF_(0x80098021)
++#define WINBIO_E_DATABASE_BAD_INDEX_VECTOR               _HRESULT_TYPEDEF_(0x80098022)
++#define WINBIO_E_INCORRECT_BSP                           _HRESULT_TYPEDEF_(0x80098024)
++#define WINBIO_E_INCORRECT_SENSOR_POOL                   _HRESULT_TYPEDEF_(0x80098025)
++#define WINBIO_E_NO_CAPTURE_DATA                         _HRESULT_TYPEDEF_(0x80098026)
++#define WINBIO_E_INVALID_SENSOR_MODE                     _HRESULT_TYPEDEF_(0x80098027)
++#define WINBIO_E_LOCK_VIOLATION                          _HRESULT_TYPEDEF_(0x8009802A)
++#define WINBIO_E_DUPLICATE_TEMPLATE                      _HRESULT_TYPEDEF_(0x8009802B)
++#define WINBIO_E_INVALID_OPERATION                       _HRESULT_TYPEDEF_(0x8009802C)
++#define WINBIO_E_SESSION_BUSY                            _HRESULT_TYPEDEF_(0x8009802D)
++#define WINBIO_E_CRED_PROV_DISABLED                      _HRESULT_TYPEDEF_(0x80098030)
++#define WINBIO_E_CRED_PROV_NO_CREDENTIAL                 _HRESULT_TYPEDEF_(0x80098031)
++#define WINBIO_E_DISABLED                                _HRESULT_TYPEDEF_(0x80098032)
++#define WINBIO_E_CONFIGURATION_FAILURE                   _HRESULT_TYPEDEF_(0x80098033)
++#define WINBIO_E_SENSOR_UNAVAILABLE                      _HRESULT_TYPEDEF_(0x80098034)
++#define WINBIO_E_SAS_ENABLED                             _HRESULT_TYPEDEF_(0x80098035)
++#define WINBIO_E_DEVICE_FAILURE                          _HRESULT_TYPEDEF_(0x80098036)
++#define WINBIO_E_FAST_USER_SWITCH_DISABLED               _HRESULT_TYPEDEF_(0x80098037)
++#define WINBIO_E_NOT_ACTIVE_CONSOLE                      _HRESULT_TYPEDEF_(0x80098038)
++#define WINBIO_E_EVENT_MONITOR_ACTIVE                    _HRESULT_TYPEDEF_(0x80098039)
++#define WINBIO_E_INVALID_PROPERTY_TYPE                   _HRESULT_TYPEDEF_(0x8009803A)
++#define WINBIO_E_INVALID_PROPERTY_ID                     _HRESULT_TYPEDEF_(0x8009803B)
++#define WINBIO_E_UNSUPPORTED_PROPERTY                    _HRESULT_TYPEDEF_(0x8009803C)
++#define WINBIO_E_ADAPTER_INTEGRITY_FAILURE               _HRESULT_TYPEDEF_(0x8009803D)
++#define WINBIO_E_INCORRECT_SESSION_TYPE                  _HRESULT_TYPEDEF_(0x8009803E)
++#define WINBIO_E_SESSION_HANDLE_CLOSED                   _HRESULT_TYPEDEF_(0x8009803F)
++#define WINBIO_E_DEADLOCK_DETECTED                       _HRESULT_TYPEDEF_(0x80098040)
++#define WINBIO_E_NO_PREBOOT_IDENTITY                     _HRESULT_TYPEDEF_(0x80098041)
++#define WINBIO_E_MAX_ERROR_COUNT_EXCEEDED                _HRESULT_TYPEDEF_(0x80098042)
++#define WINBIO_E_AUTO_LOGON_DISABLED                     _HRESULT_TYPEDEF_(0x80098043)
++#define WINBIO_E_INVALID_TICKET                          _HRESULT_TYPEDEF_(0x80098044)
++#define WINBIO_E_TICKET_QUOTA_EXCEEDED                   _HRESULT_TYPEDEF_(0x80098045)
++#define WINBIO_E_DATA_PROTECTION_FAILURE                 _HRESULT_TYPEDEF_(0x80098046)
++#define WINBIO_E_CRED_PROV_SECURITY_LOCKOUT              _HRESULT_TYPEDEF_(0x80098047)
++#define WINBIO_E_UNSUPPORTED_POOL_TYPE                   _HRESULT_TYPEDEF_(0x80098048)
++#define WINBIO_E_SELECTION_REQUIRED                      _HRESULT_TYPEDEF_(0x80098049)
++#define WINBIO_E_PRESENCE_MONITOR_ACTIVE                 _HRESULT_TYPEDEF_(0x8009804A)
++#define WINBIO_E_INVALID_SUBFACTOR                       _HRESULT_TYPEDEF_(0x8009804B)
++#define WINBIO_E_INVALID_CALIBRATION_FORMAT_ARRAY        _HRESULT_TYPEDEF_(0x8009804C)
++#define WINBIO_E_NO_SUPPORTED_CALIBRATION_FORMAT         _HRESULT_TYPEDEF_(0x8009804D)
++#define WINBIO_E_UNSUPPORTED_SENSOR_CALIBRATION_FORMAT   _HRESULT_TYPEDEF_(0x8009804E)
++#define WINBIO_E_CALIBRATION_BUFFER_TOO_SMALL            _HRESULT_TYPEDEF_(0x8009804F)
++#define WINBIO_E_CALIBRATION_BUFFER_TOO_LARGE            _HRESULT_TYPEDEF_(0x80098050)
++#define WINBIO_E_CALIBRATION_BUFFER_INVALID              _HRESULT_TYPEDEF_(0x80098051)
++#define WINBIO_E_INVALID_KEY_IDENTIFIER                  _HRESULT_TYPEDEF_(0x80098052)
++#define WINBIO_E_KEY_CREATION_FAILED                     _HRESULT_TYPEDEF_(0x80098053)
++#define WINBIO_E_KEY_IDENTIFIER_BUFFER_TOO_SMALL         _HRESULT_TYPEDEF_(0x80098054)
++#define WINBIO_E_PROPERTY_UNAVAILABLE                    _HRESULT_TYPEDEF_(0x80098055)
++#define WINBIO_E_POLICY_PROTECTION_UNAVAILABLE           _HRESULT_TYPEDEF_(0x80098056)
++#define WINBIO_E_INSECURE_SENSOR                         _HRESULT_TYPEDEF_(0x80098057)
++#define WINBIO_E_INVALID_BUFFER_ID                       _HRESULT_TYPEDEF_(0x80098058)
++#define WINBIO_E_INVALID_BUFFER                          _HRESULT_TYPEDEF_(0x80098059)
++#define WINBIO_E_TRUSTLET_INTEGRITY_FAIL                 _HRESULT_TYPEDEF_(0x8009805A)
++#define WINBIO_E_ENROLLMENT_CANCELED_BY_SUSPEND          _HRESULT_TYPEDEF_(0x8009805B)
++
++HRESULT WINAPI WinBioAcquireFocus(void);
++HRESULT WINAPI WinBioAsyncEnumBiometricUnits(WINBIO_FRAMEWORK_HANDLE,WINBIO_BIOMETRIC_TYPE);
++HRESULT WINAPI WinBioAsyncEnumDatabases(WINBIO_FRAMEWORK_HANDLE,WINBIO_BIOMETRIC_TYPE);
++HRESULT WINAPI WinBioAsyncEnumServiceProviders(WINBIO_FRAMEWORK_HANDLE,WINBIO_BIOMETRIC_TYPE);
++HRESULT WINAPI WinBioAsyncMonitorFrameworkChanges(WINBIO_FRAMEWORK_HANDLE,ULONG);
++HRESULT WINAPI WinBioAsyncOpenFramework(WINBIO_ASYNC_NOTIFICATION_METHOD,HWND,UINT,PWINBIO_ASYNC_COMPLETION_CALLBACK,void*,
++                                        BOOL,WINBIO_FRAMEWORK_HANDLE*);
++HRESULT WINAPI WinBioAsyncOpenSession(WINBIO_BIOMETRIC_TYPE,WINBIO_POOL_TYPE,WINBIO_SESSION_FLAGS,WINBIO_UNIT_ID*,SIZE_T,
++                                      GUID*,WINBIO_ASYNC_NOTIFICATION_METHOD,HWND,UINT,PWINBIO_ASYNC_COMPLETION_CALLBACK,
++                                      void*,BOOL,WINBIO_SESSION_HANDLE*);
++HRESULT WINAPI WinBioCancel(WINBIO_SESSION_HANDLE);
++HRESULT WINAPI WinBioCaptureSample(WINBIO_SESSION_HANDLE,WINBIO_BIR_PURPOSE,WINBIO_BIR_DATA_FLAGS,WINBIO_UNIT_ID*,
++                                   PWINBIO_BIR*,SIZE_T*,WINBIO_REJECT_DETAIL*);
++HRESULT WINAPI WinBioCaptureSampleWithCallback(WINBIO_SESSION_HANDLE,WINBIO_BIR_PURPOSE,WINBIO_BIR_DATA_FLAGS,
++                                               PWINBIO_CAPTURE_CALLBACK,void*);
++HRESULT WINAPI WinBioCloseFramework(WINBIO_FRAMEWORK_HANDLE);
++HRESULT WINAPI WinBioCloseSession(WINBIO_SESSION_HANDLE);
++HRESULT WINAPI WinBioControlUnit(WINBIO_SESSION_HANDLE,WINBIO_UNIT_ID,WINBIO_COMPONENT,ULONG,UCHAR*,SIZE_T,UCHAR*,SIZE_T,
++                                 SIZE_T*,ULONG*);
++HRESULT WINAPI WinBioControlUnitPrivileged(WINBIO_SESSION_HANDLE,WINBIO_UNIT_ID,WINBIO_COMPONENT,ULONG,UCHAR*,SIZE_T,UCHAR*,
++                                           SIZE_T,SIZE_T*,ULONG*);
++HRESULT WINAPI WinBioDeleteTemplate(WINBIO_SESSION_HANDLE,WINBIO_UNIT_ID,WINBIO_IDENTITY*,WINBIO_BIOMETRIC_SUBTYPE);
++HRESULT WINAPI WinBioEnrollBegin(WINBIO_SESSION_HANDLE,WINBIO_BIOMETRIC_SUBTYPE,WINBIO_UNIT_ID);
++HRESULT WINAPI WinBioEnrollCapture(WINBIO_SESSION_HANDLE,WINBIO_REJECT_DETAIL*);
++HRESULT WINAPI WinBioEnrollCaptureWithCallback(WINBIO_SESSION_HANDLE,PWINBIO_ENROLL_CAPTURE_CALLBACK,void*);
++HRESULT WINAPI WinBioEnrollCommit(WINBIO_SESSION_HANDLE,WINBIO_IDENTITY*,BOOLEAN*);
++HRESULT WINAPI WinBioEnrollDiscard(WINBIO_SESSION_HANDLE);
++HRESULT WINAPI WinBioEnrollSelect(WINBIO_SESSION_HANDLE,ULONGLONG);
++HRESULT WINAPI WinBioEnumBiometricUnits(WINBIO_BIOMETRIC_TYPE,WINBIO_UNIT_SCHEMA**,SIZE_T*);
++HRESULT WINAPI WinBioEnumDatabases(WINBIO_BIOMETRIC_TYPE,WINBIO_STORAGE_SCHEMA**,SIZE_T*);
++HRESULT WINAPI WinBioEnumEnrollments(WINBIO_SESSION_HANDLE,WINBIO_UNIT_ID,WINBIO_IDENTITY*,WINBIO_BIOMETRIC_SUBTYPE**,SIZE_T*);
++HRESULT WINAPI WinBioEnumServiceProviders(WINBIO_BIOMETRIC_TYPE,WINBIO_BSP_SCHEMA**,SIZE_T*);
++HRESULT WINAPI WinBioFree(void*);
++HRESULT WINAPI WinBioGetCredentialState(WINBIO_IDENTITY,WINBIO_CREDENTIAL_TYPE,WINBIO_CREDENTIAL_STATE*);
++void    WINAPI WinBioGetDomainLogonSetting(BOOLEAN*,WINBIO_SETTING_SOURCE*);
++void    WINAPI WinBioGetEnabledSetting(BOOLEAN*,WINBIO_SETTING_SOURCE*);
++HRESULT WINAPI WinBioGetEnrolledFactors(WINBIO_IDENTITY*,WINBIO_BIOMETRIC_TYPE*);
++void    WINAPI WinBioGetLogonSetting(BOOLEAN*,WINBIO_SETTING_SOURCE*);
++HRESULT WINAPI WinBioGetProperty(WINBIO_SESSION_HANDLE,WINBIO_PROPERTY_TYPE,WINBIO_PROPERTY_ID,WINBIO_UNIT_ID,
++                                 WINBIO_IDENTITY*,WINBIO_BIOMETRIC_SUBTYPE,void**,SIZE_T*);
++HRESULT WINAPI WinBioIdentify(WINBIO_SESSION_HANDLE,WINBIO_UNIT_ID*,WINBIO_IDENTITY*,WINBIO_BIOMETRIC_SUBTYPE*,
++                              WINBIO_REJECT_DETAIL*);
++HRESULT WINAPI WinBioIdentifyWithCallback(WINBIO_SESSION_HANDLE,PWINBIO_IDENTIFY_CALLBACK,void*);
++HRESULT WINAPI WinBioImproveBegin(WINBIO_SESSION_HANDLE,WINBIO_UNIT_ID);
++HRESULT WINAPI WinBioImproveEnd(WINBIO_SESSION_HANDLE);
++HRESULT WINAPI WinBioLocateSensor(WINBIO_SESSION_HANDLE,WINBIO_UNIT_ID*);
++HRESULT WINAPI WinBioLocateSensorWithCallback(WINBIO_SESSION_HANDLE,PWINBIO_LOCATE_SENSOR_CALLBACK,void*);
++HRESULT WINAPI WinBioLockUnit(WINBIO_SESSION_HANDLE,WINBIO_UNIT_ID);
++HRESULT WINAPI WinBioLogonIdentifiedUser(WINBIO_SESSION_HANDLE);
++HRESULT WINAPI WinBioMonitorPresence(WINBIO_SESSION_HANDLE,WINBIO_UNIT_ID);
++HRESULT WINAPI WinBioOpenSession(WINBIO_BIOMETRIC_TYPE,WINBIO_POOL_TYPE,WINBIO_SESSION_FLAGS,WINBIO_UNIT_ID*,SIZE_T,GUID*,
++                                 WINBIO_SESSION_HANDLE*);
++HRESULT WINAPI WinBioRegisterEventMonitor(WINBIO_SESSION_HANDLE,WINBIO_EVENT_TYPE,PWINBIO_EVENT_CALLBACK,void*);
++HRESULT WINAPI WinBioReleaseFocus(void);
++HRESULT WINAPI WinBioRemoveAllCredentials(void);
++HRESULT WINAPI WinBioRemoveAllDomainCredentials(void);
++HRESULT WINAPI WinBioRemoveCredential(WINBIO_IDENTITY,WINBIO_CREDENTIAL_TYPE);
++HRESULT WINAPI WinBioSetCredential(WINBIO_CREDENTIAL_TYPE,UCHAR*,SIZE_T,WINBIO_CREDENTIAL_FORMAT);
++HRESULT WINAPI WinBioSetProperty(WINBIO_SESSION_HANDLE,WINBIO_PROPERTY_TYPE,WINBIO_PROPERTY_ID,WINBIO_UNIT_ID,
++                                 WINBIO_IDENTITY*,WINBIO_BIOMETRIC_SUBTYPE,void*,SIZE_T);
++HRESULT WINAPI WinBioUnlockUnit(WINBIO_SESSION_HANDLE,WINBIO_UNIT_ID);
++HRESULT WINAPI WinBioUnregisterEventMonitor(WINBIO_SESSION_HANDLE);
++HRESULT WINAPI WinBioVerify(WINBIO_SESSION_HANDLE,WINBIO_IDENTITY*,WINBIO_BIOMETRIC_SUBTYPE,WINBIO_UNIT_ID*,BOOLEAN*,
++                            WINBIO_REJECT_DETAIL*);
++HRESULT WINAPI WinBioVerifyWithCallback(WINBIO_SESSION_HANDLE,WINBIO_IDENTITY*,WINBIO_BIOMETRIC_SUBTYPE,
++                                        PWINBIO_VERIFY_CALLBACK,void*);
++HRESULT WINAPI WinBioWait(WINBIO_SESSION_HANDLE);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __WINE_WINBIO_H */
+-- 
+2.43.0
+

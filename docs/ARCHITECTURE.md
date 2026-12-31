@@ -715,6 +715,17 @@ attribute of other files; where these don't exist, or have no more space, it is 
 costs nothing: a number in the shared user data says so. While there are some, files aren't closed late (see "Handles are
 closed without waiting" above), because the provider wants to know when it happens. Linux programs see what is on the disk.
 
+`cldapi.dll` uses the same way. The difference is that parts of a file can be there: `user.LSWVIRT` then says so, and the parts are in an attribute of
+their own (`dlls/ntdll/unix/cloudfile.c`). A program that reads leaves a command for the part that is missing; the provider answers with
+`CfExecute()`, which writes the data while holding a lock on the file, and gives the program the result. As data may be given up again at any time,
+who has read looks at the version of the state once more, and reads again if it has changed in between. Data that a provider writes doesn't
+change the time of the file, blocks that are given up are punched out of the file, and what a program has written is remembered as a range, so that it
+isn't given up before the provider has seen it.
+
+The callbacks of a provider run in threads of the DLL that wait alertably, because providers read with `ReadFileEx()` in them. The provider's own process
+never waits for itself: it sees files as they are on the disk. A new file or directory is made under a name that nobody sees and renamed when it is
+complete, so a provider can be killed at any moment; what is left under such a name goes away together with the directory.
+
 ## Kernel drivers (`dlls/ntoskrnl.exe`)
 
 Wine runs drivers in `winedevice.exe`, where its `ntoskrnl.exe` stands in for the kernel
