@@ -74,6 +74,7 @@ Run programs directly, or with `lsw`:
 
 ```
 lsw program.exe arguments     the same as ./program.exe arguments
+lsw script.cmd arguments      a script (also .bat, .vbs, .js, .wsf), an installer (.msi, .msix) or a link (.lnk)
 lsw cmd                       a program that comes with Windows
 lsw wine winecfg              Wine's own tools: winecfg, regedit, msiexec, wineboot ...
 lsw status                    what is installed, and whether it is in use

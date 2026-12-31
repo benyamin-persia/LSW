@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 01:50:49 +0000
+Subject: [PATCH] ntdll: Show mounted Unix file systems with files as normal
+ directories.
+
+A /home on a disk of its own, or a Btrfs subvolume, was a volume mount point for
+programs, but one whose target can't be read. PHP doesn't find any files below
+one, programs in Go don't resolve paths that contain one, and many don't
+enter one when they go through all directories. Only system file systems such
+as /proc are mount points now. GetVolumePathName() still finds the others,
+because it's used to ask for the size and the kind of a volume.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ dlls/kernelbase/volume.c | 69 ++++++++++++++++++++++++++++++++++++----
+ dlls/ntdll/unix/file.c   | 49 +++++++++++++++++++++++++---
+ 2 files changed, 107 insertions(+), 11 deletions(-)
+
+diff --git a/dlls/kernelbase/volume.c b/dlls/kernelbase/volume.c
+index 0bb64067..3b3e931b 100644
+--- a/dlls/kernelbase/volume.c
++++ b/dlls/kernelbase/volume.c
+@@ -185,6 +185,41 @@ static unsigned int get_share_len( const UNICODE_STRING *name )
+ }
+ 
+ 
++/* get the device number of the Unix file system that a directory is on */
++static BOOL get_unix_device( HANDLE handle, ULONGLONG *dev )
++{
++    FILE_OBJECTID_BUFFER id;
++    IO_STATUS_BLOCK io;
++
++    if (NtFsControlFile( handle, NULL, NULL, NULL, &io, FSCTL_GET_OBJECT_ID, NULL, 0, &id, sizeof(id) )) return FALSE;
++    memcpy( dev, id.ObjectId, sizeof(*dev) );
++    return TRUE;
++}
++
++
++/* Is a Unix file system mounted on a directory?  Its attributes don't say so. */
++static BOOL is_unix_mount_point( const UNICODE_STRING *name, HANDLE handle )
++{
++    unsigned int len = name->Length / sizeof(WCHAR);
++    UNICODE_STRING parent = *name;
++    OBJECT_ATTRIBUTES attr;
++    ULONGLONG dev, parent_dev;
++    IO_STATUS_BLOCK io;
++    HANDLE file;
++    BOOL ret;
++
++    while (len && name->Buffer[len - 1] != '\\') len--;
++    if (len <= 4 || !get_unix_device( handle, &dev )) return FALSE;
++    parent.Length = len * sizeof(WCHAR);
++    InitializeObjectAttributes( &attr, &parent, OBJ_CASE_INSENSITIVE, 0, NULL );
++    if (NtOpenFile( &file, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT )) return FALSE;
++    ret = get_unix_device( file, &parent_dev ) && parent_dev != dev;
++    NtClose( file );
++    return ret;
++}
++
++
+ /* open a directory that a volume is mounted on */
+ static NTSTATUS open_mount_folder( UNICODE_STRING *name, ACCESS_MASK access, HANDLE *handle )
+ {
+@@ -201,7 +236,8 @@ static NTSTATUS open_mount_folder( UNICODE_STRING *name, ACCESS_MASK access, HAN
+     if (status) return status;
+     status = NtQueryInformationFile( *handle, &io, &info, sizeof(info), FileAttributeTagInformation );
+     if (!status && (!(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+-                    info.ReparseTag != IO_REPARSE_TAG_MOUNT_POINT)) status = STATUS_NOT_A_REPARSE_POINT;
++                    info.ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) && !is_unix_mount_point( name, *handle ))
++        status = STATUS_NOT_A_REPARSE_POINT;
+     if (status) NtClose( *handle );
+     return status;
+ }
+@@ -1023,7 +1059,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetVolumePathNameW( const WCHAR *path, WCHAR *volu
+     FILE_BASIC_INFORMATION basic_info;
+     OBJECT_ATTRIBUTES attr;
+     UNICODE_STRING nt_name;
+-    unsigned int share_len, root_len;
++    unsigned int share_len, root_len, child_len = 0;
++    ULONGLONG dev = 0, child_dev = 0;
+     NTSTATUS status;
+ 
+     if (path && !wcsncmp(path, L"\\??\\", 4))
+@@ -1083,30 +1120,47 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetVolumePathNameW( const WCHAR *path, WCHAR *volu
+ 
+     InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
+ 
+-    while (nt_name.Length > root_len * sizeof(WCHAR))
++    for (;;)
+     {
++        BOOL at_root = nt_name.Length <= root_len * sizeof(WCHAR);
+         IO_STATUS_BLOCK io;
+         HANDLE file;
+ 
++        if (at_root && !child_len) break;
+         if (!NtQueryAttributesFile( &attr, &basic_info )
+-                && (basic_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                 && (basic_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                 && !NtOpenFile( &file, SYNCHRONIZE | FILE_READ_ATTRIBUTES, &attr, &io,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT ))
+         {
+-            status = NtQueryInformationFile( file, &io, &attr_info,
+-                    sizeof(attr_info), FileAttributeTagInformation );
++            BOOL has_dev = get_unix_device( file, &dev );
++
++            if (at_root || !(basic_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
++                status = STATUS_NOT_A_REPARSE_POINT;
++            else
++                status = NtQueryInformationFile( file, &io, &attr_info,
++                        sizeof(attr_info), FileAttributeTagInformation );
+             NtClose( file );
+-            if (!status)
++
++            if (has_dev && child_len && dev != child_dev)
+             {
++                /* another Unix file system is mounted on the last directory */
++                nt_name.Length = child_len;
++                if (nt_name.Buffer[child_len / sizeof(WCHAR) - 1] != '\\' && !add_backslash( &nt_name )) goto no_memory;
++                break;
++            }
++            child_len = has_dev ? nt_name.Length : 0;
++            child_dev = dev;
+ 
++            if (!status)
++            {
+                 if (attr_info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
+                 {
+                     if (!add_backslash( &nt_name )) goto no_memory;
+                     break;
+                 }
+ 
++                child_len = 0;
+                 if (!resolve_symlink( &nt_name )) goto no_memory;
+                 if (!(root_len = get_volume_root_len( &nt_name )))
+                 {
+@@ -1118,6 +1172,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetVolumePathNameW( const WCHAR *path, WCHAR *volu
+             }
+         }
+ 
++        if (at_root) break;
+         if (nt_name.Buffer[(nt_name.Length / sizeof(WCHAR)) - 1] == '\\')
+             nt_name.Length -= sizeof(WCHAR);
+         while (nt_name.Length && nt_name.Buffer[(nt_name.Length / sizeof(WCHAR)) - 1] != '\\')
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 603a2914..8fa6a90f 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1676,11 +1676,50 @@ static int parse_samba_dos_attrib_data( char *data, int len )
+ }
+ 
+ 
++/* Does a file system show the state of the system instead of files?  These are mount points for programs too, so that
++ * those that go through all directories don't get lost there.  All others look like a part of the tree, as on Linux.
++ * Mount points are rare on Windows, and many programs neither look into them nor find files below them, for example when
++ * they resolve all links of a path. Nobody expects this of a /home that happens to be on a disk of its own. */
++static BOOL is_system_file_system( const struct statfs *stfs )
++{
++#ifdef linux
++    switch ((unsigned int)stfs->f_type)
++    {
++    case 0x00000187:  /* autofs */
++    case 0x00001cd1:  /* devpts */
++    case 0x00009fa0:  /* proc */
++    case 0x0027e0eb:  /* cgroup */
++    case 0x19800202:  /* mqueue */
++    case 0x42494e4d:  /* binfmt_misc */
++    case 0x62656570:  /* configfs */
++    case 0x62656572:  /* sysfs */
++    case 0x63677270:  /* cgroup2 */
++    case 0x64626720:  /* debugfs */
++    case 0x6165676c:  /* pstore */
++    case 0x65735543:  /* fusectl */
++    case 0x67596969:  /* rpc_pipefs */
++    case 0x73636673:  /* securityfs */
++    case 0x74726163:  /* tracefs */
++    case 0x958458f6:  /* hugetlbfs */
++    case 0xcafe4a11:  /* bpf */
++    case 0xde5e81e4:  /* efivarfs */
++    case 0xf97cff8c:  /* selinuxfs */
++        return TRUE;
++    }
++    return FALSE;
++#else
++    return TRUE;
++#endif
++}
++
+ static BOOL fd_is_mount_point( int fd, const struct stat *st )
+ {
++    struct statfs stfs;
+     struct stat parent;
++
+     return S_ISDIR( st->st_mode ) && !fstatat( fd, "..", &parent, 0 )
+-            && (parent.st_dev != st->st_dev || parent.st_ino == st->st_ino);
++            && (parent.st_dev != st->st_dev || parent.st_ino == st->st_ino)
++            && (fstatfs( fd, &stfs ) || is_system_file_system( &stfs ));
+ }
+ 
+ 
+@@ -1708,7 +1747,7 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
+     if (ret == -1) return ret;
+     *attr |= get_file_attributes( st );
+     if (reparse_tag) *reparse_tag = 0;
+-    /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
++    /* consider mount points of some file systems to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
+     if (options & FILE_OPEN_REPARSE_POINT)
+     {
+         char *link;
+@@ -1871,13 +1910,15 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG
+     }
+     else if (S_ISDIR( st->st_mode ) && (parent_path = malloc( len + 4 )))
+     {
++        struct statfs stfs;
+         struct stat parent_st;
+ 
+-        /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
++        /* consider mount points of some file systems to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
+         strcpy( parent_path, path );
+         strcat( parent_path, "/.." );
+         if (!stat( parent_path, &parent_st )
+-                && (st->st_dev != parent_st.st_dev || st->st_ino == parent_st.st_ino))
++                && (st->st_dev != parent_st.st_dev || st->st_ino == parent_st.st_ino)
++                && (statfs( path, &stfs ) || is_system_file_system( &stfs )))
+         {
+             *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+             if (reparse_tag) *reparse_tag = IO_REPARSE_TAG_MOUNT_POINT;
+-- 
+2.43.0
+

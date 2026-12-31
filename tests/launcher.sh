@@ -53,6 +53,11 @@ eac="$library/steamapps/common/Proton EasyAntiCheat Runtime"
 be="$steam/steamapps/common/Proton BattlEye Runtime"
 
 check "arguments" 'arg=[a "b" c]' "$lsw" --exe prog.exe 'a "b" c'
+printf '@echo off\n' > "$tmp/script.CMD"
+printf 'text\n' > "$tmp/readme.txt"
+check "script" "arg=[$tmp/script.CMD]" "$lsw" "$tmp/script.CMD" "a b"
+check "arguments of a script" "arg=[a b]" "$lsw" "$tmp/script.CMD" "a b"
+check "something else" "lsw: $tmp/readme.txt is not a Windows program" "$lsw" "$tmp/readme.txt"
 check "default prefix" "WINEPREFIX=$HOME/.local/share/lsw/prefix" "$lsw" wine x
 check "chosen prefix" "WINEPREFIX=$tmp/p" env LSW_PREFIX="$tmp/p" "$lsw" wine x
 check "UTF-8 in the C locale" "LC_CTYPE=C.UTF-8" "$lsw" wine x

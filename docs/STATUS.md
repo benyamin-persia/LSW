@@ -189,7 +189,8 @@ been run on the machine that LSW is developed on:
   replays it), Pidgin 2.14 (its setup and its first window), FontForge 2023-01-01 (opens Tahoma up to its first question), Code::Blocks 20.03 (its main window),
   the game AssaultCube 1.3 (32-bit, OpenGL; with the DLL of OpenAL Soft instead of Creative's),
   Microsoft's OpenSSH 9.8 (`ssh`, `scp`, `sftp`, and `sshd` as a service: with keys and with passwords, commands, terminals, files, tunnels, other users with
-  their own profile; its install script), ReShade 6.3 (its overlay and effects with Direct3D 9 and 11 and OpenGL, 32-bit; its setup window), R 4.4.2 (calculates, draws, starts other processes; its window), Thunderbird 128 (its first pages), Luanti 5.10 (its menu), the editor Helix 25.01, Julia 1.11.2 (calculates, with threads, and catches stack overflows), RPCS3 0.0.44 (its first window; it needs the firmware
+  their own profile; its install script), ReShade 6.3 (its overlay and effects with Direct3D 9 and 11 and OpenGL, 32-bit; its setup window), R 4.4.2 (calculates, draws, starts other processes; its window), Thunderbird 128 (its first pages), Luanti 5.10 (its menu), the editor Helix 25.01, PHP 8.3.14 (with its web server, extensions and JIT), Ruby 3.3.6, Nim 2.2.0 (its compiler), rclone 1.68, restic 0.17, Caddy 2.8 (each with files and local
+  connections), Syncthing 1.28 (two devices, new and moved files within seconds), Julia 1.11.2 (calculates, with threads, and catches stack overflows), RPCS3 0.0.44 (its first window; it needs the firmware
   of a PlayStation 3 for more).
 * Extensions of the Explorer: 7-Zip 24.09, Notepad++ 8.7 and TortoiseGit 2.17 with their entries in context menus. TortoiseGit shows
   its page in a file's properties, the log, and commits, with a portable Git; its program for differences needs

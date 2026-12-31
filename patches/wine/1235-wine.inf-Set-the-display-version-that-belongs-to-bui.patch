@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 01:54:38 +0000
+Subject: [PATCH] wine.inf: Set the display version that belongs to build
+ 19045.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ loader/wine.inf.in | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+index ac6b9549..fd4f88c1 100644
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -1524,7 +1524,7 @@ HKLM,%CurrentVersionNT%,"DigitalProductId",2,00,00,00,00,00,00,00,00,00,00,00,\
+ 00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+ 00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,\
+ 00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00
+-HKLM,%CurrentVersionNT%,"DisplayVersion",2,"21H1"
++HKLM,%CurrentVersionNT%,"DisplayVersion",2,"22H2"
+ HKLM,%CurrentVersionNT%,"EditionId",2,"Professional"
+ HKLM,%CurrentVersionNT%,"InstallationType",2,"Client"
+ HKLM,%CurrentVersionNT%,"ProductName",2,"Windows 10 Pro"
+-- 
+2.43.0
+

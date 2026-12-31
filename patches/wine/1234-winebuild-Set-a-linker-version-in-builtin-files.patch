@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LSW <lsw@localhost>
+Date: Thu, 31 Dec 2026 01:50:50 +0000
+Subject: [PATCH] winebuild: Set a linker version in builtin files.
+
+PHP doesn't start if vcruntime140.dll was linked with an older linker than itself.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01UHVFiHEkYfCHr1mVGVwo49
+---
+ tools/winebuild/spec32.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/tools/winebuild/spec32.c b/tools/winebuild/spec32.c
+index afef7f93..b5173e33 100644
+--- a/tools/winebuild/spec32.c
++++ b/tools/winebuild/spec32.c
+@@ -1520,6 +1520,7 @@ void output_def_file( DLLSPEC *spec, struct exports *exports, int import_only )
+  */
+ void make_builtin_files( struct strarray files )
+ {
++    static const unsigned char linker_version[2] = { 14, 42 };  /* like msvcp140.dll */
+     int fd;
+     struct
+     {
+@@ -1544,6 +1545,11 @@ void make_builtin_files( struct strarray files )
+                 fatal_error( "%s: Not enough space (%x) for Wine signature\n", file, header.e_lfanew );
+             write( fd, builtin_signature, sizeof(builtin_signature) );
+ 
++            /* some programs check that the C runtime was linked with a version of Microsoft's linker
++             * that isn't older than their own, so don't leave the version of the GNU one there */
++            lseek( fd, header.e_lfanew + 0x1a, SEEK_SET );  /* OptionalHeader.MajorLinkerVersion */
++            write( fd, linker_version, sizeof(linker_version) );
++
+             if (prefer_native)
+             {
+                 unsigned int pos = header.e_lfanew + 0x5e;  /* OptionalHeader.DllCharacteristics */
+-- 
+2.43.0
+

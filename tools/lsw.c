@@ -378,6 +378,8 @@ static void usage(FILE *out)
 {
 	fprintf(out,
 		"usage: lsw program.exe [arguments]\n"
+		"       lsw script.cmd [arguments]\n"
+		"                               also .bat .vbs .js .wsf .msi .msix .lnk\n"
 		"       lsw name [arguments]    a program that comes with Windows, e.g. lsw cmd\n"
 		"       lsw library.dll entry-point [arguments]\n"
 		"       lsw status              what is installed and in use\n"
@@ -396,17 +398,30 @@ static void usage(FILE *out)
 		"                   although there is no such card\n");
 }
 
+static int has_extension(const char *name, const char *const *extensions)
+{
+	const char *extension = strrchr(name, '.');
+
+	for (; extension && *extensions; extensions++)
+		if (!strcasecmp(extension, *extensions))
+			return 1;
+	return 0;
+}
+
 /* packages of applications, which are opened with their installer */
 static int is_package(const char *name)
 {
-	static const char *const extensions[] = {".msix", ".msixbundle", ".appx", ".appxbundle", ".appinstaller"};
-	const char *extension = strrchr(name, '.');
-	size_t i;
+	static const char *const extensions[] = {".msix", ".msixbundle", ".appx", ".appxbundle", ".appinstaller", NULL};
 
-	for (i = 0; extension && i < sizeof(extensions) / sizeof(extensions[0]); i++)
-		if (!strcasecmp(extension, extensions[i]))
-			return 1;
-	return 0;
+	return has_extension(name, extensions);
+}
+
+/* scripts, installers and links, which Wine opens with the right program, and gives it the arguments */
+static int is_script(const char *name)
+{
+	static const char *const extensions[] = {".bat", ".cmd", ".msi", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".lnk", NULL};
+
+	return has_extension(name, extensions);
 }
 
 int main(int argc, char **argv)
@@ -467,6 +482,8 @@ int main(int argc, char **argv)
 
 			exec_wine(start);
 		}
+		if (is_script(cmd))
+			exec_wine(argv + 1);
 		die("%s is not a Windows program", cmd);
 	}
 	if (pe.characteristics & DLL_CHARACTERISTIC)

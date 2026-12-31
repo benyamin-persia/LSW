@@ -932,6 +932,54 @@ static void test_names_in_directory(void)
 	CHECK(RemoveDirectoryW(path(L"names")));
 }
 
+/* Linux file systems that are mounted below the directories of a drive */
+static void test_mounts(void)
+{
+	WCHAR name[MAX_PATH], guid[MAX_PATH], volume[MAX_PATH], fs[32];
+	FILE_ATTRIBUTE_TAG_INFO tag;
+	WIN32_FIND_DATAW data;
+	HANDLE find, file;
+	DWORD serial;
+
+	/* one with files is a directory like all others */
+	if (GetFileAttributesW(L"Z:\\dev\\shm") != INVALID_FILE_ATTRIBUTES) {
+		CHECK(GetFileAttributesW(L"Z:\\dev\\shm") == FILE_ATTRIBUTE_DIRECTORY, "%#lx", GetFileAttributesW(L"Z:\\dev\\shm"));
+		find = FindFirstFileW(L"Z:\\dev\\shm", &data);
+		CHECK(find != INVALID_HANDLE_VALUE);
+		CHECK(data.dwFileAttributes == FILE_ATTRIBUTE_DIRECTORY && !data.dwReserved0, "%#lx %#lx", data.dwFileAttributes,
+		      data.dwReserved0);
+		FindClose(find);
+		file = CreateFileW(L"Z:\\dev\\shm", 0, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+				   NULL);
+		CHECK(file != INVALID_HANDLE_VALUE);
+		CHECK(GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof(tag)));
+		CHECK(tag.FileAttributes == FILE_ATTRIBUTE_DIRECTORY && !tag.ReparseTag, "%#lx %#lx", tag.FileAttributes, tag.ReparseTag);
+		CloseHandle(file);
+
+		/* those who ask for the volume get it, they want to know its size or its kind */
+		CHECK(GetVolumePathNameW(L"Z:\\dev\\shm\\missing\\file", name, MAX_PATH));
+		CHECK(!wcscmp(name, L"Z:\\dev\\shm\\"), "%ls", name);
+		CHECK(GetVolumePathNameW(L"Z:\\dev\\shm", name, MAX_PATH));
+		CHECK(!wcscmp(name, L"Z:\\dev\\shm\\"), "%ls", name);
+		CHECK(GetVolumeInformationW(name, volume, MAX_PATH, &serial, NULL, NULL, fs, 32));
+		CHECK(!GetVolumeNameForVolumeMountPointW(name, guid, MAX_PATH) && GetLastError() == ERROR_NOT_A_REPARSE_POINT);
+		CHECK(!GetVolumeInformationW(L"Z:\\usr\\bin\\", volume, MAX_PATH, &serial, NULL, NULL, fs, 32) &&
+		      GetLastError() == ERROR_DIR_NOT_ROOT);
+	}
+	CHECK(GetVolumePathNameW(self, name, MAX_PATH));
+	CHECK(GetVolumePathNameW(L"C:\\windows\\system32", name, MAX_PATH));
+	CHECK(!wcscmp(name, L"C:\\"), "%ls", name);
+
+	/* those of the system are something that isn't looked through */
+	if (GetFileAttributesW(L"Z:\\proc\\cpuinfo") != INVALID_FILE_ATTRIBUTES) {
+		find = FindFirstFileW(L"Z:\\proc", &data);
+		CHECK(find != INVALID_HANDLE_VALUE);
+		CHECK((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && data.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT,
+		      "%#lx %#lx", data.dwFileAttributes, data.dwReserved0);
+		FindClose(find);
+	}
+}
+
 int wmain(int argc, WCHAR **argv)
 {
 	WCHAR temp[MAX_PATH];
@@ -953,6 +1001,7 @@ int wmain(int argc, WCHAR **argv)
 	RUN(test_information_by_name);
 	RUN(test_links);
 	RUN(test_names_in_directory);
+	RUN(test_mounts);
 	CHECK(RemoveDirectoryW(dir));
 	return finish("files");
 }

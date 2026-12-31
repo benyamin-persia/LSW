@@ -6149,7 +6149,9 @@ def test_upnp(d):
         device.volume, device.requests = 20, []
 
         def leave():
-            for i in range(300):
+            for i in range(6000):
+                if device.closing:
+                    return
                 if os.path.exists(d + '/ready'):
                     device.announce('byebye')
                     return
